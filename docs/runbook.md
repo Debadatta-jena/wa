@@ -25,7 +25,10 @@ run from the repository root on the server unless stated otherwise.
 3. Watch `docker compose ps` until both services are `healthy`.
 4. `SMOKE_URL=https://DOMAIN npm run smoke` must pass (health, webhook handshake,
    auth, analytics, CSV exports, calendar feed, security headers).
-5. Open the dashboard on `/` and `/bookings`, confirm the new booking appears.
+5. On the first deploy create the owner account (no users exist in a fresh install):
+   `docker compose exec app npm run owner -- --email owner@example.com --password "..."`
+   (or sign up at `/signup`). Open the dashboard on `/` and `/bookings` and confirm
+   data renders.
 
 Because there is one instance, deploys have a short (seconds) gap. Schedule them outside
 opening hours.
@@ -91,22 +94,29 @@ group by 1,2,3 having c>1;
 | Symptom | Likely cause | Action |
 |---|---|---|
 | `/healthz` fails, container restarting | DB locked/corrupt, bad config | `docker compose logs app`; config errors from `assertConfig` name the variable; if `integrity_check` fails, restore §3 |
-| Dashboard shows "Could not reach the API server" | API down or wrong `DASHBOARD_KEY` | check app health and that `ADMIN_KEY` == `DASHBOARD_KEY`; pages show an error state, never stale data |
-| Web chat confirm says "Something went wrong" | API 5xx/503 | API logs; the customer can reply "yes" to retry; no booking was recorded unless the API returned 201/200 |
+| Dashboard shows "Could not reach the API server" | API down or wrong `API_URL` | check app health and `API_URL`; pages show an error state, never stale data |
+| Everyone is signed out / login loops | `DASHBOARD_SECRET` changed or API session table cleared | sign in again; check `docker compose logs dashboard app` for 401s |
+| Owner locked out | forgotten password | `docker compose exec app node scripts/create-owner.js --email ... --password ... --business <id>` (or `npm run owner -- ...` on the host) |
+| Web chat confirm says "Something went wrong" | API 5xx/503 or public throttle | API logs; the customer can reply "yes" to retry; no booking was recorded unless the API returned 201/200 |
 | `wa_bot_http_shed_total` rising | overload / stuck DB | check the slow query / `docker stats`; restart app if the DB is wedged; raise `MAX_INFLIGHT` only after CPU headroom is verified |
-| `wa_bot_outbox_dead` > 0 | Meta 4xx (template/token), invalid number | inspect `select id, kind, last_error from outbox where status='dead'`; fix the cause, then `update outbox set status='pending', attempts=0, next_attempt_at=0 where status='dead' and id=?` |
+| `wa_bot_outbox_dead` > 0 | Meta 4xx (template/token), invalid number | inspect `select id, kind, last_error from outbox where status='dead'`; fix the cause, then retry from the dashboard or `update outbox set status='pending', attempts=0, next_attempt_at=0 where status='dead' and id=?` |
 | Messages delayed | Meta 429/5xx, backlog | outbox retries with backoff; pause broadcasts if the backlog competes with replies |
 | `wa_bot_outbox_oldest_pending_seconds` > 300 | worker down or Meta slow | ensure `ROLE=all` includes the worker; check logs for fetch errors |
 | Chat page shows old prices/hours | ISR 60 s window | wait up to 60 s; booking validation always uses live data |
+| Stripe webhook returns 401 | wrong `STRIPE_WEBHOOK_SECRET` | copy the endpoint secret from the Stripe dashboard; events are retried automatically |
+| Stripe webhook returns 503 | secret not configured | set `STRIPE_WEBHOOK_SECRET` and restart app |
+| Password-reset email never arrives | `MAIL_CMD` unset or failing | check `docker compose logs app` for "reset link could not be emailed"; configure an email command or reset via the owner CLI |
 | 502 from Caddy | origin sockets stale/closed | keepAliveTimeout (65 s) must stay longer than Caddy's; restart app and check `docker compose logs caddy` |
 
 ## 5. Secret rotation
 
 - `ADMIN_KEY`: generate a new 32+ char random value, update `.env` `ADMIN_KEY` and the
   dashboard's `DASHBOARD_KEY` (compose maps `ADMIN_KEY` to it), `docker compose up -d`.
-  No data change. Re-login to the dashboard is NOT required (session signs with
-  `DASHBOARD_SECRET`), so rotate that too if staff access should be revoked.
-- `DASHBOARD_SECRET`: change and restart the dashboard; all sessions are invalidated.
+  No data change. Staff sessions are unaffected (they are separate user sessions),
+  so revoke them in the DB if access should be lost: `delete from user_sessions;`.
+- `DASHBOARD_SECRET`: change and restart the dashboard; the cookie envelope is
+  invalidated (staff sign in again; API sessions stay valid until expiry).
+- `STRIPE_WEBHOOK_SECRET` / `STRIPE_SECRET_KEY`: rotate in Stripe, update `.env`, restart app.
 - `VERIFY_TOKEN` / `APP_SECRET` / `WA_TOKEN`: rotate in Meta Business Manager first,
   then in `.env`, then `docker compose up -d app`. Never commit `.env`.
 
@@ -121,4 +131,6 @@ npm test
 npm run smoke
 ```
 
-Sign in at `http://localhost:3100/login` with `ADMIN_KEY` from `.env`.
+Sign in at `http://localhost:3100/login`. There are no users after `npm run seed`; create
+one with `npm run owner -- --email owner@example.com --password "local password" --business 1`
+(or sign up at `/signup`, which also creates a business).

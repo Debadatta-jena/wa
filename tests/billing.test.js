@@ -1,0 +1,90 @@
+// Stripe webhook verification and entitlement transitions, without network.
+process.env.DB_PATH = ':memory:';
+
+const { test } = await import('node:test');
+const assert = (await import('node:assert/strict')).default;
+const db = (await import('../src/db.js')).default;
+const {
+  applyStripeEvent,
+  entitlement,
+  parseStripeSignature,
+  signStripePayload,
+  verifyStripeSignature,
+} = await import('../src/billing.js');
+
+const SECRET = 'whsec_test_secret_0123456789';
+
+test('stripe signature parses and verifies a signed payload', () => {
+  const body = Buffer.from(JSON.stringify({ id: 'evt_1', type: 'invoice.paid' }));
+  const header = signStripePayload(body, SECRET);
+  const parsed = parseStripeSignature(header);
+  assert.ok(parsed.timestamp > 0);
+  assert.equal(parsed.signatures.length, 1);
+  assert.deepEqual(verifyStripeSignature(body, header, SECRET), { ok: true });
+});
+
+test('stripe signature rejects tampering, wrong secret and stale timestamps', () => {
+  const body = Buffer.from(JSON.stringify({ id: 'evt_2' }));
+  const header = signStripePayload(body, SECRET);
+  assert.equal(verifyStripeSignature(Buffer.from('{"id":"evt_3"}'), header, SECRET).ok, false);
+  assert.equal(verifyStripeSignature(body, header, 'whsec_other_secret').ok, false);
+  assert.equal(verifyStripeSignature(body, header, SECRET, { now: Date.now() + 10 * 60 * 1000 }).ok, false);
+  assert.equal(verifyStripeSignature(body, '', SECRET).ok, false);
+  assert.equal(verifyStripeSignature(body, header, '').ok, false);
+});
+
+test('entitlement allows trial, active and past_due, blocks expired', () => {
+  const now = Date.now();
+  assert.equal(entitlement({ trial_ends_at: now + 86400000 }, now).active, true);
+  assert.equal(entitlement({ subscription_status: 'active' }, now).active, true);
+  assert.equal(entitlement({ subscription_status: 'trialing' }, now).active, true);
+  assert.equal(entitlement({ subscription_status: 'past_due' }, now).active, true);
+  assert.equal(entitlement({ subscription_status: 'canceled' }, now).active, false);
+  assert.equal(entitlement({ trial_ends_at: now - 1000 }, now).active, false);
+});
+
+test('checkout completion activates the plan on the right business', () => {
+  const inserted = db
+    .prepare("insert into businesses(name, phone_number_id, slug, created_at) values('Billing Salon','bill_pn_1','billing-salon',?)")
+    .run(Date.now());
+  const id = Number(inserted.lastInsertRowid);
+
+  const changed = applyStripeEvent(db, {
+    type: 'checkout.session.completed',
+    data: {
+      object: {
+        customer: 'cus_123',
+        subscription: 'sub_123',
+        metadata: { business_id: String(id), plan: 'pro' },
+      },
+    },
+  });
+  assert.equal(changed, 1);
+  const row = db.prepare('select * from businesses where id=?').get(id);
+  assert.equal(row.plan, 'pro');
+  assert.equal(row.subscription_status, 'active');
+  assert.equal(row.stripe_customer_id, 'cus_123');
+  assert.equal(row.stripe_subscription_id, 'sub_123');
+});
+
+test('subscription updates resolve by subscription id, then deletion cancels', () => {
+  const row = db.prepare("select * from businesses where phone_number_id='bill_pn_1'").get();
+  applyStripeEvent(db, {
+    type: 'customer.subscription.updated',
+    data: { object: { id: 'sub_123', customer: 'cus_123', status: 'past_due' } },
+  });
+  assert.equal(db.prepare('select subscription_status as s from businesses where id=?').get(row.id).s, 'past_due');
+
+  applyStripeEvent(db, {
+    type: 'customer.subscription.deleted',
+    data: { object: { id: 'sub_123', customer: 'cus_123', status: 'canceled' } },
+  });
+  const after = db.prepare('select * from businesses where id=?').get(row.id);
+  assert.equal(after.subscription_status, 'canceled');
+  assert.equal(after.plan, 'free');
+});
+
+test('unknown events are ignored and never throw', () => {
+  assert.equal(applyStripeEvent(db, { type: 'customer.created', data: { object: {} } }), 0);
+  assert.equal(applyStripeEvent(db, {}), 0);
+});

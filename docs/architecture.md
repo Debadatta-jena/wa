@@ -1,8 +1,9 @@
 # Architecture & capacity
 
-This document records the fixed architecture for `wa-bot`: a single-business WhatsApp
-booking assistant with a staff dashboard and a public web chat. It is written so a new
-engineer can understand the system in under an hour.
+This document records the architecture for `wa-bot`: a multi-tenant WhatsApp
+booking SaaS with per-business staff dashboards and a public web chat per
+business. It is written so a new engineer can understand the system in under an
+hour.
 
 ## 1. What the system is (and is not)
 
@@ -55,7 +56,7 @@ flowchart LR
 
   Cust --> Meta --> CDN --> Caddy --> API
   Staff[Staff browser] --> CDN --> Caddy --> Dash
-  Dash -->|admin key, server-side| API
+  Dash -->|"user session (Bearer)"| API
   Web --> CDN
   CDN -->|cached HTML| Dash
   Web -->|POST /api/chat/booking| Dash --> API
@@ -87,17 +88,36 @@ Why this shape:
 - Outbox rows are written in the same transaction as the booking/message; the worker
   sends with exponential backoff, then marks `dead` (DLQ) after `OUTBOX_MAX_ATTEMPTS`.
 - Messages are deduplicated by unique `wamid`; webhooks are recorded in `webhook_events`.
+- Multi-tenancy: `users`, `user_sessions` (SHA-256 of opaque tokens),
+  `memberships(user_id, business_id, role)`, `invitations` (hashed one-time
+  tokens) and `audit_log`. `businesses.slug` is the public chat identifier and is
+  backfilled for old rows. See ADR 0007.
+
+### Authorization matrix
+
+| Capability | Owner | Staff | Platform key |
+|---|---|---|---|
+| Bookings, conversations, contacts, outbox retry | yes | yes | yes |
+| Business settings, schedule, broadcasts | yes | no | yes |
+| Staff, billing, audit log | yes | no | yes |
+| `wa_token` visible | yes | no (redacted) | yes |
+| Other tenants' data | no | no | yes (operator) |
 
 ### Critical request flows
 
-1. **Dashboard page:** Browser → CDN → Next SSR → API reads (server-side admin key) →
-   SQLite → HTML. Mutations revalidate the path; data reads are never cached.
+1. **Dashboard page:** Browser → CDN → Next SSR → API reads with the signed-in
+   user's Bearer session (membership-checked) → SQLite → HTML. Mutations revalidate
+   the path; data reads are never cached.
 2. **WhatsApp inbound:** Meta → Caddy → HMAC → transaction (message + contact + booking
    + outbox) → 200 → worker sends reply. Meta retries if we do not ack.
-3. **Web chat:** `/chat` is ISR-cached for 60 s (CDN can serve it without the origin) →
-   the deterministic engine runs in the browser → final confirm `POST /api/chat/booking`
-   → rate-limited proxy → `POST /admin/businesses/:id/bookings` → unique index decides
-   `201` or `409 + free slots`. Nothing is shown as confirmed until the API commits.
+3. **Web chat:** `/chat/<slug>` is ISR-cached for 60 s (CDN can serve it without the
+   origin) → the deterministic engine runs in the browser → final confirm
+   `POST /api/chat/booking` → per-IP proxy limit → `POST /public/businesses/:slug/bookings`
+   (API-level per-IP and per-business limits) → unique index decides `201` or
+   `409 + free slots`. Nothing is shown as confirmed until the API commits.
+4. **Sign-in:** `/login` → server action → `POST /auth/login` (scrypt verify,
+   per-email/per-IP limits) → opaque token → signed `httpOnly` cookie. The API stores
+   only the token's SHA-256; `/auth/me` re-validates it on every dashboard request.
 
 ## 4. Capacity (measured on the development laptop, loopback, no TLS)
 
@@ -172,9 +192,11 @@ Ready-made Prometheus rules are in `deploy/prometheus/alerts.yml`.
 
 Short ADRs live in [`docs/adr/`](adr/):
 
-- [0001](adr/0001-modular-monolith-sqlite.md) — modular monolith on SQLite, Postgres later
-- [0002](adr/0002-db-enforced-slot-uniqueness.md) — database-enforced slot uniqueness
-- [0003](adr/0003-durable-outbox.md) — transactional outbox for all outbound messages
-- [0004](adr/0004-load-shedding-and-timeouts.md) — admission control and socket timeouts
-- [0005](adr/0005-isr-chat-page.md) — ISR-cached public chat page
-- [0006](adr/0006-signed-stateless-session.md) — signed stateless dashboard session
+- [0001](adr/0001-modular-monolith-sqlite.md) - modular monolith on SQLite, Postgres later
+- [0002](adr/0002-db-enforced-slot-uniqueness.md) - database-enforced slot uniqueness
+- [0003](adr/0003-durable-outbox.md) - transactional outbox for all outbound messages
+- [0004](adr/0004-load-shedding-and-timeouts.md) - admission control and socket timeouts
+- [0005](adr/0005-isr-chat-page.md) - ISR-cached public chat page
+- [0006](adr/0006-signed-stateless-session.md) - signed dashboard session envelope
+- [0007](adr/0007-multi-tenant-accounts.md) - multi-tenant accounts, memberships and roles
+- [0008](adr/0008-stripe-entitlements.md) - Stripe webhook drives plan entitlements

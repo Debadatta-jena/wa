@@ -13,6 +13,11 @@ Living list. Updated at the end of Phase 4.
 | Dependency advisory | Next 15 bundles `postcss ≤8.5.22` (high, build-time only; unreachable from runtime user input). Fix requires Next 16. CI blocks on critical only. | Next 16 upgrade window; re-check with `npm audit` monthly |
 | Load shedding | `MAX_INFLIGHT=400` default is a safety valve, not a tuned value. | Run `loadtest/k6.js` on the target VM and tune |
 | HTTP metrics | `/metrics` exposes counters (`http_requests_total`, `http_5xx_total`, `http_shed_total`) and DB gauges, but no latency histogram. Latency SLO is verified via k6 / external probe. | Prometheus adoption → add histogram buckets or scrape blackbox probe |
+| Auth sessions | Opaque bearer tokens in SQLite, 7-day expiry, hourly pruning. No refresh rotation or device list yet. | Revocation/rotation requirements from customers → add refresh tokens + "signed-in devices" UI |
+| Password reset email | Needs `MAIL_CMD`; without it no email can be sent in production (dev returns the link). | Configure an email provider command |
+| Stripe billing | Webhook verifier and entitlement transitions are unit-tested, checkout creation is not run against live Stripe. | Stripe test-mode run before selling |
+| Audit log | Written for signup, logins that change data, bookings, staff, invites and billing; not every admin mutation yet. No retention policy. | Add actions coverage; prune with backups |
+| Trial enforcement | Trial/plan status is shown but does not lock the owner out of their data. | Decide the dunning policy (block new sends, never block exports) |
 
 ## Unverified in this environment (no fabricated results)
 
@@ -28,21 +33,21 @@ Living list. Updated at the end of Phase 4.
 
 ## Open product questions (owner input needed)
 
-1. **Tenant model:** single salon only, or SaaS for many salons in year one? If SaaS,
-   staff accounts/roles and tenant isolation become a High-priority workstream (the
-   current dashboard is single-business with one shared admin key).
-2. **Traffic expectations:** any planned campaign or WhatsApp broadcast to thousands?
+1. **Traffic expectations:** any planned campaign or WhatsApp broadcast to thousands?
    That sets the real peak for `MAX_INFLIGHT`, worker concurrency, and Meta tier limits.
-3. **Online payments/deposits:** would add hosted checkout only (never store card data)
+2. **Online payments/deposits:** would add hosted checkout only (never store card data)
    and a payment state on bookings.
-4. **Data retention:** how long should messages/contacts be kept (DPDP export/delete
+3. **Data retention:** how long should messages/contacts be kept (DPDP export/delete
    requests currently need manual SQL)?
-5. **Budget:** ~$15–25/mo for the current single VM; ~$400–600/mo at 10k salons
+4. **Budget:** ~$15–25/mo for the current single VM; ~$400–600/mo at 10k salons
    (ESTIMATE) with Postgres HA, replicas and CDN.
+5. **Pricing:** the Stripe plan id is configured by `STRIPE_PRICE_ID`; the actual
+   price/trial policy is a product decision.
 
 ## Security follow-ups (not blocking)
 
 - Add CSP to the dashboard (`script-src 'self'` needs nonce handling in Next).
-- Admin mutation audit log.
-- Multi-tenant auth with per-user accounts and roles (see question 1).
-- WAF/rate limits at the CDN in front of `/webhook`, `/chat` and dashboard login.
+- WAF/rate limits at the CDN in front of `/webhook`, `/chat`, `/auth/*` and dashboard login.
+- Invitation and password-reset links are bearer secrets: keep them out of logs
+  (the reset link is logged only in development) and expire them (7 days / 30 minutes).
+- Passwords use scrypt with per-user salts; consider breach-list checks on signup.

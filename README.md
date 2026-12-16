@@ -56,16 +56,42 @@ curl -s localhost:3000/admin/outbox -H "x-api-key: $ADMIN_KEY"
 | `VERIFY_TOKEN` | warning | **required**, min 16 chars |
 | `APP_SECRET` | signatures optional (warned) | **required** - webhook signatures verified |
 | `WA_TOKEN` | optional (demo mode) | required for real sends |
+| `DASHBOARD_SECRET` | dev fallback (warned) | **required** in the dashboard - signs the session cookie |
 
 With invalid production config the process **exits instead of starting**.
 `/admin/*` returns `503` when `ADMIN_KEY` is not configured - it never silently opens up.
-`/simulate` and `/metrics` are admin-protected in production.
+`/simulate` and `/metrics` are admin-protected in production. Business data also accepts
+a signed-in user's bearer session (`Authorization: Bearer <token>` from `POST /auth/login`);
+membership is checked per business (ADR 0007).
 
 Other settings: `ROLE` (`all` | `api` | `worker`), `LOG_LEVEL`, `WORKER_INTERVAL_MS`,
 `OUTBOX_MAX_ATTEMPTS`, `HUMAN_TAKEOVER_MINUTES`, `BROADCAST_MAX_RECIPIENTS` (default 5000),
 `BROADCAST_STAGGER_MS` (default 250), `BACKUP_DIR`, `BACKUP_KEEP`, `BACKUP_UPLOAD_CMD`,
 `MAX_INFLIGHT` (default 400; requests above it get `503` + `Retry-After`, health/metrics
-are never shed), `SQLITE_SYNCHRONOUS` (default `FULL` in production, `NORMAL` in dev).
+are never shed), `SQLITE_SYNCHRONOUS` (default `FULL` in production, `NORMAL` in dev),
+`MAIL_CMD` (optional email command for invitations/password resets),
+`PUBLIC_APP_URL` (origin used in emailed links),
+`STRIPE_SECRET_KEY`, `STRIPE_PRICE_ID`, `STRIPE_WEBHOOK_SECRET` (optional billing).
+
+## 3a. Accounts and tenancy
+
+The first time you run a deployment there are no users. Either sign up in the
+dashboard (`/signup`, creates the owner account and a business) or attach an owner
+to an existing business:
+
+```powershell
+npm run owner -- --email owner@salon.com --password "a long password" --business 1
+```
+
+- Sign in at `/login`; staff join through an invitation link from **Staff**.
+- Owners manage settings, staff, broadcasts, billing and the audit log; staff see
+  bookings, conversations, contacts and the outbox.
+- Every business has a public chat at `/chat/<slug>` (the slug is shown in Settings).
+- Sessions are opaque tokens (stored hashed) and can be revoked by a password reset
+  or sign-out. Passwords are hashed with scrypt.
+- Password reset needs `MAIL_CMD` in production; in development the link is shown.
+- Stripe checkout is disabled until `STRIPE_SECRET_KEY` and `STRIPE_PRICE_ID` are set;
+  `/webhooks/stripe` needs `STRIPE_WEBHOOK_SECRET`.
 
 ## 4. Connect real WhatsApp
 
@@ -102,7 +128,8 @@ Without a template the bot skips the reminder and logs a warning instead of fail
 
 ## 5. Admin API
 
-All routes require `x-api-key: $ADMIN_KEY`.
+Business routes accept either `x-api-key: $ADMIN_KEY` (platform operator) or
+`Authorization: Bearer <token>` from `POST /auth/login` (scoped to the user's memberships).
 
 | Method | Route | Notes |
 |---|---|---|
@@ -148,6 +175,27 @@ All routes require `x-api-key: $ADMIN_KEY`.
 | `GET` | `/admin/outbox` | `?status=pending\|sending\|sent\|dead` |
 | `POST` | `/admin/outbox/:id/retry` | requeue a `dead` job |
 | `GET` | `/calendar/:id.ics` | public read-only iCalendar feed; requires the signed `?token=` from the admin route above |
+
+Accounts, public chat and billing:
+
+| Method | Route | Notes |
+|---|---|---|
+| `POST` | `/auth/signup` | `{ email, password, name?, business_name? }` → `{ token, expires_at, user, businesses }` |
+| `POST` | `/auth/login` | `{ email, password }` → same payload (rate-limited per email and IP) |
+| `POST` | `/auth/logout` | revokes the bearer token |
+| `GET` | `/auth/me` | current user + businesses (bearer) |
+| `POST` | `/auth/password` | `{ current_password, new_password }`; revokes other sessions |
+| `POST` | `/auth/password/reset-request` | `{ email }` → always generic; emails a link when `MAIL_CMD` is set |
+| `POST` | `/auth/password/reset` | `{ token, password }`; single use, revokes all sessions |
+| `GET` | `/admin/businesses/:id/staff` | members + pending invitations (owner) |
+| `POST` | `/admin/businesses/:id/staff` | `{ email, role: owner\|staff }`; returns a one-time `invite_path` for new users |
+| `POST` | `/admin/businesses/:id/staff/:userId/remove` | owner; the last owner cannot be removed |
+| `GET` | `/admin/businesses/:id/audit` | owner-only audit trail |
+| `GET` | `/admin/businesses/:id/billing` | plan, subscription status, trial, entitlement |
+| `POST` | `/admin/businesses/:id/billing/checkout` | `{ origin }` → Stripe Checkout URL (needs Stripe keys) |
+| `POST` | `/webhooks/stripe` | signature-verified Stripe events (plan entitlements) |
+| `GET` | `/public/businesses/:slug` | public chat profile (no credentials, cacheable) |
+| `POST` | `/public/businesses/:slug/bookings` | public booking from `{ service, date, minutes, name, phone }`; rate-limited |
 
 ## 6. Scheduling model
 
@@ -262,8 +310,9 @@ k6 run -e BASE_URL=https://bot.example.com -e API_KEY=... loadtest/k6.js   # ful
 
 ## 9. Dashboard
 
-`dashboard/` is a Next.js 15 staff dashboard. It calls this API **server-side**, so the admin key
-never reaches the browser; the session is an HMAC-signed `httpOnly` cookie (12h TTL).
+`dashboard/` is a Next.js 15 staff dashboard. It calls this API **server-side** with the
+signed-in user's session, so no API key ever reaches the browser; the cookie is an
+HMAC-signed `httpOnly` envelope around an opaque API token (7-day TTL, revocable).
 
 ```powershell
 # terminal 1, repository root
@@ -274,8 +323,8 @@ cd dashboard
 npm run dev -- -p 3100
 ```
 
-Open <http://localhost:3100> and sign in with `ADMIN_KEY`. Production:
-`npm run build` then `npm start -- -p 3100`, with `API_URL`, `DASHBOARD_KEY` and a strong
+Open <http://localhost:3100> and sign in (or create an account at `/signup`). Production:
+`npm run build` then `npm start -- -p 3100`, with `API_URL` and a strong
 `DASHBOARD_SECRET` (16+ chars) configured - see `dashboard/README.md`.
 
 Implemented: overview revenue dashboard (7/30/90-day range: revenue, bookings, average ticket,
@@ -284,13 +333,14 @@ charts, top services by revenue, recent campaigns), conversations with staff rep
 bot pause/resume), delivery status and 24h-window indicator, bookings with staff cancel, schedule
 (staff/resources, business and per-resource hours, holidays, waitlist), broadcast campaigns (one
 approved template to the opted-in audience or specific numbers, live progress and cancel), outbox
-with dead-job retry, contacts with opt-out toggle, and settings (services with prices, currency,
-hours, template, timezone). Messages can be sent as text or media inside the 24h window, or as an
-approved template at any time. All list pages are paginated, bookings and contacts export to CSV,
-and Settings shows a signed read-only calendar feed for Google/Outlook/Apple Calendar. A public
-`/chat` window shows the same booking conversation with a WhatsApp-style interface and saves
-confirmed bookings (source `chat`) so they appear in Bookings, Schedule and revenue. Not yet:
-multi-business switching.
+with dead-job retry, contacts with opt-out toggle, staff invitations and roles, billing status,
+audit log, business switcher for users with several businesses, and settings (services with prices,
+currency, hours, template, timezone). Messages can be sent as text or media inside the 24h window,
+or as an approved template at any time. All list pages are paginated, bookings and contacts export
+to CSV, and Settings shows a signed read-only calendar feed for Google/Outlook/Apple Calendar. A
+public chat window per business (`/chat/<slug>`, plus `/chat` for the first business) shows the
+booking conversation with a WhatsApp-style interface and saves confirmed bookings (source `chat`)
+so they appear in Bookings, Schedule and revenue.
 
 `npm run seed` now also fills a small, realistic demo history (contacts, tags, conversations,
 bookings with prices, one finished campaign) so the overview shows real numbers on first run.
@@ -298,9 +348,12 @@ bookings with prices, one finished campaign) so the overview shows real numbers 
 ## 10. Roadmap
 
 - **Phase 3 (dashboard)**: shipped in `dashboard/` - see above.
-- **Phase 4**: billing, Playwright e2e tests, Postgres, two-way Google Calendar sync (a read-only
-  `.ics` feed already ships), DB-level exclusion constraint (`btree_gist` + `tstzrange`) once on
-  Postgres.
+- **Phase 4**: Playwright e2e tests, Postgres, two-way Google Calendar sync (a read-only
+  `.ics` feed already ships), DB-level exclusion constraint (`btree_gist` + `tstzrange`)
+  once on Postgres.
+- **Phase 5 (SaaS)**: shipped - accounts, memberships/roles, per-business chat, Stripe
+  webhook entitlements, audit log, verified backups, CI and load tests. Still needs a
+  live Stripe test-mode run, email delivery (`MAIL_CMD`) and a real deployment.
 
 > Note: all SQL currently lives in `src/db.js`, `src/outbox.js`, `src/contacts.js` and the route
 > handlers. Extracting it into `src/repo/*` is the prerequisite for a clean Postgres swap.

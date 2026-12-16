@@ -1,8 +1,8 @@
 import type { Metadata } from "next";
-import { redirect } from "next/navigation";
+import Link from "next/link";
 
 import { LoginForm } from "@/components/login-form";
-import { isAuthenticated } from "@/lib/auth";
+import { Alert } from "@/components/ui/alert";
 
 export const dynamic = "force-dynamic";
 
@@ -10,10 +10,18 @@ export const metadata: Metadata = {
   title: "Sign in",
 };
 
-export default async function LoginPage() {
-  if (await isAuthenticated()) {
-    redirect("/");
-  }
+interface PageProps {
+  searchParams: Promise<Record<string, string | string[] | undefined>>;
+}
+
+function first(value: string | string[] | undefined): string | undefined {
+  return Array.isArray(value) ? value[0] : value;
+}
+
+export default async function LoginPage({ searchParams }: PageProps) {
+  const params = await searchParams;
+  const next = first(params.next);
+  const reset = first(params.reset);
 
   return (
     <main className="flex min-h-screen items-center justify-center px-4 py-10">
@@ -30,8 +38,20 @@ export default async function LoginPage() {
           </p>
         </div>
 
+        {reset ? (
+          <Alert variant="success">Your password was updated. Sign in with the new one.</Alert>
+        ) : null}
+
         <div className="rounded-lg border bg-card p-6 shadow-sm">
-          <LoginForm />
+          <LoginForm next={next} />
+          <div className="mt-4 flex items-center justify-between text-xs text-muted-foreground">
+            <Link href="/login/reset" className="underline underline-offset-2">
+              Forgot password?
+            </Link>
+            <Link href="/signup" className="underline underline-offset-2">
+              Create an account
+            </Link>
+          </div>
         </div>
 
         <p className="text-center text-xs text-muted-foreground">

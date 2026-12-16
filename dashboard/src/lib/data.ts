@@ -2,7 +2,9 @@ import "server-only";
 
 import { cache } from "react";
 
-import { apiGet } from "@/lib/api";
+import { apiGet, apiGetCached, apiRequest } from "@/lib/api";
+import { getSession, readBusinessCookie, selectedBusiness } from "@/lib/auth";
+import type { PublicBusiness } from "@/lib/chat-profile";
 import type {
   Analytics,
   BookingCounts,
@@ -25,21 +27,93 @@ export interface BusinessLoad {
 }
 
 /**
- * The product is a single-business dashboard: pick the first business returned
- * by the admin API. Cached per request so the layout and pages share one call.
+ * The business the signed-in user is currently working on: the one selected in
+ * the switcher (cookie `bid`) or their first membership. The API enforces
+ * membership, so a tampered cookie can only ever select a business the user
+ * already belongs to. Cached per request so layout and pages share one call.
  */
 export const getPrimaryBusiness = cache(async (): Promise<BusinessLoad> => {
-  const result = await apiGet<Business[]>("/admin/businesses?limit=1");
+  const session = await getSession();
+  if (!session) {
+    return { business: null, reachable: false, error: "Sign in to continue.", status: 401 };
+  }
+  const selected = selectedBusiness(session, await readBusinessCookie());
+  if (!selected) return { business: null, reachable: true, error: null, status: 200 };
+
+  const result = await apiGet<Business>(`/admin/businesses/${selected.id}`);
   if (!result.ok) {
-    return { business: null, reachable: false, error: result.error, status: result.status };
+    return {
+      business: null,
+      reachable: result.status !== 0,
+      error: result.error,
+      status: result.status,
+    };
   }
   return {
-    business: Array.isArray(result.data) ? (result.data[0] ?? null) : null,
+    business: { ...result.data, role: selected.role ?? null },
     reachable: true,
     error: null,
     status: 200,
   };
 });
+
+/** Role of the signed-in user in the current business ("owner" | "staff" | ...). */
+export async function currentRole(): Promise<string | null> {
+  const { business } = await getPrimaryBusiness();
+  const role = business?.role;
+  return typeof role === "string" ? role : null;
+}
+
+export async function isOwner(): Promise<boolean> {
+  return (await currentRole()) === "owner";
+}
+
+// ---------------------------------------------------------------------------
+// Public chat data (no session): the customer-facing page is cached and can be
+// served from a CDN, so these calls never touch cookies.
+// ---------------------------------------------------------------------------
+
+export interface PublicBusinessLoad {
+  profile: PublicBusiness | null;
+  status: number;
+  error: string | null;
+}
+
+export async function getPublicBusiness(slug: string): Promise<PublicBusinessLoad> {
+  const result = await apiGetCached<PublicBusiness>(
+    `/public/businesses/${encodeURIComponent(slug)}`,
+    60,
+  );
+  if (!result.ok) return { profile: null, status: result.status, error: result.error };
+  return { profile: result.data, status: 200, error: null };
+}
+
+/** First business slug for the legacy /chat URL (shared admin key). */
+export async function getFirstBusinessSlug(): Promise<string | null> {
+  const result = await apiRequest<Business[]>("/admin/businesses?limit=1", {
+    auth: "key",
+    revalidateSeconds: 60,
+  });
+  if (!result.ok || !Array.isArray(result.data)) return null;
+  const slug = result.data[0]?.slug;
+  return typeof slug === "string" && slug ? slug : null;
+}
+
+export interface InvitationInfo {
+  email: string;
+  role: string;
+  business_name: string;
+  expires_at: number;
+}
+
+/** Invitation details for the signup page; invalid or expired tokens are null. */
+export async function getInvitation(token: string): Promise<InvitationInfo | null> {
+  const result = await apiRequest<InvitationInfo>(
+    `/auth/invitations?token=${encodeURIComponent(token)}`,
+    { auth: "none" },
+  );
+  return result.ok ? result.data : null;
+}
 
 export function parseServices(business: Business | null | undefined): Service[] {
   if (!business?.services) return [];

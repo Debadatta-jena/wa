@@ -1,7 +1,7 @@
 import express from 'express';
 import crypto from 'node:crypto';
 import db from './db.js';
-import { handle } from './bot.js';
+import { handle, svcs } from './bot.js';
 import { serial } from './queue.js';
 import { config, assertConfig } from './config.js';
 import { validateBusinessInput } from './validate.js';
@@ -43,6 +43,30 @@ import { createBooking } from './bookings.js';
 import { CALENDAR_LOOKAHEAD_MS, buildCalendar, calendarToken, verifyCalendarToken } from './ics.js';
 import { isoOrEmpty, toCsv } from './csv.js';
 import { createLoadShed } from './limits.js';
+import {
+  MAX_PASSWORD_LENGTH,
+  createSession,
+  dummyPasswordHash,
+  getSession,
+  hashPassword,
+  hashToken,
+  isValidEmail,
+  newSessionToken,
+  normalizeEmail,
+  parseBearer,
+  passwordProblem,
+  pruneSessions,
+  publicUser,
+  revokeSession,
+  revokeUserSessions,
+  SESSION_TTL_MS,
+  userBusinesses,
+  verifyPassword,
+} from './auth.js';
+import { clientIp, logAudit } from './audit.js';
+import { uniqueSlug } from './slug.js';
+import { applyStripeEvent, entitlement, verifyStripeSignature } from './billing.js';
+import { sendMail } from './mail.js';
 
 assertConfig();
 
@@ -99,11 +123,99 @@ const safeEqual = (a, b) => {
 
 const bizByPhone = (id) => db.prepare('select * from businesses where phone_number_id=?').get(id);
 
+/** Platform operator key only (metrics, /simulate in production). */
 const admin = (req, res, next) => {
   if (!config.adminKey) return res.status(503).json({ error: 'admin api disabled: ADMIN_KEY is not configured' });
   if (!safeEqual(req.get('x-api-key'), config.adminKey)) return res.status(401).json({ error: 'unauthorized' });
   return next();
 };
+
+/**
+ * Signed-in user (opaque bearer session) OR platform admin key. User auth works
+ * even if ADMIN_KEY is unset, so a self-hosted SaaS does not depend on one
+ * shared master key.
+ */
+const authenticate = (req, res, next) => {
+  const key = req.get('x-api-key');
+  if (key) {
+    if (config.adminKey && safeEqual(key, config.adminKey)) {
+      req.auth = { kind: 'admin' };
+      return next();
+    }
+    return res.status(401).json({ error: 'unauthorized' });
+  }
+  const token = parseBearer(req);
+  if (token) {
+    const session = getSession(db, token);
+    if (session) {
+      req.auth = { kind: 'user', user: session.user, tokenHash: session.tokenHash };
+      return next();
+    }
+  }
+  return res.status(401).json({ error: 'unauthorized' });
+};
+
+const membershipFor = (userId, businessId) =>
+  db.prepare('select role from memberships where user_id=? and business_id=?').get(userId, businessId) || null;
+
+/** WhatsApp credentials are only returned to owners and the platform key. */
+const redactBusiness = (row, role) => {
+  if (!row || role === 'owner' || role === 'admin') return row;
+  const { wa_token, ...safe } = row;
+  return safe;
+};
+
+/** Resolve membership for `/admin/businesses/:id/...` routes. Non-members get 404. */
+const businessAccess = (req, res, next) => {
+  if (req.auth?.kind === 'admin') {
+    req.businessRole = 'admin';
+    return next();
+  }
+  if (req.auth?.kind !== 'user') return res.status(401).json({ error: 'unauthorized' });
+  const id = parseId(req.params.id);
+  if (!id) return next(); // routes answer 400 for malformed ids
+  const membership = membershipFor(req.auth.user.id, id);
+  if (!membership) return res.status(404).json({ error: 'not found' });
+  req.businessRole = membership.role;
+  return next();
+};
+
+/** Owner-only operations (settings, staff, broadcasts, audit, billing). */
+const requireOwner = (req, res, next) => {
+  if (req.auth?.kind === 'admin' || req.businessRole === 'owner') return next();
+  return res.status(403).json({ error: 'owner role required' });
+};
+
+/** Any signed-in user or admin may continue; handlers scope by membership. */
+const anyAuth = authenticate;
+
+function canAccessBusiness(req, businessId) {
+  if (req.auth?.kind === 'admin') return true;
+  if (req.auth?.kind !== 'user') return false;
+  return Boolean(membershipFor(req.auth.user.id, businessId));
+}
+
+// Small in-memory sliding-window limiters for unauthenticated auth endpoints.
+// Caddy adds an edge limit on top; this stops password guessing inside the app.
+function createLimiter({ windowMs, max, maxKeys = 5000 }) {
+  const hits = new Map();
+  return function allow(key) {
+    const now = Date.now();
+    const recent = (hits.get(key) || []).filter((ts) => now - ts < windowMs);
+    recent.push(now);
+    hits.set(key, recent);
+    if (hits.size > maxKeys) {
+      for (const [k, timestamps] of hits.entries()) {
+        if (!timestamps.length || now - timestamps[timestamps.length - 1] > windowMs) hits.delete(k);
+      }
+    }
+    return recent.length <= max;
+  };
+}
+
+const loginLimiter = createLimiter({ windowMs: 10 * 60 * 1000, max: 40 });
+const signupLimiter = createLimiter({ windowMs: 60 * 60 * 1000, max: 20 });
+const authIp = (req) => clientIp(req) || 'local';
 
 const parseId = (raw) => {
   const id = Number(raw);
@@ -318,26 +430,508 @@ app.post(
 );
 
 // ---------------------------------------------------------------------------
-// Admin API (one customer business = one row)
+// SaaS accounts: signup, login, sessions, staff management.
+// Business data uses opaque bearer sessions (or the platform admin key); the
+// public booking-chat proxy keeps using the ADMIN_KEY through the dashboard.
 // ---------------------------------------------------------------------------
-app.get('/admin/businesses', admin, (req, res) => {
-  const { limit, offset } = page(req.query);
-  res.json(db.prepare('select * from businesses order by id limit ? offset ?').all(limit, offset));
+function businessSummary(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    name: row.name,
+    slug: row.slug,
+    phone_number_id: row.phone_number_id,
+    currency: row.currency || 'USD',
+    timezone: row.timezone ?? null,
+    plan: row.plan || 'free',
+    subscription_status: row.subscription_status ?? null,
+    trial_ends_at: row.trial_ends_at ?? null,
+    created_at: row.created_at ?? null,
+    role: row.role ?? (row.membership_role || null),
+  };
+}
+
+function sessionPayload(token, expiresAt, user, businesses) {
+  return {
+    token,
+    expires_at: expiresAt,
+    user: publicUser(user),
+    businesses: businesses.map(businessSummary),
+  };
+}
+
+app.post('/auth/signup', wrap(async (req, res) => {
+  if (!loginLimiter(`signup:${authIp(req)}`) || !signupLimiter(authIp(req))) {
+    return res.status(429).json({ error: 'too many signup attempts, try again later' });
+  }
+  const email = normalizeEmail(req.body?.email);
+  if (!isValidEmail(email)) return res.status(400).json({ error: 'a valid email is required' });
+  const problem = passwordProblem(req.body?.password);
+  if (problem) return res.status(400).json({ error: problem });
+  const name = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 120) : '';
+  if (db.prepare('select 1 from users where email=?').get(email)) {
+    return res.status(409).json({ error: 'an account with this email already exists' });
+  }
+
+  const passwordHash = await hashPassword(req.body.password);
+  const now = Date.now();
+  let businessId;
+  try {
+    const tx = db.transaction(() => {
+      const user = db
+        .prepare('insert into users(email, password_hash, name, created_at) values(?,?,?,?)')
+        .run(email, passwordHash, name || null, now);
+      const userId = Number(user.lastInsertRowid);
+      const businessName = (typeof req.body?.business_name === 'string' && req.body.business_name.trim()) || `${name || email.split('@')[0]}'s business`;
+      const slug = uniqueSlug(db, businessName);
+      const biz = db
+        .prepare(
+          "insert into businesses(name, phone_number_id, info, services, open_hour, close_hour, slot_minutes, days, currency, slug, created_at, plan, trial_ends_at) values(?,?,?,?,?,?,?,?,?,?,?,'trial',?)",
+        )
+        .run(
+          businessName.slice(0, 120),
+          `b_${crypto.randomBytes(6).toString('hex')}`,
+          '',
+          '[]',
+          9,
+          18,
+          30,
+          '1,2,3,4,5,6',
+          'USD',
+          slug,
+          now,
+          now + 14 * 24 * 3600 * 1000,
+        );
+      businessId = Number(biz.lastInsertRowid);
+      db.prepare('insert into memberships(user_id, business_id, role, created_at) values(?,?,?,?)').run(userId, businessId, 'owner', now);
+      return userId;
+    });
+    const userId = tx();
+    const { token, expiresAt } = createSession(db, userId, { ip: clientIp(req), userAgent: req.get('user-agent') });
+    const user = db.prepare('select * from users where id=?').get(userId);
+    logAudit(db, req, { businessId, action: 'signup', entity: 'user', entityId: userId, actor: { actorType: 'user', actorId: userId } });
+    return res.status(201).json(sessionPayload(token, expiresAt, user, userBusinesses(db, userId)));
+  } catch (err) {
+    if (err.code === 'SQLITE_CONSTRAINT_UNIQUE') return res.status(409).json({ error: 'an account with this email already exists' });
+    throw err;
+  }
+}));
+
+app.post('/auth/login', wrap(async (req, res) => {
+  const ip = authIp(req);
+  const email = normalizeEmail(req.body?.email);
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  if (!email || !password || password.length > MAX_PASSWORD_LENGTH) {
+    return res.status(400).json({ error: 'email and password are required' });
+  }
+  const perEmailKey = `login:email:${email}`;
+  if (!loginLimiter(perEmailKey) || !loginLimiter(`login:ip:${ip}`)) {
+    return res.status(429).json({ error: 'too many login attempts, try again in a few minutes' });
+  }
+
+  const user = db.prepare('select * from users where email=?').get(email);
+  const ok = user && !user.disabled_at
+    ? await verifyPassword(password, user.password_hash)
+    : await verifyPassword(password, await dummyPasswordHash());
+  if (!user || user.disabled_at || !ok) {
+    return res.status(401).json({ error: 'invalid email or password' });
+  }
+
+  const { token, expiresAt } = createSession(db, user.id, { ip, userAgent: req.get('user-agent') });
+  return res.json(sessionPayload(token, expiresAt, user, userBusinesses(db, user.id)));
+}));
+
+app.post('/auth/logout', wrap(async (req, res) => {
+  const token = parseBearer(req);
+  if (token) revokeSession(db, token);
+  return res.json({ ok: true });
+}));
+
+app.get('/auth/me', authenticate, (req, res) => {
+  if (req.auth.kind === 'admin') return res.json({ user: { role: 'admin' }, businesses: [] });
+  const businesses = userBusinesses(db, req.auth.user.id);
+  return res.json({ user: publicUser(req.auth.user), businesses: businesses.map(businessSummary) });
 });
 
-app.get('/admin/businesses/:id', admin, (req, res) => {
+app.post('/auth/password', authenticate, wrap(async (req, res) => {
+  if (req.auth.kind !== 'user') return res.status(403).json({ error: 'not available for the platform key' });
+  const problem = passwordProblem(req.body?.new_password);
+  if (problem) return res.status(400).json({ error: problem });
+  const user = db.prepare('select * from users where id=?').get(req.auth.user.id);
+  if (!(await verifyPassword(String(req.body?.current_password ?? ''), user.password_hash))) {
+    return res.status(401).json({ error: 'current password is incorrect' });
+  }
+  db.prepare('update users set password_hash=? where id=?').run(await hashPassword(req.body.new_password), user.id);
+  revokeUserSessions(db, user.id, req.auth.tokenHash);
+  logAudit(db, req, { action: 'password_changed', entity: 'user', entityId: user.id });
+  return res.json({ ok: true });
+}));
+
+/** Staff for one business (owner only). Emails are hashed until a user exists. */
+app.get('/admin/businesses/:id/staff', authenticate, businessAccess, requireOwner, (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+  const rows = db
+    .prepare(
+      `select u.id, u.email, u.name, m.role, m.created_at
+       from memberships m join users u on u.id = m.user_id
+       where m.business_id=? order by m.created_at, u.id`,
+    )
+    .all(business.id);
+  const invitations = db
+    .prepare('select id, email, role, created_at from invitations where business_id=? order by id desc limit 100')
+    .all(business.id);
+  return res.json({ members: rows, invitations });
+});
+
+app.post('/admin/businesses/:id/staff', authenticate, businessAccess, requireOwner, wrap(async (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+  const email = normalizeEmail(req.body?.email);
+  const role = req.body?.role === 'owner' ? 'owner' : 'staff';
+  if (!isValidEmail(email)) return res.status(400).json({ error: 'a valid email is required' });
+
+  const user = db.prepare('select * from users where email=?').get(email);
+  if (user) {
+    const existing = membershipFor(user.id, business.id);
+    if (existing) return res.status(409).json({ error: 'this person is already a member' });
+    db.prepare('insert into memberships(user_id, business_id, role, created_at) values(?,?,?,?)').run(user.id, business.id, role, Date.now());
+    logAudit(db, req, { businessId: business.id, action: 'staff_added', entity: 'user', entityId: user.id, detail: { role } });
+    return res.status(201).json({ member: { id: user.id, email: user.email, name: user.name ?? null, role } });
+  }
+
+  const rawToken = newSessionToken();
+  const expiresAt = Date.now() + 7 * 24 * 3600 * 1000;
+  const inserted = db
+    .prepare('insert into invitations(business_id, email, role, token_hash, invited_by, created_at, expires_at) values(?,?,?,?,?,?,?)')
+    .run(business.id, email, role, hashToken(rawToken), req.auth.user?.id ?? null, Date.now(), expiresAt);
+  logAudit(db, req, { businessId: business.id, action: 'staff_invited', entity: 'invitation', entityId: inserted.lastInsertRowid, detail: { role } });
+  // The raw token is returned once; it is stored only as a hash.
+  return res.status(201).json({
+    invitation: { id: Number(inserted.lastInsertRowid), email, role, expires_at: expiresAt },
+    invite_token: rawToken,
+    invite_path: `/signup?invite=${rawToken}`,
+  });
+}));
+
+app.post('/admin/businesses/:id/staff/:userId/remove', authenticate, businessAccess, requireOwner, (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+  const userId = parseId(req.params.userId);
+  if (!userId) return res.status(400).json({ error: 'invalid user id' });
+  const membership = membershipFor(userId, business.id);
+  if (!membership) return res.status(404).json({ error: 'not found' });
+  if (membership.role === 'owner') {
+    const owners = db.prepare("select count(*) as c from memberships where business_id=? and role='owner'").get(business.id).c;
+    if (owners <= 1) return res.status(409).json({ error: 'a business must keep at least one owner' });
+  }
+  db.prepare('delete from memberships where user_id=? and business_id=?').run(userId, business.id);
+  logAudit(db, req, { businessId: business.id, action: 'staff_removed', entity: 'user', entityId: userId });
+  return res.json({ ok: true });
+});
+
+app.get('/admin/businesses/:id/audit', authenticate, businessAccess, requireOwner, (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+  const { limit, offset } = page(req.query);
+  return res.json(
+    db.prepare('select * from audit_log where business_id=? order by id desc limit ? offset ?').all(business.id, limit, offset),
+  );
+});
+
+// Billing: Stripe is optional. The webhook below is the only writer of plan and
+// subscription status; the dashboard only displays the resulting entitlement.
+app.get('/admin/businesses/:id/billing', authenticate, businessAccess, requireOwner, (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+  return res.json({
+    plan: business.plan || 'free',
+    subscription_status: business.subscription_status ?? null,
+    trial_ends_at: business.trial_ends_at ?? null,
+    entitlement: entitlement(business),
+    configured: Boolean(config.stripeSecretKey && config.stripePriceId),
+  });
+});
+
+app.post('/admin/businesses/:id/billing/checkout', authenticate, businessAccess, requireOwner, wrap(async (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+  if (!config.stripeSecretKey || !config.stripePriceId) {
+    return res.status(503).json({ error: 'billing is not configured: set STRIPE_SECRET_KEY and STRIPE_PRICE_ID' });
+  }
+  const origin = String(req.body?.origin ?? '').replace(/\/+$/, '');
+  if (!/^https?:\/\/[a-z0-9.:-]+$/i.test(origin)) return res.status(400).json({ error: 'origin must be an absolute http(s) URL' });
+  const form = new URLSearchParams({
+    mode: 'subscription',
+    'line_items[0][price]': config.stripePriceId,
+    'line_items[0][quantity]': '1',
+    customer_email: req.auth.user?.email ?? '',
+    client_reference_id: String(business.id),
+    'metadata[business_id]': String(business.id),
+    success_url: `${origin}/billing?status=success`,
+    cancel_url: `${origin}/billing?status=cancelled`,
+  });
+  const stripe = await fetch('https://api.stripe.com/v1/checkout/sessions', {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${config.stripeSecretKey}`,
+      'content-type': 'application/x-www-form-urlencoded',
+    },
+    body: form,
+    signal: AbortSignal.timeout(15000),
+  }).catch(() => null);
+  const data = stripe ? await stripe.json().catch(() => ({})) : {};
+  if (!stripe || !stripe.ok) {
+    logger.error('stripe checkout failed', data?.error?.message || 'network error');
+    return res.status(502).json({ error: 'could not start checkout, try again later' });
+  }
+  logAudit(db, req, { businessId: business.id, action: 'billing_checkout_started', entity: 'business', entityId: business.id });
+  return res.json({ url: data.url });
+}));
+
+app.post('/webhooks/stripe', (req, res) => {
+  if (!config.stripeWebhookSecret) return res.status(503).json({ error: 'stripe webhook is not configured' });
+  const check = verifyStripeSignature(req.raw ?? Buffer.alloc(0), req.get('stripe-signature'), config.stripeWebhookSecret);
+  if (!check.ok) {
+    metrics.inc('stripe_bad_signature');
+    return res.status(401).json({ error: 'invalid signature' });
+  }
+  let event;
+  try {
+    event = JSON.parse(req.raw.toString('utf8'));
+  } catch {
+    return res.status(400).json({ error: 'invalid payload' });
+  }
+  // Stripe may deliver the same event more than once; every handler is idempotent.
+  const claimed = db
+    .prepare('insert into webhook_events(id, ts) values(?, ?) on conflict(id) do nothing')
+    .run(`stripe:${event.id}`, Date.now());
+  if (claimed.changes === 0) return res.json({ received: true, duplicate: true });
+  const changed = applyStripeEvent(db, event);
+  logger.info('stripe event', { type: event.type, changed });
+  return res.json({ received: true });
+});
+
+// Public invitation details for the signup page (no secrets beyond the token).
+app.get('/auth/invitations', (req, res) => {
+  const token = String(req.query.token ?? '').trim();
+  if (!token) return res.status(400).json({ error: 'token is required' });
+  const invite = db
+    .prepare(
+      `select i.id, i.email, i.role, i.expires_at, b.name as business_name
+       from invitations i join businesses b on b.id = i.business_id
+       where i.token_hash=?`,
+    )
+    .get(hashToken(token));
+  if (!invite || invite.expires_at <= Date.now()) return res.status(404).json({ error: 'invitation not found or expired' });
+  return res.json(invite);
+});
+
+app.post('/auth/invitations/accept', wrap(async (req, res) => {
+  const token = String(req.body?.token ?? '').trim();
+  if (!token) return res.status(400).json({ error: 'token is required' });
+  if (!signupLimiter(authIp(req))) return res.status(429).json({ error: 'too many attempts, try again later' });
+
+  const invite = db.prepare('select * from invitations where token_hash=?').get(hashToken(token));
+  if (!invite || invite.expires_at <= Date.now()) return res.status(404).json({ error: 'invitation not found or expired' });
+
+  const name = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 120) : '';
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  const problem = passwordProblem(password);
+  if (problem) return res.status(400).json({ error: problem });
+
+  let existing = db.prepare('select * from users where email=?').get(invite.email);
+  if (existing) {
+    if (!(await verifyPassword(password, existing.password_hash))) {
+      return res.status(401).json({ error: 'an account with this email exists; enter its password to join' });
+    }
+  } else {
+    const created = db
+      .prepare('insert into users(email, password_hash, name, created_at) values(?,?,?,?)')
+      .run(invite.email, await hashPassword(password), name || null, Date.now());
+    existing = db.prepare('select * from users where id=?').get(Number(created.lastInsertRowid));
+  }
+
+  const tx = db.transaction(() => {
+    db.prepare('insert into memberships(user_id, business_id, role, created_at) values(?,?,?,?) on conflict(user_id, business_id) do update set role=excluded.role').run(
+      existing.id,
+      invite.business_id,
+      invite.role,
+      Date.now(),
+    );
+    db.prepare('delete from invitations where id=?').run(invite.id);
+  });
+  tx();
+
+  const { token: sessionToken, expiresAt } = createSession(db, existing.id, { ip: clientIp(req), userAgent: req.get('user-agent') });
+  logAudit(db, req, { businessId: invite.business_id, action: 'invitation_accepted', entity: 'user', entityId: existing.id, actor: { actorType: 'user', actorId: existing.id } });
+  return res.json(sessionPayload(sessionToken, expiresAt, existing, userBusinesses(db, existing.id)));
+}));
+
+// Password reset. The token is single-use, stored hashed and expires in 30
+// minutes. Delivery needs MAIL_CMD; in development the link is returned instead
+// so the flow can be tested end to end.
+const RESET_TTL_MS = 30 * 60 * 1000;
+
+function appBaseUrl(req) {
+  const configured = process.env.PUBLIC_APP_URL?.trim();
+  if (configured) return configured.replace(/\/+$/, '');
+  return `${req.protocol}://${req.get('host')}`;
+}
+
+app.post('/auth/password/reset-request', wrap(async (req, res) => {
+  if (!loginLimiter(`reset:${authIp(req)}`)) return res.status(429).json({ error: 'too many attempts, try again later' });
+  const email = normalizeEmail(req.body?.email);
+  if (!isValidEmail(email)) return res.status(400).json({ error: 'a valid email is required' });
+  const generic = { ok: true, message: 'If that email has an account, a reset link has been sent.' };
+  const user = db.prepare('select * from users where email=? and disabled_at is null').get(email);
+  if (!user) return res.json(generic);
+
+  const raw = newSessionToken();
+  db.prepare('insert into password_resets(token_hash, user_id, created_at, expires_at) values(?,?,?,?)').run(
+    hashToken(raw),
+    user.id,
+    Date.now(),
+    Date.now() + RESET_TTL_MS,
+  );
+  const link = `${appBaseUrl(req)}/login/reset?token=${encodeURIComponent(raw)}`;
+  const mail = await sendMail({
+    to: user.email,
+    subject: 'Reset your password',
+    text: `Open this link within 30 minutes to choose a new password: ${link}`,
+  });
+  if (!mail.ok) {
+    logger.warn('password reset link could not be emailed', { reason: mail.reason });
+    if (process.env.NODE_ENV !== 'production') return res.json({ ...generic, dev_link: link });
+    return res.status(503).json({ error: 'email delivery is not configured on this server' });
+  }
+  return res.json(generic);
+}));
+
+app.post('/auth/password/reset', wrap(async (req, res) => {
+  if (!loginLimiter(`reset-confirm:${authIp(req)}`)) return res.status(429).json({ error: 'too many attempts, try again later' });
+  const token = String(req.body?.token ?? '').trim();
+  if (!token) return res.status(400).json({ error: 'token is required' });
+  const problem = passwordProblem(req.body?.password);
+  if (problem) return res.status(400).json({ error: problem });
+  const row = db.prepare('select * from password_resets where token_hash=?').get(hashToken(token));
+  if (!row || row.expires_at <= Date.now()) return res.status(404).json({ error: 'this reset link is invalid or expired' });
+  const user = db.prepare('select * from users where id=? and disabled_at is null').get(row.user_id);
+  if (!user) return res.status(404).json({ error: 'this reset link is invalid or expired' });
+
+  const passwordHash = await hashPassword(req.body.password);
+  const tx = db.transaction(() => {
+    db.prepare('update users set password_hash=? where id=?').run(passwordHash, user.id);
+    db.prepare('delete from password_resets where user_id=?').run(user.id);
+    revokeUserSessions(db, user.id);
+  });
+  tx();
+  logAudit(db, req, { action: 'password_reset', entity: 'user', entityId: user.id, actor: { actorType: 'user', actorId: user.id } });
+  return res.json({ ok: true });
+}));
+
+// ---------------------------------------------------------------------------
+// Public API used by the customer-facing chat page. No key required, but every
+// write is throttled and validated exactly like the admin path.
+// ---------------------------------------------------------------------------
+const publicBookingIpLimiter = createLimiter({ windowMs: 10 * 60 * 1000, max: 20 });
+const publicBookingBusinessLimiter = createLimiter({ windowMs: 60 * 60 * 1000, max: 300, maxKeys: 1000 });
+
+app.get('/public/businesses/:slug', (req, res) => {
+  const slug = String(req.params.slug ?? '').trim().slice(0, 80);
+  const business = db.prepare('select * from businesses where slug=?').get(slug);
+  if (!business) return res.status(404).json({ error: 'not found' });
+  // Only fields the customer chat needs; credentials never leave the server.
+  const services = svcs(business).map((service) => ({
+    name: service.name,
+    minutes: service.minutes,
+    ...(Number.isInteger(service.price_cents) ? { price_cents: service.price_cents } : {}),
+    ...(Array.isArray(service.aliases) && service.aliases.length ? { aliases: service.aliases } : {}),
+  }));
+  res.setHeader('Cache-Control', 'public, max-age=60, stale-while-revalidate=300');
+  return res.json({
+    name: business.name,
+    slug: business.slug,
+    info: business.info ?? '',
+    currency: (business.currency || 'USD').toUpperCase(),
+    timezone: business.timezone ?? null,
+    open_hour: business.open_hour,
+    close_hour: business.close_hour,
+    slot_minutes: business.slot_minutes,
+    days: business.days,
+    services,
+  });
+});
+
+app.post('/public/businesses/:slug/bookings', (req, res) => {
+  const slug = String(req.params.slug ?? '').trim().slice(0, 80);
+  const business = db.prepare('select * from businesses where slug=?').get(slug);
+  if (!business) return res.status(404).json({ error: 'not found' });
+  if (!publicBookingIpLimiter(`${authIp(req)}:${slug}`) || !publicBookingBusinessLimiter(slug)) {
+    res.setHeader('Retry-After', '60');
+    return res.status(429).json({ error: 'too many booking attempts, please try again later' });
+  }
+  const result = createBooking(business, { ...(req.body ?? {}), source: 'chat' });
+  if (!result.ok) {
+    return res.status(result.status).json({ error: result.error, ...(result.slots ? { slots: result.slots } : {}) });
+  }
+  logAudit(db, req, {
+    businessId: business.id,
+    action: 'booking_created',
+    entity: 'booking',
+    entityId: result.booking.id,
+    detail: { source: 'chat', duplicate: !result.created },
+    actor: { actorType: 'customer', actorId: null },
+  });
+  return res.status(result.created ? 201 : 200).json(result.booking);
+});
+
+// Housekeeping: expired sessions are deleted on every backup run too.
+setInterval(() => {
+  try {
+    pruneSessions(db);
+  } catch (err) {
+    logger.error('session prune failed', err);
+  }
+}, 60 * 60 * 1000).unref();
+
+// ---------------------------------------------------------------------------
+// Admin API (one customer business = one row)
+// ---------------------------------------------------------------------------
+app.get('/admin/businesses', authenticate, (req, res) => {
+  const { limit, offset } = page(req.query);
+  const slug = typeof req.query.slug === 'string' ? req.query.slug.trim() : '';
+  if (req.auth.kind === 'admin') {
+    return res.json(
+      slug
+        ? db.prepare('select * from businesses where slug=? limit ? offset ?').all(slug, limit, offset)
+        : db.prepare('select * from businesses order by id limit ? offset ?').all(limit, offset),
+    );
+  }
+  const rows = db
+    .prepare(
+      `select b.*, m.role as membership_role
+       from memberships m join businesses b on b.id = m.business_id
+       where m.user_id=? ${slug ? 'and b.slug=?' : ''}
+       order by b.id limit ? offset ?`,
+    )
+    .all(...(slug ? [req.auth.user.id, slug, limit, offset] : [req.auth.user.id, limit, offset]));
+  return res.json(rows.map((row) => redactBusiness(row, row.membership_role)));
+});
+
+app.get('/admin/businesses/:id', authenticate, businessAccess, (req, res) => {
   const id = parseId(req.params.id);
   if (!id) return res.status(400).json({ error: 'invalid business id' });
   const business = db.prepare('select * from businesses where id=?').get(id);
   if (!business) return res.status(404).json({ error: 'not found' });
-  return res.json(business);
+  return res.json(redactBusiness(business, req.businessRole));
 });
 
 /**
  * Signed, read-only calendar feed URL. The token is derived from the server
  * secret, so staff can subscribe without sharing the admin key.
  */
-app.get('/admin/businesses/:id/calendar', admin, (req, res) => {
+app.get('/admin/businesses/:id/calendar', authenticate, businessAccess, (req, res) => {
   const business = businessOr404(req.params.id, res);
   if (!business) return;
   const secret = config.appSecret || config.adminKey;
@@ -350,40 +944,60 @@ app.get('/admin/businesses/:id/calendar', admin, (req, res) => {
   });
 });
 
-app.post('/admin/businesses', admin, (req, res) => {
+app.post('/admin/businesses', authenticate, (req, res) => {
   const { errors, value } = validateBusinessInput(req.body ?? {});
   if (errors.length) return res.status(400).json({ error: 'validation failed', details: errors });
 
   try {
-    const result = db
-      .prepare(
-        'insert into businesses(name,phone_number_id,wa_token,info,services,open_hour,close_hour,slot_minutes,days,model,timezone,wa_waba_id,reminder_template_name,reminder_template_lang,currency) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-      )
-      .run(
-        value.name,
-        value.phone_number_id,
-        value.wa_token ?? null,
-        value.info ?? '',
-        JSON.stringify(value.services),
-        value.open_hour,
-        value.close_hour,
-        value.slot_minutes,
-        value.days,
-        value.model ?? null,
-        value.timezone ?? null,
-        value.wa_waba_id ?? null,
-        value.reminder_template_name ?? null,
-        value.reminder_template_lang ?? 'en_US',
-        value.currency ?? 'USD',
-      );
-    return res.status(201).json({ id: result.lastInsertRowid });
+    const now = Date.now();
+    const slug = uniqueSlug(db, value.name);
+    const tx = db.transaction(() => {
+      const result = db
+        .prepare(
+          'insert into businesses(name,phone_number_id,wa_token,info,services,open_hour,close_hour,slot_minutes,days,model,timezone,wa_waba_id,reminder_template_name,reminder_template_lang,currency,slug,created_at,plan,trial_ends_at) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+        )
+        .run(
+          value.name,
+          value.phone_number_id,
+          value.wa_token ?? null,
+          value.info ?? '',
+          JSON.stringify(value.services),
+          value.open_hour,
+          value.close_hour,
+          value.slot_minutes,
+          value.days,
+          value.model ?? null,
+          value.timezone ?? null,
+          value.wa_waba_id ?? null,
+          value.reminder_template_name ?? null,
+          value.reminder_template_lang ?? 'en_US',
+          value.currency ?? 'USD',
+          slug,
+          now,
+          'trial',
+          now + 14 * 24 * 3600 * 1000,
+        );
+      const businessId = Number(result.lastInsertRowid);
+      if (req.auth.kind === 'user') {
+        db.prepare('insert into memberships(user_id, business_id, role, created_at) values(?,?,?,?)').run(
+          req.auth.user.id,
+          businessId,
+          'owner',
+          now,
+        );
+      }
+      return businessId;
+    });
+    const id = tx();
+    logAudit(db, req, { businessId: id, action: 'business_created', entity: 'business', entityId: id });
+    return res.status(201).json({ id });
   } catch (err) {
     if (err.code === 'SQLITE_CONSTRAINT_UNIQUE') return res.status(409).json({ error: 'phone_number_id already exists' });
     throw err;
   }
 });
 
-app.patch('/admin/businesses/:id', admin, (req, res) => {
+app.patch('/admin/businesses/:id', authenticate, businessAccess, requireOwner, (req, res) => {
   const id = parseId(req.params.id);
   if (!id) return res.status(400).json({ error: 'invalid business id' });
   if (!db.prepare('select 1 from businesses where id=?').get(id)) return res.status(404).json({ error: 'not found' });
@@ -404,7 +1018,7 @@ app.patch('/admin/businesses/:id', admin, (req, res) => {
   }
 });
 
-app.get('/admin/businesses/:id/bookings', admin, (req, res) => {
+app.get('/admin/businesses/:id/bookings', authenticate, businessAccess, (req, res) => {
   const id = parseId(req.params.id);
   if (!id) return res.status(400).json({ error: 'invalid business id' });
   const { limit, offset } = page(req.query);
@@ -430,7 +1044,8 @@ app.get('/admin/businesses/:id/bookings', admin, (req, res) => {
 /** Create a confirmed booking. Used by the dashboard for public web-chat bookings. */
 app.post(
   '/admin/businesses/:id/bookings',
-  admin,
+  authenticate,
+  businessAccess,
   wrap(async (req, res) => {
     const business = businessOr404(req.params.id, res);
     if (!business) return;
@@ -441,12 +1056,19 @@ app.post(
         ...(result.slots ? { slots: result.slots } : {}),
       });
     }
+    logAudit(db, req, {
+      businessId: business.id,
+      action: 'booking_created',
+      entity: 'booking',
+      entityId: result.booking.id,
+      detail: { source: result.booking.source ?? null, duplicate: !result.created },
+    });
     return res.status(result.created ? 201 : 200).json(result.booking);
   }),
 );
 
 /** CSV export of the same filtered bookings the dashboard shows (no paging). */
-app.get('/admin/businesses/:id/bookings.csv', admin, (req, res) => {
+app.get('/admin/businesses/:id/bookings.csv', authenticate, businessAccess, (req, res) => {
   const business = businessOr404(req.params.id, res);
   if (!business) return;
   const status = req.query.status === 'confirmed' || req.query.status === 'cancelled' ? req.query.status : null;
@@ -520,7 +1142,7 @@ app.get('/admin/businesses/:id/bookings.csv', admin, (req, res) => {
 });
 
 /** Counts for the dashboard tabs, so pagination never hides the totals. */
-app.get('/admin/businesses/:id/bookings/counts', admin, (req, res) => {
+app.get('/admin/businesses/:id/bookings/counts', authenticate, businessAccess, (req, res) => {
   const id = parseId(req.params.id);
   if (!id) return res.status(400).json({ error: 'invalid business id' });
   const row = db
@@ -541,7 +1163,7 @@ app.get('/admin/businesses/:id/bookings/counts', admin, (req, res) => {
 });
 
 /** Dashboard KPI/overview: one call returns every number the owner needs. */
-app.get('/admin/businesses/:id/analytics', admin, (req, res) => {
+app.get('/admin/businesses/:id/analytics', authenticate, businessAccess, (req, res) => {
   const id = parseId(req.params.id);
   if (!id) return res.status(400).json({ error: 'invalid business id' });
   const business = db.prepare('select * from businesses where id=?').get(id);
@@ -550,7 +1172,7 @@ app.get('/admin/businesses/:id/analytics', admin, (req, res) => {
   return res.json(buildAnalytics(business, { days }));
 });
 
-app.get('/admin/businesses/:id/messages', admin, (req, res) => {
+app.get('/admin/businesses/:id/messages', authenticate, businessAccess, (req, res) => {
   const id = parseId(req.params.id);
   if (!id) return res.status(400).json({ error: 'invalid business id' });
   const { limit, offset } = page(req.query);
@@ -569,7 +1191,7 @@ app.get('/admin/businesses/:id/messages', admin, (req, res) => {
  * contact flags the dashboard needs. Grouping on the server keeps pagination
  * correct no matter how many messages a customer has written.
  */
-app.get('/admin/businesses/:id/conversations', admin, (req, res) => {
+app.get('/admin/businesses/:id/conversations', authenticate, businessAccess, (req, res) => {
   const business = businessOr404(req.params.id, res);
   if (!business) return;
   const { limit, offset } = page(req.query);
@@ -626,7 +1248,7 @@ function withTags(businessId, rows) {
   return rows.map((row) => ({ ...row, tags: byPhone.get(row.phone) ?? [] }));
 }
 
-app.get('/admin/businesses/:id/contacts', admin, (req, res) => {
+app.get('/admin/businesses/:id/contacts', authenticate, businessAccess, (req, res) => {
   const business = businessOr404(req.params.id, res);
   if (!business) return;
   const { limit, offset } = page(req.query);
@@ -652,7 +1274,7 @@ app.get('/admin/businesses/:id/contacts', admin, (req, res) => {
 });
 
 /** CSV export of contacts, honouring the same tag filter as the dashboard. */
-app.get('/admin/businesses/:id/contacts.csv', admin, (req, res) => {
+app.get('/admin/businesses/:id/contacts.csv', authenticate, businessAccess, (req, res) => {
   const business = businessOr404(req.params.id, res);
   if (!business) return;
   const tag = req.query.tag ? normalizeTag(req.query.tag) : '';
@@ -693,7 +1315,7 @@ app.get('/admin/businesses/:id/contacts.csv', admin, (req, res) => {
 });
 
 /** One contact, for the selected conversation header and composer. */
-app.get('/admin/businesses/:id/contacts/:phone', admin, (req, res) => {
+app.get('/admin/businesses/:id/contacts/:phone', authenticate, businessAccess, (req, res) => {
   const business = businessOr404(req.params.id, res);
   if (!business) return;
   const contact = getContact(business.id, normalizePhone(req.params.phone));
@@ -701,13 +1323,13 @@ app.get('/admin/businesses/:id/contacts/:phone', admin, (req, res) => {
   return res.json({ ...contact, tags: getContactTags(business.id, contact.phone) });
 });
 
-app.get('/admin/businesses/:id/tags', admin, (req, res) => {
+app.get('/admin/businesses/:id/tags', authenticate, businessAccess, (req, res) => {
   const business = businessOr404(req.params.id, res);
   if (!business) return;
   return res.json(listTags(business.id));
 });
 
-app.put('/admin/businesses/:id/contacts/:phone/tags', admin, (req, res) => {
+app.put('/admin/businesses/:id/contacts/:phone/tags', authenticate, businessAccess, (req, res) => {
   const business = businessOr404(req.params.id, res);
   if (!business) return;
   const phone = normalizePhone(req.params.phone);
@@ -721,7 +1343,7 @@ app.put('/admin/businesses/:id/contacts/:phone/tags', admin, (req, res) => {
   return res.json({ ...getContact(business.id, phone), tags });
 });
 
-app.post('/admin/businesses/:id/contacts/:phone/opt-out', admin, (req, res) => {
+app.post('/admin/businesses/:id/contacts/:phone/opt-out', authenticate, businessAccess, (req, res) => {
   const business = businessOr404(req.params.id, res);
   if (!business) return;
   if (typeof req.body?.opted_out !== 'boolean') return res.status(400).json({ error: 'opted_out must be a boolean' });
@@ -729,20 +1351,20 @@ app.post('/admin/businesses/:id/contacts/:phone/opt-out', admin, (req, res) => {
   return res.json(contact);
 });
 
-app.post('/admin/businesses/:id/contacts/:phone/resume-bot', admin, (req, res) => {
+app.post('/admin/businesses/:id/contacts/:phone/resume-bot', authenticate, businessAccess, (req, res) => {
   const business = businessOr404(req.params.id, res);
   if (!business) return;
   const contact = resumeAutomation(business.id, normalizePhone(req.params.phone));
   return res.json(contact);
 });
 
-app.get('/admin/businesses/:id/resources', admin, (req, res) => {
+app.get('/admin/businesses/:id/resources', authenticate, businessAccess, (req, res) => {
   const business = businessOr404(req.params.id, res);
   if (!business) return;
   return res.json(db.prepare('select * from resources where business_id=? order by id').all(business.id));
 });
 
-app.post('/admin/businesses/:id/resources', admin, (req, res) => {
+app.post('/admin/businesses/:id/resources', authenticate, businessAccess, (req, res) => {
   const business = businessOr404(req.params.id, res);
   if (!business) return;
   const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
@@ -754,7 +1376,7 @@ app.post('/admin/businesses/:id/resources', admin, (req, res) => {
   return res.status(201).json(db.prepare('select * from resources where id=?').get(result.lastInsertRowid));
 });
 
-app.patch('/admin/businesses/:id/resources/:resourceId', admin, (req, res) => {
+app.patch('/admin/businesses/:id/resources/:resourceId', authenticate, businessAccess, (req, res) => {
   const business = businessOr404(req.params.id, res);
   if (!business) return;
   const resourceId = parseId(req.params.resourceId);
@@ -780,7 +1402,7 @@ app.patch('/admin/businesses/:id/resources/:resourceId', admin, (req, res) => {
 
 const validMinutes = (n, max) => Number.isInteger(n) && n >= 0 && n <= max;
 
-app.get('/admin/businesses/:id/hours', admin, (req, res) => {
+app.get('/admin/businesses/:id/hours', authenticate, businessAccess, (req, res) => {
   const business = businessOr404(req.params.id, res);
   if (!business) return;
   return res.json(
@@ -845,7 +1467,7 @@ function replaceHours(business, body, res) {
 }
 
 /** Append one opening window, or replace a whole scope when `hours[]` is supplied. */
-app.post('/admin/businesses/:id/hours', admin, (req, res) => {
+app.post('/admin/businesses/:id/hours', authenticate, businessAccess, (req, res) => {
   const business = businessOr404(req.params.id, res);
   if (!business) return;
   if (Array.isArray(req.body?.hours)) return replaceHours(business, req.body, res);
@@ -868,19 +1490,19 @@ app.post('/admin/businesses/:id/hours', admin, (req, res) => {
 });
 
 /** Replace the opening windows for one scope (business-wide or one resource). */
-app.put('/admin/businesses/:id/hours', admin, (req, res) => {
+app.put('/admin/businesses/:id/hours', authenticate, businessAccess, (req, res) => {
   const business = businessOr404(req.params.id, res);
   if (!business) return;
   return replaceHours(business, req.body, res);
 });
 
-app.get('/admin/businesses/:id/holidays', admin, (req, res) => {
+app.get('/admin/businesses/:id/holidays', authenticate, businessAccess, (req, res) => {
   const business = businessOr404(req.params.id, res);
   if (!business) return;
   return res.json(db.prepare('select * from holidays where business_id=? order by date').all(business.id));
 });
 
-app.post('/admin/businesses/:id/holidays', admin, (req, res) => {
+app.post('/admin/businesses/:id/holidays', authenticate, businessAccess, (req, res) => {
   const business = businessOr404(req.params.id, res);
   if (!business) return;
   const date = typeof req.body?.date === 'string' ? req.body.date.trim() : '';
@@ -897,7 +1519,7 @@ app.post('/admin/businesses/:id/holidays', admin, (req, res) => {
   return res.status(201).json(db.prepare('select * from holidays where id=?').get(result.lastInsertRowid));
 });
 
-app.delete('/admin/businesses/:id/holidays/:holidayId', admin, (req, res) => {
+app.delete('/admin/businesses/:id/holidays/:holidayId', authenticate, businessAccess, (req, res) => {
   const business = businessOr404(req.params.id, res);
   if (!business) return;
   const holidayId = parseId(req.params.holidayId);
@@ -907,7 +1529,7 @@ app.delete('/admin/businesses/:id/holidays/:holidayId', admin, (req, res) => {
   return res.sendStatus(204);
 });
 
-app.get('/admin/businesses/:id/waitlist', admin, (req, res) => {
+app.get('/admin/businesses/:id/waitlist', authenticate, businessAccess, (req, res) => {
   const business = businessOr404(req.params.id, res);
   if (!business) return;
   const status = req.query.status ? String(req.query.status) : null;
@@ -919,13 +1541,14 @@ app.get('/admin/businesses/:id/waitlist', admin, (req, res) => {
 });
 
 // Staff-initiated cancellation from the dashboard.
-app.post('/admin/bookings/:id/cancel', admin, (req, res) => {
+app.post('/admin/bookings/:id/cancel', authenticate, (req, res) => {
   const id = parseId(req.params.id);
   if (!id) return res.status(400).json({ error: 'invalid booking id' });
   const booking = db.prepare('select * from bookings where id=?').get(id);
-  if (!booking) return res.status(404).json({ error: 'not found' });
+  if (!booking || !canAccessBusiness(req, booking.business_id)) return res.status(404).json({ error: 'not found' });
   if (booking.status === 'cancelled') return res.status(409).json({ error: 'booking is already cancelled' });
   db.prepare("update bookings set status='cancelled', reminder_queued_at=null where id=?").run(id);
+  logAudit(db, req, { businessId: booking.business_id, action: 'booking_cancelled', entity: 'booking', entityId: id });
   return res.json(db.prepare('select * from bookings where id=?').get(id));
 });
 
@@ -972,7 +1595,7 @@ function parseTemplateInput(template, res) {
   return { name, language, params };
 }
 
-app.post('/admin/businesses/:id/messages', admin, (req, res) => {
+app.post('/admin/businesses/:id/messages', authenticate, businessAccess, (req, res) => {
   const business = businessOr404(req.params.id, res);
   if (!business) return;
 
@@ -1097,7 +1720,7 @@ const broadcastSelect = `
 `;
 
 /** How many contacts could receive a campaign right now. */
-app.get('/admin/businesses/:id/broadcasts/audience', admin, (req, res) => {
+app.get('/admin/businesses/:id/broadcasts/audience', authenticate, businessAccess, (req, res) => {
   const business = businessOr404(req.params.id, res);
   if (!business) return;
   const row = db
@@ -1108,7 +1731,7 @@ app.get('/admin/businesses/:id/broadcasts/audience', admin, (req, res) => {
   return res.json({ total: Number(row?.total) || 0 });
 });
 
-app.get('/admin/businesses/:id/broadcasts', admin, (req, res) => {
+app.get('/admin/businesses/:id/broadcasts', authenticate, businessAccess, (req, res) => {
   const business = businessOr404(req.params.id, res);
   if (!business) return;
   const { limit, offset } = page(req.query);
@@ -1119,7 +1742,7 @@ app.get('/admin/businesses/:id/broadcasts', admin, (req, res) => {
   );
 });
 
-app.get('/admin/businesses/:id/broadcasts/:broadcastId', admin, (req, res) => {
+app.get('/admin/businesses/:id/broadcasts/:broadcastId', authenticate, businessAccess, (req, res) => {
   const business = businessOr404(req.params.id, res);
   if (!business) return;
   const id = parseId(req.params.broadcastId);
@@ -1131,7 +1754,7 @@ app.get('/admin/businesses/:id/broadcasts/:broadcastId', admin, (req, res) => {
   return res.json(broadcast);
 });
 
-app.get('/admin/businesses/:id/broadcasts/:broadcastId/recipients', admin, (req, res) => {
+app.get('/admin/businesses/:id/broadcasts/:broadcastId/recipients', authenticate, businessAccess, (req, res) => {
   const business = businessOr404(req.params.id, res);
   if (!business) return;
   const id = parseId(req.params.broadcastId);
@@ -1155,7 +1778,7 @@ app.get('/admin/businesses/:id/broadcasts/:broadcastId/recipients', admin, (req,
       );
 });
 
-app.post('/admin/businesses/:id/broadcasts', admin, (req, res) => {
+app.post('/admin/businesses/:id/broadcasts', authenticate, businessAccess, requireOwner, (req, res) => {
   const business = businessOr404(req.params.id, res);
   if (!business) return;
 
@@ -1269,7 +1892,7 @@ app.post('/admin/businesses/:id/broadcasts', admin, (req, res) => {
     .json(db.prepare(`${broadcastSelect} where b.id=? and b.business_id=?`).get(broadcastId, business.id));
 });
 
-app.post('/admin/businesses/:id/broadcasts/:broadcastId/cancel', admin, (req, res) => {
+app.post('/admin/businesses/:id/broadcasts/:broadcastId/cancel', authenticate, businessAccess, requireOwner, (req, res) => {
   const business = businessOr404(req.params.id, res);
   if (!business) return;
   const id = parseId(req.params.broadcastId);
@@ -1298,18 +1921,34 @@ app.post('/admin/businesses/:id/broadcasts/:broadcastId/cancel', admin, (req, re
   return res.json(db.prepare(`${broadcastSelect} where b.id=?`).get(id));
 });
 
-// outbox observability + manual retry for dead jobs
-app.get('/admin/outbox', admin, (req, res) => {
+// outbox observability + manual retry for dead jobs (scoped to the caller's businesses)
+app.get('/admin/outbox', authenticate, (req, res) => {
   const { limit, offset } = page(req.query);
   const status = req.query.status ? String(req.query.status) : null;
+  if (req.auth.kind === 'admin') {
+    return status
+      ? res.json(db.prepare('select * from outbox where status=? order by id desc limit ? offset ?').all(status, limit, offset))
+      : res.json(db.prepare('select * from outbox order by id desc limit ? offset ?').all(limit, offset));
+  }
+  const scope = 'business_id in (select business_id from memberships where user_id=?)';
   return status
-    ? res.json(db.prepare('select * from outbox where status=? order by id desc limit ? offset ?').all(status, limit, offset))
-    : res.json(db.prepare('select * from outbox order by id desc limit ? offset ?').all(limit, offset));
+    ? res.json(
+        db
+          .prepare(`select * from outbox where ${scope} and status=? order by id desc limit ? offset ?`)
+          .all(req.auth.user.id, status, limit, offset),
+      )
+    : res.json(
+        db
+          .prepare(`select * from outbox where ${scope} order by id desc limit ? offset ?`)
+          .all(req.auth.user.id, limit, offset),
+      );
 });
 
-app.post('/admin/outbox/:id/retry', admin, (req, res) => {
+app.post('/admin/outbox/:id/retry', authenticate, (req, res) => {
   const id = parseId(req.params.id);
   if (!id) return res.status(400).json({ error: 'invalid job id' });
+  const job = db.prepare('select id, business_id from outbox where id=?').get(id);
+  if (!job || !canAccessBusiness(req, job.business_id)) return res.status(404).json({ error: 'not found' });
   const changed = db
     .prepare("update outbox set status='pending', attempts=0, next_attempt_at=? where id=? and status='dead'")
     .run(Date.now(), id).changes;
@@ -1368,6 +2007,12 @@ app.use((req, res) => res.status(404).json({ error: 'not found' }));
 
 // eslint-disable-next-line no-unused-vars
 app.use((err, req, res, _next) => {
+  if (err?.type === 'entity.parse.failed') {
+    return res.status(400).json({ error: 'invalid JSON body' });
+  }
+  if (err?.type === 'entity.too.large') {
+    return res.status(413).json({ error: 'request body too large' });
+  }
   logger.error('request failed', err, { method: req.method, path: req.path });
   if (res.headersSent) return res.end();
   return res.status(500).json({ error: 'internal server error' });

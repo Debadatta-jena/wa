@@ -1,5 +1,8 @@
 import "server-only";
 
+import { cookies } from "next/headers";
+
+import { SESSION_COOKIE, verifySession } from "@/lib/session";
 import type { ApiResult } from "@/lib/types";
 
 /** Base URL of the existing booking bot API. Server-side only. */
@@ -12,13 +15,25 @@ function adminKey(): string | undefined {
   return key && key.trim() ? key.trim() : undefined;
 }
 
+/**
+ * How a server-side call authenticates:
+ * - `user`: the signed-in staff member's opaque session (tenant isolation is
+ *   enforced by the API against their memberships).
+ * - `key`: the legacy shared admin key (only for the public chat fallback).
+ * - `none`: public endpoints that need no credentials (cached chat profile).
+ */
+export type ApiAuth = "user" | "key" | "none";
+
 interface RequestOptions {
   method?: "GET" | "POST" | "PATCH" | "PUT" | "DELETE";
   body?: unknown;
+  auth?: ApiAuth;
   /** Abort after this many milliseconds. Defaults to 7000ms. */
   timeoutMs?: number;
   /** Cache the response in the Next.js data cache for this many seconds. */
   revalidateSeconds?: number;
+  /** Use this bearer token instead of reading the session cookie. */
+  token?: string;
 }
 
 interface ErrorBody {
@@ -38,29 +53,60 @@ function extractError(body: unknown, fallback: string): { error: string; details
   return { error: fallback };
 }
 
+type AuthHeaders =
+  | { ok: true; headers: Record<string, string> }
+  | { ok: false; failure: Extract<ApiResult<never>, { ok: false }> };
+
+async function authHeaders(auth: ApiAuth, token?: string): Promise<AuthHeaders> {
+  if (auth === "none") return { ok: true, headers: {} };
+  if (auth === "key") {
+    const key = adminKey();
+    return key
+      ? { ok: true, headers: { "x-api-key": key } }
+      : {
+          ok: false,
+          failure: {
+            ok: false,
+            status: 500,
+            error: "DASHBOARD_KEY is not configured on the dashboard server.",
+            notFound: false,
+          },
+        };
+  }
+  // A caller-provided token is already the raw API session token.
+  if (token) return { ok: true, headers: { authorization: `Bearer ${token}` } };
+  const cookieValue = (await cookies()).get(SESSION_COOKIE)?.value;
+  const payload = cookieValue ? await verifySession(cookieValue) : null;
+  return payload
+    ? { ok: true, headers: { authorization: `Bearer ${payload.token}` } }
+    : {
+        ok: false,
+        failure: {
+          ok: false,
+          status: 401,
+          error: "Your session expired. Sign in again.",
+          notFound: false,
+        },
+      };
+}
+
 /**
- * Call the admin API from the server. Never throws: failures are returned as
+ * Call the booking API from the server. Never throws: failures are returned as
  * a discriminated union so pages can render real error/empty states.
  */
 export async function apiRequest<T>(path: string, options: RequestOptions = {}): Promise<ApiResult<T>> {
-  const key = adminKey();
-  if (!key) {
-    return {
-      ok: false,
-      status: 0,
-      error: "DASHBOARD_KEY is not configured on the dashboard server.",
-      notFound: false,
-    };
-  }
+  const { method = "GET", body, timeoutMs = 7000, revalidateSeconds, auth: authMode = "user", token } = options;
 
-  const { method = "GET", body, timeoutMs = 7000, revalidateSeconds } = options;
+  const auth = await authHeaders(authMode, token);
+  if (!auth.ok) return auth.failure;
+
   const url = `${apiBase()}${path.startsWith("/") ? path : `/${path}`}`;
 
   try {
     const res = await fetch(url, {
       method,
       headers: {
-        "x-api-key": key,
+        ...auth.headers,
         ...(body !== undefined ? { "content-type": "application/json" } : {}),
       },
       body: body !== undefined ? JSON.stringify(body) : undefined,
@@ -107,13 +153,18 @@ export function apiGet<T>(path: string, timeoutMs = 7000): Promise<ApiResult<T>>
   return apiRequest<T>(path, { method: "GET", timeoutMs });
 }
 
+/** Validate a bearer token (used before trusting a session cookie's contents). */
+export function apiGetWithToken<T>(path: string, token: string): Promise<ApiResult<T>> {
+  return apiRequest<T>(path, { method: "GET", token });
+}
+
 /**
- * GET that is cached in Next's data cache. Only for public, slow-changing data
- * (the business profile shown on the chat page); anything staff can change and
- * then expect to see immediately must stay uncached.
+ * GET that is cached in Next's data cache and needs no credentials. Only for
+ * public, slow-changing data (the customer chat profile); anything staff can
+ * change and then expect to see immediately must stay uncached.
  */
 export function apiGetCached<T>(path: string, revalidateSeconds: number): Promise<ApiResult<T>> {
-  return apiRequest<T>(path, { method: "GET", revalidateSeconds });
+  return apiRequest<T>(path, { method: "GET", auth: "none", revalidateSeconds });
 }
 
 export function apiSend<T>(
@@ -131,14 +182,14 @@ export function apiSend<T>(
 export async function apiDownload(
   path: string,
 ): Promise<{ ok: true; response: Response } | { ok: false; status: number; error: string }> {
-  const key = adminKey();
-  if (!key) {
-    return { ok: false, status: 500, error: "DASHBOARD_KEY is not configured on the dashboard server." };
+  const auth = await authHeaders("user");
+  if (!auth.ok) {
+    return { ok: false, status: auth.failure.status || 500, error: auth.failure.error };
   }
   const url = `${apiBase()}${path.startsWith("/") ? path : `/${path}`}`;
   try {
     const response = await fetch(url, {
-      headers: { "x-api-key": key },
+      headers: auth.headers,
       cache: "no-store",
       signal: AbortSignal.timeout(15000),
     });

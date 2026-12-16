@@ -19,6 +19,13 @@ export interface Business {
   id: number;
   name: string;
   phone_number_id: string;
+  /** Public URL segment used by /chat/<slug>. */
+  slug?: string | null;
+  /** Role of the signed-in user in this business (from the API session). */
+  role?: string | null;
+  plan?: string | null;
+  subscription_status?: string | null;
+  trial_ends_at?: number | null;
   wa_token?: string | null;
   info?: string | null;
   /** JSON-encoded array of Service objects. */

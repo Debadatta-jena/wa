@@ -1,11 +1,18 @@
 /**
- * Session token helpers that work in both the Edge middleware runtime and
- * Node server actions. The token is `<expiryEpochMs>.<hmac-sha256-base64url>`.
- * The admin API key itself is never stored in the cookie.
+ * Session cookie helpers that work in both the Edge middleware runtime and
+ * Node server actions. The cookie carries the opaque API session token plus its
+ * expiry, signed with HMAC-SHA256 using DASHBOARD_SECRET:
+ *
+ *   base64url(JSON { t: token, e: expiryEpochMs }) + "." + base64url(HMAC)
+ *
+ * The token itself is only a random string; the API stores its SHA-256 hash, so
+ * a leaked database does not leak usable sessions. Passwords and API keys never
+ * touch the cookie.
  */
 
 export const SESSION_COOKIE = "sid";
-export const SESSION_TTL_SECONDS = 12 * 60 * 60;
+/** Mirrors the API session lifetime (7 days). */
+export const SESSION_TTL_SECONDS = 7 * 24 * 60 * 60;
 
 const DEV_FALLBACK_SECRET = "insecure-dev-only-dashboard-secret-change-me-0123456789";
 
@@ -37,6 +44,12 @@ export function hasStrongSecret(): boolean {
   return Boolean(configured && configured.length >= 16);
 }
 
+export interface SessionPayload {
+  /** Opaque API session token (sent as `Authorization: Bearer`). */
+  token: string;
+  expiresAt: number;
+}
+
 function bytesToBase64Url(bytes: Uint8Array): string {
   let binary = "";
   for (const byte of bytes) binary += String.fromCharCode(byte);
@@ -52,6 +65,14 @@ function base64UrlToBytes(value: string): Uint8Array<ArrayBuffer> {
   return bytes;
 }
 
+function encodeText(text: string): string {
+  return bytesToBase64Url(new TextEncoder().encode(text));
+}
+
+function decodeText(value: string): string {
+  return new TextDecoder().decode(base64UrlToBytes(value));
+}
+
 async function hmacKey(): Promise<CryptoKey> {
   return crypto.subtle.importKey(
     "raw",
@@ -62,32 +83,40 @@ async function hmacKey(): Promise<CryptoKey> {
   );
 }
 
-/** Create a signed session token valid for `ttlSeconds`. */
-export async function signSession(ttlSeconds: number = SESSION_TTL_SECONDS): Promise<string> {
-  const expiresAt = Date.now() + ttlSeconds * 1000;
-  const payload = String(expiresAt);
+async function sign(payload: string): Promise<string> {
   const signature = await crypto.subtle.sign("HMAC", await hmacKey(), new TextEncoder().encode(payload));
-  return `${payload}.${bytesToBase64Url(new Uint8Array(signature))}`;
+  return bytesToBase64Url(new Uint8Array(signature));
 }
 
-/** Verify signature and expiry. Returns false for anything malformed. */
-export async function verifySession(token: string | undefined | null): Promise<boolean> {
-  if (!token) return false;
-  const [payload, signature, ...rest] = token.split(".");
-  if (!payload || !signature || rest.length) return false;
+/** Create a signed cookie value for an API session token. */
+export async function signSession(
+  token: string,
+  expiresAt: number = Date.now() + SESSION_TTL_SECONDS * 1000,
+): Promise<string> {
+  const payload = encodeText(JSON.stringify({ t: token, e: expiresAt }));
+  return `${payload}.${await sign(payload)}`;
+}
 
-  const expiresAt = Number(payload);
-  if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) return false;
+/** Verify signature and expiry. Returns null for anything malformed. */
+export async function verifySession(value: string | undefined | null): Promise<SessionPayload | null> {
+  if (!value) return null;
+  const [payload, signature, ...rest] = value.split(".");
+  if (!payload || !signature || rest.length) return null;
 
   try {
-    const signatureBytes = base64UrlToBytes(signature);
-    return await crypto.subtle.verify(
+    const valid = await crypto.subtle.verify(
       "HMAC",
       await hmacKey(),
-      signatureBytes,
+      base64UrlToBytes(signature),
       new TextEncoder().encode(payload),
     );
+    if (!valid) return null;
+    const parsed = JSON.parse(decodeText(payload)) as { t?: unknown; e?: unknown };
+    const token = typeof parsed.t === "string" ? parsed.t : "";
+    const expiresAt = Number(parsed.e);
+    if (!token || !Number.isFinite(expiresAt) || expiresAt <= Date.now()) return null;
+    return { token, expiresAt };
   } catch {
-    return false;
+    return null;
   }
 }

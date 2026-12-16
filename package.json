@@ -13,6 +13,7 @@
     "worker": "node --env-file=.env src/worker-run.js",
     "seed": "node --env-file=.env src/seed.js",
     "backup": "node --env-file=.env src/backup.js",
+    "owner": "node --env-file=.env scripts/create-owner.js",
     "smoke": "node --env-file=.env scripts/smoke.js",
     "test": "node --test \"tests/*.test.js\""
   },

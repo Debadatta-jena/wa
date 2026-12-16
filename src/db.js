@@ -120,6 +120,55 @@ create table if not exists contact_tags(
   tag text not null,
   created_at integer,
   unique(business_id, phone, tag));
+-- SaaS accounts: users sign in with email + password, memberships grant access
+-- to one or more businesses with a role. API sessions are opaque random tokens
+-- stored only as SHA-256 hashes.
+create table if not exists users(
+  id integer primary key,
+  email text not null unique collate nocase,
+  password_hash text not null,
+  name text,
+  created_at integer not null,
+  disabled_at integer);
+create table if not exists user_sessions(
+  token_hash text primary key,
+  user_id integer not null,
+  created_at integer not null,
+  expires_at integer not null,
+  last_seen_at integer,
+  ip text,
+  user_agent text);
+create table if not exists memberships(
+  user_id integer not null,
+  business_id integer not null,
+  role text not null default 'staff',
+  created_at integer not null,
+  primary key(user_id, business_id));
+create table if not exists invitations(
+  id integer primary key,
+  business_id integer not null,
+  email text not null,
+  role text not null default 'staff',
+  token_hash text not null unique,
+  invited_by integer,
+  created_at integer not null,
+  expires_at integer not null);
+create table if not exists password_resets(
+  token_hash text primary key,
+  user_id integer not null,
+  created_at integer not null,
+  expires_at integer not null);
+create table if not exists audit_log(
+  id integer primary key,
+  business_id integer,
+  actor_type text not null,
+  actor_id integer,
+  action text not null,
+  entity text,
+  entity_id text,
+  detail text,
+  ip text,
+  ts integer not null);
 `);
 
 // --- schema migrations (additive, safe to run on an existing data.db) ---
@@ -146,9 +195,40 @@ addColumn('bookings', 'reference', 'text');
 addColumn('bookings', 'source', "text default 'whatsapp'");
 addColumn('broadcasts', 'audience', 'text');
 addColumn('businesses', 'currency', "text default 'USD'");
+addColumn('businesses', 'slug', 'text');
+addColumn('businesses', 'created_at', 'integer');
+addColumn('businesses', 'plan', "text default 'free'");
+addColumn('businesses', 'subscription_status', 'text');
+addColumn('businesses', 'stripe_customer_id', 'text');
+addColumn('businesses', 'stripe_subscription_id', 'text');
+addColumn('businesses', 'trial_ends_at', 'integer');
 
 // carry over the old boolean flag so we never re-send reminders that already went out
 db.exec('update bookings set reminded_at = start_ts where reminded = 1 and reminded_at is null');
+
+// Backfill public slugs + timestamps for businesses created before multi-tenancy.
+{
+  const base = (raw) =>
+    String(raw ?? '')
+      .normalize('NFKD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 48)
+      .replace(/-+$/g, '') || 'business';
+  const taken = db.prepare('select 1 from businesses where slug=? and id<>? limit 1');
+  const rows = db.prepare("select id, name from businesses where slug is null or slug=''").all();
+  const now = Date.now();
+  for (const row of rows) {
+    const root = base(row.name);
+    let slug = root;
+    for (let i = 2; taken.get(slug, row.id) && i < 500; i += 1) slug = `${root}-${i}`;
+    db.prepare('update businesses set slug=?, created_at=coalesce(created_at, ?) where id=?').run(slug, now, row.id);
+  }
+  db.prepare('update businesses set created_at=? where created_at is null').run(now);
+  db.prepare('update businesses set trial_ends_at=? where trial_ends_at is null').run(now + 14 * 24 * 3600 * 1000);
+}
 
 db.exec(`
 create index if not exists idx_bookings_biz_start on bookings(business_id, start_ts);
@@ -176,6 +256,12 @@ create index if not exists idx_broadcast_recipients_broadcast on broadcast_recip
 create index if not exists idx_broadcast_recipients_outbox on broadcast_recipients(outbox_id);
 create index if not exists idx_contact_tags_business_tag on contact_tags(business_id, tag);
 create index if not exists idx_contact_tags_phone on contact_tags(business_id, phone);
+create unique index if not exists idx_businesses_slug on businesses(slug);
+create unique index if not exists idx_users_email on users(email);
+create index if not exists idx_user_sessions_user on user_sessions(user_id);
+create index if not exists idx_user_sessions_expires on user_sessions(expires_at);
+create index if not exists idx_memberships_business on memberships(business_id);
+create index if not exists idx_audit_business_ts on audit_log(business_id, ts);
 `);
 
 /** Drop dedupe rows older than the retention window. */

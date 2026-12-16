@@ -1,12 +1,12 @@
 import { apiDownload } from "@/lib/api";
-import { isAuthenticated } from "@/lib/auth";
+import { getSession } from "@/lib/auth";
 import { getPrimaryBusiness } from "@/lib/data";
 
 export const dynamic = "force-dynamic";
 
 /** Authenticated contacts CSV passthrough. */
 export async function GET(request: Request) {
-  if (!(await isAuthenticated())) {
+  if (!(await getSession())) {
     return new Response("Unauthorized", { status: 401 });
   }
   const { business } = await getPrimaryBusiness();

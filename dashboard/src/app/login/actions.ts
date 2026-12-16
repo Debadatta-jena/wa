@@ -2,8 +2,8 @@
 
 import { redirect } from "next/navigation";
 
-import { apiBase } from "@/lib/api";
-import { createSessionCookie } from "@/lib/auth";
+import { createSessionCookie, safeNext } from "@/lib/auth";
+import { postAuth, type AuthSessionResponse } from "@/lib/auth-api";
 import { hasStrongSecret } from "@/lib/session";
 
 export interface LoginState {
@@ -18,33 +18,14 @@ export async function loginAction(_prev: LoginState, formData: FormData): Promis
     };
   }
 
-  const key = String(formData.get("key") ?? "").trim();
-  if (!key) {
-    return { error: "Enter your admin key to continue." };
-  }
+  const email = String(formData.get("email") ?? "").trim();
+  const password = String(formData.get("password") ?? "");
+  const next = safeNext(formData.get("next"));
+  if (!email || !password) return { error: "Enter your email and password." };
 
-  try {
-    const res = await fetch(`${apiBase()}/admin/businesses?limit=1`, {
-      headers: { "x-api-key": key },
-      cache: "no-store",
-      signal: AbortSignal.timeout(8000),
-    });
+  const result = await postAuth<AuthSessionResponse>("/auth/login", { email, password });
+  if (!result.ok) return { error: result.error };
 
-    if (res.status === 401 || res.status === 403) {
-      return { error: "That admin key was rejected by the API." };
-    }
-    if (res.status === 503) {
-      return { error: "The admin API is disabled on the server (ADMIN_KEY is not configured)." };
-    }
-    if (!res.ok) {
-      return { error: `The API returned an unexpected status (${res.status}).` };
-    }
-  } catch {
-    return {
-      error: "Could not reach the API server. Make sure it is running and API_URL is correct.",
-    };
-  }
-
-  await createSessionCookie();
-  redirect("/");
+  await createSessionCookie(result.data.token, result.data.expires_at);
+  redirect(next);
 }

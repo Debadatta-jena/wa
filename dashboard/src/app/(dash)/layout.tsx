@@ -11,7 +11,7 @@ export const metadata: Metadata = {
 };
 
 export default async function DashboardLayout({ children }: { children: React.ReactNode }) {
-  await requireSession();
+  const session = await requireSession();
   const { business, reachable, status } = await getPrimaryBusiness();
 
   const offline = !reachable;
@@ -22,13 +22,18 @@ export default async function DashboardLayout({ children }: { children: React.Re
   if (business) subtitleParts.push("WhatsApp Business");
   if (tz) subtitleParts.push(tz);
   if (offline) subtitleParts.push(status ? `API error ${status}` : "API unreachable");
-  if (!business && reachable) subtitleParts.push("Create a business through the API");
+  if (!business && reachable) subtitleParts.push("Create a business to get started");
 
   return (
     <AppShell
       businessName={businessName}
       businessSubtitle={subtitleParts.join(" · ") || "Staff dashboard"}
       offline={offline}
+      businesses={session.businesses}
+      currentBusinessId={business?.id ?? null}
+      role={typeof business?.role === "string" ? business.role : null}
+      userEmail={session.user.email}
+      chatPath={business?.slug ? `/chat/${business.slug}` : "/chat"}
     >
       {children}
     </AppShell>

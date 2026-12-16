@@ -23,7 +23,7 @@ services:
       retries: 3
       start_period: 20s
 
-  # Staff dashboard. Server-side calls only; the admin key stays in this container.
+  # Staff dashboard. Server-side calls only; no API key reaches the browser.
   dashboard:
     build: ./dashboard
     restart: unless-stopped
@@ -31,11 +31,13 @@ services:
       NODE_ENV: production
       PORT: 3100
       API_URL: http://app:3000
+      # Only needed for the legacy single-business /chat page.
       DASHBOARD_KEY: ${ADMIN_KEY:?set ADMIN_KEY in .env}
       DASHBOARD_SECRET: ${DASHBOARD_SECRET:?set DASHBOARD_SECRET in .env}
       # Only set this when the API is published on a different origin than the
       # dashboard. Empty = use the dashboard origin (Caddy routes /calendar).
       PUBLIC_API_URL: ${PUBLIC_API_URL:-}
+      PUBLIC_APP_URL: ${PUBLIC_APP_URL:-}
     ports:
       - "127.0.0.1:3100:3100"   # only reachable by the proxy / SSH tunnel
     stop_grace_period: 15s

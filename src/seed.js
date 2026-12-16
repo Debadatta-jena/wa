@@ -1,4 +1,5 @@
 import db from './db.js';
+import { uniqueSlug } from './slug.js';
 
 // Idempotent demo tenant for /simulate and local testing: remove the old demo
 // data first so re-seeding leaves no orphaned bookings/messages behind.
@@ -18,12 +19,15 @@ if (existing) {
   db.prepare('delete from holidays where business_id=?').run(existing.id);
   db.prepare('delete from hours where business_id=?').run(existing.id);
   db.prepare('delete from resources where business_id=?').run(existing.id);
+  db.prepare('delete from invitations where business_id=?').run(existing.id);
+  db.prepare('delete from memberships where business_id=?').run(existing.id);
+  db.prepare('delete from audit_log where business_id=?').run(existing.id);
   db.prepare('delete from businesses where id=?').run(existing.id);
 }
 
 const result = db
   .prepare(
-    'insert into businesses(name,phone_number_id,info,services,open_hour,close_hour,slot_minutes,days,timezone,model,currency) values(?,?,?,?,?,?,?,?,?,?,?)',
+    "insert into businesses(name,phone_number_id,info,services,open_hour,close_hour,slot_minutes,days,timezone,model,currency,slug,created_at,plan,trial_ends_at) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
   )
   .run(
     'Glow Studio',
@@ -41,6 +45,10 @@ const result = db
     'Asia/Kolkata',
     null,
     'USD',
+    uniqueSlug(db, 'Glow Studio'),
+    Date.now(),
+    'free',
+    null,
   );
 
 // Two staff, business-wide 09:00-18:00 Monday-Saturday, closed Monday next week.

@@ -11,29 +11,37 @@ import { Label } from "@/components/ui/label";
 
 const initialState: LoginState = {};
 
-export function LoginForm() {
+export function LoginForm({ next }: { next?: string }) {
   const [state, formAction, pending] = useActionState(loginAction, initialState);
 
   return (
     <form action={formAction} className="space-y-4">
       {state.error ? <Alert variant="error">{state.error}</Alert> : null}
+      {next ? <input type="hidden" name="next" value={next} /> : null}
 
       <div className="space-y-2">
-        <Label htmlFor="admin-key">Admin key</Label>
+        <Label htmlFor="email">Email</Label>
         <Input
-          id="admin-key"
-          name="key"
-          type="password"
-          autoComplete="current-password"
+          id="email"
+          name="email"
+          type="email"
+          autoComplete="email"
           autoFocus
           required
-          placeholder="x-api-key value"
-          aria-describedby="admin-key-help"
+          placeholder="owner@salon.com"
         />
-        <p id="admin-key-help" className="text-xs text-muted-foreground">
-          The key is sent to this dashboard&apos;s server only, verified against the API, and never
-          stored in your browser. Your session lasts 12 hours.
-        </p>
+      </div>
+
+      <div className="space-y-2">
+        <Label htmlFor="password">Password</Label>
+        <Input
+          id="password"
+          name="password"
+          type="password"
+          autoComplete="current-password"
+          required
+          minLength={8}
+        />
       </div>
 
       <Button type="submit" className="w-full" disabled={pending}>

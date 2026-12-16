@@ -4,6 +4,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import * as React from "react";
 
+import { selectBusinessAction } from "@/actions/session";
 import { HealthDot } from "@/components/health-dot";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/cn";
@@ -24,16 +25,20 @@ interface NavItem {
   href: string;
   label: string;
   icon: React.ComponentType<React.SVGProps<SVGSVGElement>>;
+  ownerOnly?: boolean;
 }
 
 const NAV_ITEMS: NavItem[] = [
   { href: "/", label: "Overview", icon: OverviewIcon },
   { href: "/conversations", label: "Conversations", icon: ChatIcon },
-  { href: "/broadcasts", label: "Broadcasts", icon: MegaphoneIcon },
   { href: "/bookings", label: "Bookings", icon: CalendarIcon },
   { href: "/schedule", label: "Schedule", icon: ClockIcon },
-  { href: "/outbox", label: "Outbox", icon: OutboxIcon },
   { href: "/contacts", label: "Contacts", icon: ContactsIcon },
+  { href: "/broadcasts", label: "Broadcasts", icon: MegaphoneIcon, ownerOnly: true },
+  { href: "/outbox", label: "Outbox", icon: OutboxIcon },
+  { href: "/staff", label: "Staff", icon: ContactsIcon, ownerOnly: true },
+  { href: "/billing", label: "Billing", icon: MegaphoneIcon, ownerOnly: true },
+  { href: "/audit", label: "Audit log", icon: OutboxIcon, ownerOnly: true },
   { href: "/settings", label: "Settings", icon: SettingsIcon },
 ];
 
@@ -42,11 +47,12 @@ function isActive(pathname: string, href: string): boolean {
   return pathname === href || pathname.startsWith(`${href}/`);
 }
 
-function NavLinks({ onNavigate }: { onNavigate?: () => void }) {
+function NavLinks({ role, onNavigate }: { role: string | null; onNavigate?: () => void }) {
   const pathname = usePathname();
+  const owner = role === "owner";
   return (
     <nav aria-label="Main" className="space-y-1">
-      {NAV_ITEMS.map((item) => {
+      {NAV_ITEMS.filter((item) => !item.ownerOnly || owner).map((item) => {
         const active = isActive(pathname, item.href);
         const Icon = item.icon;
         return (
@@ -68,33 +74,6 @@ function NavLinks({ onNavigate }: { onNavigate?: () => void }) {
           </Link>
         );
       })}
-      <div className="mt-4 border-t border-sidebar-border/60 pt-3">
-        <p className="px-3 pb-1.5 text-[10.5px] font-semibold uppercase tracking-[0.08em] text-muted-foreground/70">
-          Customer facing
-        </p>
-        <a
-          href="/chat"
-          target="_blank"
-          rel="noreferrer"
-          title="Opens the customer chat window in a new tab"
-          className="group flex items-center gap-3 rounded-md px-3 py-2 text-sm font-medium text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-        >
-          <ChatIcon className="h-4 w-4 shrink-0" />
-          Chat window
-          <svg
-            viewBox="0 0 24 24"
-            width="13"
-            height="13"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="2"
-            aria-hidden="true"
-            className="ml-auto opacity-60 transition-opacity group-hover:opacity-100"
-          >
-            <path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5" strokeLinecap="round" strokeLinejoin="round" />
-          </svg>
-        </a>
-      </div>
     </nav>
   );
 }
@@ -103,16 +82,55 @@ interface AppShellProps {
   businessName: string;
   businessSubtitle: string;
   offline: boolean;
+  businesses: Array<{ id: number; name: string }>;
+  currentBusinessId: number | null;
+  role: string | null;
+  userEmail: string;
+  chatPath: string;
   children: React.ReactNode;
 }
 
-export function AppShell({ businessName, businessSubtitle, offline, children }: AppShellProps) {
+export function AppShell({
+  businessName,
+  businessSubtitle,
+  offline,
+  businesses,
+  currentBusinessId,
+  role,
+  userEmail,
+  chatPath,
+  children,
+}: AppShellProps) {
   const [mobileOpen, setMobileOpen] = React.useState(false);
   const pathname = usePathname();
 
   React.useEffect(() => {
     setMobileOpen(false);
   }, [pathname]);
+
+  const switcher =
+    businesses.length > 1 ? (
+      <form action={selectBusinessAction} className="hidden items-center gap-1 md:flex">
+        <label htmlFor="business-switcher" className="sr-only">
+          Business
+        </label>
+        <select
+          id="business-switcher"
+          name="businessId"
+          defaultValue={currentBusinessId ?? businesses[0]?.id}
+          className="h-8 max-w-[12rem] rounded-md border bg-background px-2 text-xs"
+        >
+          {businesses.map((business) => (
+            <option key={business.id} value={business.id}>
+              {business.name}
+            </option>
+          ))}
+        </select>
+        <Button type="submit" variant="ghost" size="sm">
+          Switch
+        </Button>
+      </form>
+    ) : null;
 
   return (
     <div className="min-h-screen bg-background md:grid md:grid-cols-[15rem_minmax(0,1fr)]">
@@ -129,11 +147,39 @@ export function AppShell({ businessName, businessSubtitle, offline, children }: 
           </div>
         </div>
         <div className="flex-1 overflow-y-auto p-3">
-          <NavLinks />
+          <NavLinks role={role} />
+          <div className="mt-4 border-t border-sidebar-border/60 pt-3">
+            <p className="px-3 pb-1.5 text-[10.5px] font-semibold uppercase tracking-[0.08em] text-muted-foreground/70">
+              Customer facing
+            </p>
+            <a
+              href={chatPath}
+              target="_blank"
+              rel="noreferrer"
+              title="Opens the customer chat window in a new tab"
+              className="group flex items-center gap-3 rounded-md px-3 py-2 text-sm font-medium text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              <ChatIcon className="h-4 w-4 shrink-0" />
+              Chat window
+              <svg
+                viewBox="0 0 24 24"
+                width="13"
+                height="13"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                aria-hidden="true"
+                className="ml-auto opacity-60 transition-opacity group-hover:opacity-100"
+              >
+                <path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+            </a>
+          </div>
         </div>
         <div className="border-t p-3">
+          <p className="truncate text-[11px] font-medium">{userEmail}</p>
           <p className="text-[11px] leading-relaxed text-muted-foreground">
-            Data is read from the booking API server-side. Admin keys never reach this browser.
+            {role ? `${role} · ` : ""}Data is read from the booking API server-side.
           </p>
         </div>
       </aside>
@@ -157,6 +203,8 @@ export function AppShell({ businessName, businessSubtitle, offline, children }: 
             <p className="truncate text-[11px] leading-4 text-muted-foreground">{businessSubtitle}</p>
           </div>
 
+          {switcher}
+
           {offline ? (
             <span
               title="The booking API is unreachable. Showing empty states."
@@ -177,7 +225,7 @@ export function AppShell({ businessName, businessSubtitle, offline, children }: 
 
         {mobileOpen ? (
           <div id="mobile-nav" className="border-b bg-sidebar p-3 md:hidden">
-            <NavLinks onNavigate={() => setMobileOpen(false)} />
+            <NavLinks role={role} onNavigate={() => setMobileOpen(false)} />
             <form action="/logout" method="post" className="mt-3 border-t pt-3">
               <Button type="submit" variant="outline" size="sm" className="w-full">
                 Sign out

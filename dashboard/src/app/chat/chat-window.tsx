@@ -52,7 +52,7 @@ function HeaderIcon({ children, label }: { children: React.ReactNode; label: str
   );
 }
 
-export function ChatWindow({ profile }: { profile: ChatProfile }) {
+export function ChatWindow({ profile, slug }: { profile: ChatProfile; slug?: string }) {
   const [messages, setMessages] = React.useState<Message[]>([]);
   const [input, setInput] = React.useState("");
   const [typing, setTyping] = React.useState(false);
@@ -149,6 +149,7 @@ export function ChatWindow({ profile }: { profile: ChatProfile }) {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
+          ...(slug ? { slug } : {}),
           service: state.service,
           date: state.date,
           minutes: Number(state.time),

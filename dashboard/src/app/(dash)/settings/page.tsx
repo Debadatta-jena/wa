@@ -108,7 +108,7 @@ export default async function SettingsPage() {
           </CardDescription>
         </CardHeader>
         <CardContent>
-          <ChatLink />
+          <ChatLink path={business.slug ? `/chat/${business.slug}` : "/chat"} />
         </CardContent>
       </Card>
     </>

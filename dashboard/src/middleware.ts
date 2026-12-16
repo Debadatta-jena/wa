@@ -2,7 +2,21 @@ import { NextResponse, type NextRequest } from "next/server";
 
 import { SESSION_COOKIE, verifySession } from "@/lib/session";
 
-const PUBLIC_PREFIXES = ["/_next", "/api/health", "/api/chat", "/favicon.ico", "/robots.txt", "/chat"];
+/**
+ * Public paths: the customer chat, the auth pages and the endpoints they call.
+ * `/login` is always reachable - redirecting a signed-in-looking cookie away
+ * from it would loop when the API session was revoked server-side.
+ */
+const PUBLIC_PREFIXES = [
+  "/_next",
+  "/api/health",
+  "/api/chat",
+  "/favicon.ico",
+  "/robots.txt",
+  "/chat",
+  "/login",
+  "/signup",
+];
 
 export async function middleware(request: NextRequest) {
   const { pathname, search } = request.nextUrl;
@@ -12,24 +26,17 @@ export async function middleware(request: NextRequest) {
   }
 
   const token = request.cookies.get(SESSION_COOKIE)?.value;
-  let authenticated = false;
+  let session = null;
   try {
-    authenticated = await verifySession(token);
+    session = await verifySession(token);
   } catch {
     // In production a missing/short DASHBOARD_SECRET makes signing throw. Never
-    // crash the whole app: send people to /login, where the action explains
+    // crash the whole app: send people to /login, where the page explains
     // exactly which variable to configure.
-    authenticated = false;
+    session = null;
   }
 
-  if (pathname === "/login") {
-    if (authenticated) {
-      return NextResponse.redirect(new URL("/", request.url));
-    }
-    return NextResponse.next();
-  }
-
-  if (!authenticated) {
+  if (!session) {
     const loginUrl = new URL("/login", request.url);
     loginUrl.searchParams.set("next", `${pathname}${search}`);
     return NextResponse.redirect(loginUrl);

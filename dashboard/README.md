@@ -1,8 +1,8 @@
 # WhatsApp Booking Dashboard
 
-A staff-facing management dashboard for the existing WhatsApp booking bot. It is a
-separate Next.js 15 app that talks to the bot's Express admin API **server-side**.
-The admin API key is never sent to the browser.
+A staff-facing management dashboard for the WhatsApp booking bot. It is a
+separate Next.js 15 app that talks to the bot's Express API **server-side** with the
+signed-in user's session. No API key is ever sent to the browser.
 
 ## Stack
 
@@ -27,8 +27,7 @@ npm install                          # first time only
 npm run dev -- -p 3100
 ```
 
-Open <http://localhost:3100> and sign in with the admin key
-(`dev-admin-key-0123456789` in the repo's `.env`).
+Open <http://localhost:3100>, sign up at `/signup` (or sign in) and use the dashboard.
 
 Production-style build:
 
@@ -47,8 +46,10 @@ Create `dashboard/.env.local` (git-ignored) from `.env.local.example`:
 | Variable           | Required | Purpose                                                                 |
 | ------------------ | -------- | ----------------------------------------------------------------------- |
 | `API_URL`          | yes      | Base URL of the booking bot API. Default `http://localhost:3000`.       |
-| `DASHBOARD_KEY`    | yes      | Admin key sent as `x-api-key`. Server-only, never exposed to the client. |
-| `DASHBOARD_SECRET` | yes      | HMAC secret used to sign the session cookie. Use 32+ random characters. |
+| `DASHBOARD_SECRET` | yes      | HMAC secret that signs the session envelope. Use 32+ random characters. |
+| `DASHBOARD_KEY`    | no       | Admin key used only by the legacy single-business `/chat` fallback.     |
+| `PUBLIC_API_URL`   | no       | Public API origin for the calendar link when it differs from the dashboard. |
+| `PUBLIC_APP_URL`   | no       | Public origin used for billing redirects.                               |
 
 Generate a production secret:
 
@@ -61,24 +62,26 @@ None of these variables may be prefixed with `NEXT_PUBLIC_`. The dashboard uses 
 
 ## Authentication and security
 
-- `/login` posts the admin key to a **Server Action**, which validates it by calling
-  `GET /admin/businesses` with `x-api-key`.
-- On success the server sets an `httpOnly`, `SameSite=Strict` cookie named `sid`
-  (also `Secure` in production). The cookie contains only an expiry timestamp and an
-  HMAC-SHA256 signature — **not** the admin key.
-- Sessions last **12 hours**. `POST /logout` clears the cookie.
-- `src/middleware.ts` verifies the signature and expiry on every request and redirects
-  unauthenticated users to `/login`. The server layout re-verifies the session too.
-- All API calls run in server components, server actions or route handlers. The API key
-  is only read from `process.env.DASHBOARD_KEY` inside server-only modules
-  (`src/lib/api.ts`, `src/lib/auth.ts`, `src/lib/data.ts`).
+- `/login` posts email + password to a **Server Action**, which calls
+  `POST /auth/login`. Passwords are verified by the API with scrypt; the dashboard
+  never stores them.
+- On success the server sets an `httpOnly`, `SameSite=Lax` cookie named `sid`
+  (also `Secure` in production). It contains the opaque API session token and its
+  expiry inside an HMAC-SHA256 envelope - **never** a password or API key.
+- Sessions last **7 days** and are revoked by sign-out, password change or reset.
+  `POST /logout` revokes the token at the API and clears the cookie.
+- `src/middleware.ts` verifies the envelope on every request. Server layouts
+  additionally validate the token with `GET /auth/me`, so revocation applies
+  immediately even though the cookie is still signed.
+- Every API call runs in a server component, server action or route handler using
+  the signed-in user's bearer token; the API enforces business membership.
 - If `DASHBOARD_SECRET` is missing or too short, the app falls back to a development
   constant and logs a loud warning. **Always set a strong secret before deploying.**
 
-Verify no admin key leaks into client bundles after a build:
+Verify no secret leaks into client bundles after a build:
 
 ```powershell
-grep -R "dev-admin-key" .next
+grep -R "dev-admin-key\|local-dev-dashboard-secret" .next
 ```
 
 ## What is implemented
@@ -116,15 +119,16 @@ grep -R "dev-admin-key" .next
   bot model, and reminder template name/language. Validation `details[]` from the API are
   displayed. A **calendar feed** card shows the signed read-only `.ics` URL for staff
   calendar apps.
-- **Customer chat** `/chat` — a standalone chat window styled like WhatsApp. It is reachable
-  from the sidebar (**Customer facing → Chat window**), from the banner on **Overview**, and
-  from a shareable link card in **Settings**. It runs the same booking conversation the bot
-  uses (services and prices, opening hours, availability, date/time parsing, name and mobile
-  number, confirmation with a reference). A confirmed chat booking is saved as a real booking
-  (source `chat`) through `/api/chat/booking`, so it appears in **Bookings**, **Schedule**,
-  contacts and revenue. That route is public but throttled per IP and calls the API
-  server-side, so the admin key still never reaches the browser; the slot is re-checked
-  server-side and a taken time is offered again with the times that are free.
+- **Customer chat** `/chat/<slug>` (and `/chat` for the first business) — a standalone chat
+  window styled like WhatsApp. It is reachable from the sidebar (**Customer facing → Chat
+  window**), from the banner on **Overview**, and from a shareable link card in **Settings**.
+  It runs the same booking conversation the bot uses (services and prices, opening hours,
+  availability, date/time parsing, name and mobile number, confirmation with a reference).
+  A confirmed chat booking is saved as a real booking (source `chat`) through
+  `/api/chat/booking` → `POST /public/businesses/:slug/bookings`, so it appears in
+  **Bookings**, **Schedule**, contacts and revenue. Both the route and the API are
+  throttled per IP (and per business), the slot is re-checked server-side, and a taken
+  time is offered again with the times that are free.
 - **Theme** — colours follow the OS light/dark preference. There is no in-app toggle; both
   palettes are exercised by the same semantic colour tokens.
 - **Offline mode** — if the API is unreachable, the header shows an `offline` badge, a
@@ -132,10 +136,14 @@ grep -R "dev-admin-key" .next
 
 ## API endpoints used
 
-Existing:
-
-- `GET /healthz` (via `/api/health` proxy)
-- `GET /admin/businesses`
+- `POST /auth/login`, `POST /auth/logout`, `GET /auth/me`
+- `POST /auth/signup`, `POST /auth/invitations/accept`, `GET /auth/invitations?token=`
+- `POST /auth/password`, `POST /auth/password/reset-request`, `POST /auth/password/reset`
+- `GET /admin/businesses/:id/staff`, `POST .../staff`, `POST .../staff/:userId/remove`
+- `GET /admin/businesses/:id/audit`
+- `GET /admin/businesses/:id/billing`, `POST .../billing/checkout`
+- `GET /public/businesses/:slug`, `POST /public/businesses/:slug/bookings`
+- `GET /admin/businesses` (only the signed-in user's businesses, or all for the platform key)
 - `GET /admin/businesses/:id/bookings?status=&upcoming=&limit=&offset=`
 - `GET /admin/businesses/:id/bookings/counts`
 - `GET /admin/businesses/:id/bookings.csv?status=&upcoming=` (CSV passthrough via `/bookings/export`)
@@ -172,13 +180,13 @@ Optional/parallel endpoints, called defensively (404 → friendly empty state):
 
 ## Not implemented yet
 
-- Multi-business switching: the dashboard picks the first business returned by
-  `GET /admin/businesses`.
-- SaaS billing/subscription metrics: the overview shows the *business's* booked revenue, not
-  your own subscription revenue from clients.
+- SaaS billing/subscription metrics on the overview: it shows the *business's*
+  booked revenue; subscription invoicing lives in Stripe.
 - Real-time updates: data refreshes on navigation/reload; the health dot polls every
   15 seconds.
 - Dark mode toggle: colors follow `prefers-color-scheme` automatically.
+- Email delivery of invitations/reset links needs `MAIL_CMD` on the API; until then
+  the dashboard shows a copyable invitation link.
 
 ## Project layout
 
@@ -191,7 +199,11 @@ dashboard/
       api/chat/         Public, throttled proxy that saves web-chat bookings
       api/health/       Public health proxy for the status dot
       chat/             Public WhatsApp-style customer chat window
-      login/            Login page + Server Action
+      signup/           Create an account (or accept a staff invitation)
+      staff/            Members, roles and invitations (owner)
+      billing/          Plan, trial and Stripe checkout (owner)
+      audit/            Audit trail (owner)
+      login/            Sign-in page, reset flow and Server Actions
       logout/           POST logout route
       layout.tsx        Root layout
       globals.css       Tailwind base + CSS variables
@@ -208,7 +220,7 @@ dashboard/
 docker build -t wa-bot-dashboard .
 docker run --rm -p 3100:3100 \
   -e API_URL=http://host.docker.internal:3000 \
-  -e DASHBOARD_KEY=... -e DASHBOARD_SECRET=... \
+  -e DASHBOARD_SECRET=... \
   wa-bot-dashboard
 ```
 

@@ -112,6 +112,22 @@ async function main() {
     'security headers',
   );
 
+  if (typeof business.slug === 'string' && business.slug) {
+    const profile = await call(`/public/businesses/${business.slug}`, { auth: false });
+    const parsed = (() => {
+      try {
+        return JSON.parse(profile.body);
+      } catch {
+        return null;
+      }
+    })();
+    report(
+      profile.status === 200 && parsed?.slug === business.slug && parsed?.wa_token === undefined,
+      'GET /public/businesses/:slug (public chat profile)',
+      String(profile.status),
+    );
+  }
+
   const unauth = await fetch(`${base}/admin/businesses`);
   report(unauth.status === 401 || unauth.status === 403, 'admin routes reject missing key', String(unauth.status));
 }

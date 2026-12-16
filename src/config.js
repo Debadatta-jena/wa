@@ -45,6 +45,9 @@ export const config = Object.freeze({
   waBaseUrl: process.env.WA_BASE_URL || 'https://graph.facebook.com/v21.0',
   ollamaHost: process.env.OLLAMA_HOST || 'http://localhost:11434',
   ollamaModel: process.env.OLLAMA_MODEL || 'llama3.2:3b',
+  stripeSecretKey: process.env.STRIPE_SECRET_KEY || '',
+  stripeWebhookSecret: process.env.STRIPE_WEBHOOK_SECRET || '',
+  stripePriceId: process.env.STRIPE_PRICE_ID || '',
 });
 
 /** Call once from the server entrypoint. Throws in production on bad config. */

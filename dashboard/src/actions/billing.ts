@@ -1,0 +1,34 @@
+"use server";
+
+import { headers } from "next/headers";
+import { redirect } from "next/navigation";
+
+import { apiSend } from "@/lib/api";
+import { requireSession } from "@/lib/auth";
+
+export interface BillingState {
+  error?: string;
+  message?: string;
+}
+
+export async function startCheckoutAction(_prev: BillingState, formData: FormData): Promise<BillingState> {
+  await requireSession();
+  const businessId = Number(formData.get("businessId"));
+  if (!Number.isInteger(businessId) || businessId <= 0) return { error: "Invalid business id." };
+
+  const header = await headers();
+  const origin = header.get("origin") || process.env.PUBLIC_APP_URL || "http://localhost:3100";
+
+  const result = await apiSend<{ url?: string }>("POST", `/admin/businesses/${businessId}/billing/checkout`, {
+    origin,
+  });
+  if (!result.ok) {
+    if (result.status === 503) {
+      return { error: "Billing is not configured on this server yet (Stripe keys are missing)." };
+    }
+    if (result.status === 403) return { error: "Only an owner can manage billing." };
+    return { error: result.error };
+  }
+  if (!result.data?.url) return { error: "The payment provider did not return a checkout URL." };
+  redirect(result.data.url);
+}
