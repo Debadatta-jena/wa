@@ -239,7 +239,9 @@ move to Postgres and use Litestream for continuous replication in the meantime.
 math, diagrams, SLOs, failure modes), [`docs/runbook.md`](docs/runbook.md) (deploy,
 rollback, restore drill, incidents, secret rotation), [`docs/risks.md`](docs/risks.md)
 (assumptions, accepted advisories, open questions), [`docs/adr/`](docs/adr/) (decision
-records), [`deploy/prometheus/alerts.yml`](deploy/prometheus/alerts.yml) (alert rules).
+records), [`docs/loadtest-report.md`](docs/loadtest-report.md) (measured load and chaos
+results, including the unmet targets), [`deploy/prometheus/alerts.yml`](deploy/prometheus/alerts.yml)
+(alert rules).
 
 After a deploy, check the running service without touching any data:
 
