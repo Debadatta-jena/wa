@@ -3,6 +3,7 @@ import db from './db.js';
 import { chat, classify } from './llm.js';
 import { dateKey, formatInZone, zonedReferenceDate } from './time.js';
 import { notifyWaitlist } from './waitlist.js';
+import { newBookingReference } from './reference.js';
 import {
   conflicts,
   findSlot,
@@ -149,8 +150,8 @@ function claimSlot(b, customer, service, start, end, resourceId) {
       rid = retry.resourceId;
     }
     db.prepare(
-      `insert into bookings(business_id,customer,service,start_ts,end_ts,resource_id,buffer_minutes,price_cents,status)
-       values(?,?,?,?,?,?,?,?,'confirmed')`,
+      `insert into bookings(business_id,customer,service,start_ts,end_ts,resource_id,buffer_minutes,price_cents,reference,source,status)
+       values(?,?,?,?,?,?,?,?,?,'whatsapp','confirmed')`,
     ).run(
       b.id,
       customer,
@@ -160,6 +161,7 @@ function claimSlot(b, customer, service, start, end, resourceId) {
       rid,
       service.buffer_minutes || 0,
       Number.isInteger(service.price_cents) ? service.price_cents : null,
+      newBookingReference(b),
     );
     return true;
   });

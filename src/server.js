@@ -11,13 +11,14 @@ import { metrics, renderMetrics } from './metrics.js';
 import { enqueue } from './outbox.js';
 import {
   MEDIA_TYPES,
+  chunkText,
   interactivePayload,
   mediaPayload,
   normalizePhone,
   textPayload,
   templatePayload,
 } from './whatsapp.js';
-import { extractInboundText, statusUpdate } from './inbound.js';
+import { extractInboundText, statusUpdate, describeUnsupported } from './inbound.js';
 import {
   automationPaused,
   classifyOptOut,
@@ -250,7 +251,24 @@ const worker = String(process.env.ROLE || 'all').toLowerCase() === 'api' ? null 
 
 function queueReply(business, to, reply, ctx = {}) {
   const quick = Array.isArray(ctx.quickReplies) ? ctx.quickReplies.filter((r) => r?.title) : [];
-  const payload = quick.length ? interactivePayload(to, { body: reply, quickReplies: quick }) : textPayload(to, reply);
+  if (!quick.length) {
+    // WhatsApp rejects text over 4096 characters; split instead of losing the reply.
+    const parts = chunkText(reply);
+    let jobId = null;
+    for (const part of parts) {
+      jobId = enqueue({
+        businessId: business.id,
+        to,
+        kind: 'reply',
+        payload: textPayload(to, part),
+        meta: { messageId: ctx.replyMessageId ?? null },
+      });
+    }
+    metrics.inc('replies_queued', parts.length);
+    worker?.kick();
+    return jobId;
+  }
+  const payload = interactivePayload(to, { body: reply, quickReplies: quick });
   const jobId = enqueue({
     businessId: business.id,
     to,
@@ -333,7 +351,19 @@ async function processMessage(business, message, profileName) {
   }
 
   if (!text) {
-    queueReply(business, from, 'Sorry, I can only read text messages for now.');
+    // Keep the inbound media visible to staff even though the bot cannot read it.
+    db.prepare('insert into messages(business_id,customer,role,body,ts) values(?,?,?,?,?)').run(
+      business.id,
+      from,
+      'user',
+      describeUnsupported(message),
+      Date.now(),
+    );
+    const notice = 'Sorry, I can only read text messages for now. Please type your message.';
+    const stored = db
+      .prepare('insert into messages(business_id,customer,role,body,ts,author) values(?,?,?,?,?,?)')
+      .run(business.id, from, 'assistant', notice, Date.now(), 'bot');
+    queueReply(business, from, notice, { replyMessageId: Number(stored.lastInsertRowid) });
     return;
   }
 

@@ -35,6 +35,20 @@ export function extractInboundText(message, tz) {
   return null;
 }
 
+/** Human-readable placeholder for a message type the bot cannot read. */
+const TYPE_LABELS = { audio: 'voice message', image: 'image', video: 'video', document: 'document', sticker: 'sticker', location: 'location', contacts: 'contact card' };
+
+export function describeUnsupported(message) {
+  const type = String(message?.type || 'message');
+  const label = TYPE_LABELS[type] || type;
+  const media = message?.[type] ?? {};
+  const extra =
+    (typeof media?.caption === 'string' && media.caption.trim()) ||
+    (typeof media?.filename === 'string' && media.filename.trim()) ||
+    '';
+  return `[${label}]${extra ? ` ${extra.slice(0, 200)}` : ''}`;
+}
+
 /** Delivery receipts: sent -> delivered -> read, or failed with an error code. */
 export function statusUpdate(status) {
   if (!status?.id) return null;

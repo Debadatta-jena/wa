@@ -4,32 +4,15 @@
 // public web chat obeys exactly the same rules as one made in WhatsApp: the
 // service must exist, the slot must be inside opening hours, the resource must
 // be free, and the price is snapshotted onto the row.
-import crypto from 'node:crypto';
 import db from './db.js';
 import { svcs } from './bot.js';
 import { findSlot, slotEpoch } from './schedule.js';
 import { touchContact } from './contacts.js';
 import { normalizePhone } from './whatsapp.js';
+import { newBookingReference } from './reference.js';
 
 const MIN = 60000;
-const REF_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
 const MAX_NAME = 120;
-
-const initialsOf = (name) =>
-  String(name ?? '')
-    .split(/\s+/)
-    .map((word) => word[0] || '')
-    .join('')
-    .toUpperCase()
-    .slice(0, 2) || 'WA';
-
-/** Short, unguessable reference the customer can quote ("GS-T1TE"). */
-function newReference(business) {
-  const bytes = crypto.randomBytes(6);
-  let code = '';
-  for (const byte of bytes) code += REF_ALPHABET[byte % REF_ALPHABET.length];
-  return `${initialsOf(business.name)}-${code}`;
-}
 
 const isRealDate = (value) => {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
@@ -117,7 +100,7 @@ export function createBooking(business, input = {}) {
   }
 
   const price = Number.isInteger(service.price_cents) ? service.price_cents : null;
-  const reference = newReference(business);
+  const reference = newBookingReference(business);
   const source = input.source === 'whatsapp' ? 'whatsapp' : 'chat';
 
   const insert = db.transaction(() => {

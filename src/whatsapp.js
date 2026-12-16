@@ -165,7 +165,21 @@ export async function deliver({ phoneNumberId, token, payload }) {
   const auth = token || config.waToken;
   const to = payload?.to ?? 'unknown';
 
-  if (!auth || phoneNumberId === 'demo') {
+  if (phoneNumberId === 'demo') {
+    logger.info('demo send (not delivered)', { to, type: payload?.type });
+    return { ok: true, demo: true };
+  }
+
+  // In production a missing token is a configuration error: never pretend the
+  // message was delivered, or the outbox would drop it silently.
+  if (!auth) {
+    if (config.isProd) {
+      return {
+        ok: false,
+        retryable: false,
+        error: 'no WhatsApp access token configured for this business',
+      };
+    }
     logger.info('demo send (not delivered)', { to, type: payload?.type });
     return { ok: true, demo: true };
   }

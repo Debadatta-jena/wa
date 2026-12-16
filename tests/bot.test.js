@@ -58,6 +58,8 @@ test('books an appointment end to end (alias matching)', async () => {
   assert.equal(row.status, 'confirmed');
   assert.equal(row.service, 'Haircut');
   assert.equal(new Date(row.start_ts).getHours(), 15);
+  assert.match(row.reference, /^TB-[2-9A-HJ-NP-Z]{6}$/, 'WhatsApp bookings get the same quotable reference as web chat');
+  assert.equal(row.source, 'whatsapp');
 });
 
 test('stores the service price on the booking for revenue reporting', async () => {
