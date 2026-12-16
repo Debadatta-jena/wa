@@ -1,0 +1,305 @@
+/**
+ * Shared API types. These mirror the shape returned by the existing
+ * wa-bot Express admin API (see src/server.js and src/db.js).
+ *
+ * All fields are optional where the database may return null / older rows may
+ * be missing a newly-added column.
+ */
+
+export interface Service {
+  name: string;
+  minutes: number;
+  price_cents?: number;
+  buffer_minutes?: number;
+  resource_ids?: number[];
+  aliases?: string[];
+}
+
+export interface Business {
+  id: number;
+  name: string;
+  phone_number_id: string;
+  wa_token?: string | null;
+  info?: string | null;
+  /** JSON-encoded array of Service objects. */
+  services?: string | null;
+  open_hour: number;
+  close_hour: number;
+  slot_minutes: number;
+  /** Comma-separated weekday numbers, 0 = Sunday .. 6 = Saturday. */
+  days: string;
+  model?: string | null;
+  wa_waba_id?: string | null;
+  reminder_template_name?: string | null;
+  reminder_template_lang?: string | null;
+  /** Not guaranteed to exist yet - the API may add it in parallel. */
+  timezone?: string | null;
+  /** ISO 4217 code used for dashboard revenue totals. */
+  currency?: string | null;
+  [key: string]: unknown;
+}
+
+export type BookingStatus = "confirmed" | "cancelled";
+
+export interface Booking {
+  id: number;
+  business_id: number;
+  customer: string;
+  service: string;
+  start_ts: number;
+  end_ts: number;
+  status: BookingStatus;
+  /** Price snapshot in cents; null for bookings created before pricing existed. */
+  price_cents?: number | null;
+  /** Short code the customer can quote (null for older WhatsApp bookings). */
+  reference?: string | null;
+  /** Where the booking was made: `whatsapp` (default) or `chat`. */
+  source?: string | null;
+  reminded?: number;
+  reminded_at?: number | null;
+  remind_attempts?: number | null;
+  reminder_queued_at?: number | null;
+}
+
+export type MessageRole = "user" | "assistant";
+
+export interface Message {
+  id: number;
+  business_id: number;
+  customer: string;
+  role: MessageRole;
+  body: string;
+  ts: number;
+  /** "bot" | "human" | null (null = older bot rows). */
+  author?: string | null;
+  wamid?: string | null;
+  status?: string | null;
+  error_code?: number | null;
+}
+
+export type OutboxStatus = "pending" | "sending" | "sent" | "dead";
+
+export interface OutboxJob {
+  id: number;
+  business_id: number;
+  to_phone: string;
+  kind: string;
+  payload?: string | null;
+  meta?: string | null;
+  status: OutboxStatus | string;
+  attempts?: number | null;
+  next_attempt_at?: number | null;
+  last_error?: string | null;
+  created_at: number;
+  sent_at?: number | null;
+}
+
+export interface Contact {
+  phone: string;
+  name?: string | null;
+  opted_out: boolean | number;
+  last_inbound_at?: number | null;
+  /** Epoch ms until which the bot stays quiet after a staff reply. */
+  automation_paused_until?: number | null;
+  /** Business-scoped segmentation tags; always an array from the current API. */
+  tags?: string[];
+}
+
+/** Tag usage counts for filter chips and targeted broadcasts. */
+export interface TagSummary {
+  tag: string;
+  contacts: number;
+  reachable: number;
+}
+
+/** Result wrapper used by every server-side API call. */
+export type ApiResult<T> =
+  | { ok: true; data: T }
+  | {
+      ok: false;
+      status: number;
+      error: string;
+      details?: string[];
+      notFound: boolean;
+    };
+
+export interface Conversation {
+  customer: string;
+  name?: string | null;
+  lastMessage: Message;
+  messages: Message[];
+  lastInboundTs: number | null;
+}
+
+/** One row of the paginated inbox endpoint (latest message per customer). */
+export interface ConversationRow {
+  customer: string;
+  name?: string | null;
+  last_inbound_at?: number | null;
+  opted_out?: boolean | number;
+  automation_paused_until?: number | null;
+  last_message_id: number;
+  last_role: MessageRole;
+  last_author?: string | null;
+  last_body: string;
+  last_ts: number;
+  last_status?: string | null;
+  last_error_code?: number | null;
+  message_count: number;
+}
+
+export interface ConversationPage {
+  items: ConversationRow[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+/** One day of the analytics series (server-computed, business timezone). */
+export interface AnalyticsDay {
+  date: string;
+  label: string;
+  date_label: string;
+  bookings: number;
+  cancelled: number;
+  revenue_cents: number;
+  messages_in: number;
+  messages_out: number;
+  new_contacts: number;
+}
+
+export interface AnalyticsKpis {
+  bookings: number;
+  bookings_cancelled: number;
+  revenue_cents: number;
+  avg_ticket_cents: number;
+  bookings_today: number;
+  revenue_today_cents: number;
+  upcoming: number;
+  messages_in: number;
+  messages_out: number;
+  messages_today: number;
+  active_customers: number;
+  new_contacts: number;
+  new_contacts_today: number;
+  total_contacts: number;
+  opted_out: number;
+  campaigns: number;
+  campaign_sent: number;
+  campaign_failed: number;
+  campaign_skipped: number;
+  outbox_dead: number;
+}
+
+export interface AnalyticsServiceRow {
+  service: string;
+  bookings: number;
+  cancelled: number;
+  revenue_cents: number;
+  share: number;
+}
+
+export interface AnalyticsCampaign {
+  id: number;
+  name?: string | null;
+  template_name: string;
+  status: string;
+  total: number;
+  created_at: number;
+  finished_at?: number | null;
+  sent: number;
+  failed: number;
+  skipped: number;
+  queued: number;
+}
+
+/** The dashboard overview payload from `GET /admin/businesses/:id/analytics`. */
+export interface Analytics {
+  days: number;
+  timezone?: string | null;
+  currency?: string;
+  range: { from: number; to: number; from_date: string; to_date: string };
+  kpis: AnalyticsKpis;
+  series: AnalyticsDay[];
+  services: AnalyticsServiceRow[];
+  campaigns: AnalyticsCampaign[];
+  outbox: Record<string, number>;
+}
+
+export interface BookingCounts {
+  all: number;
+  confirmed: number;
+  cancelled: number;
+  upcoming: number;
+}
+
+/** A bookable resource: a member of staff, a chair or a room. */
+export interface Resource {
+  id: number;
+  business_id?: number;
+  name: string;
+  active: boolean | number;
+  created_at?: number | null;
+}
+
+/** One opening window, minutes from midnight. resource_id null = business-wide. */
+export interface HourWindow {
+  id?: number;
+  business_id?: number;
+  resource_id?: number | null;
+  weekday: number;
+  opens: number;
+  closes: number;
+}
+
+export interface Holiday {
+  id: number;
+  business_id?: number;
+  resource_id?: number | null;
+  date: string;
+  reason?: string | null;
+}
+
+export interface WaitlistEntry {
+  id: number;
+  business_id?: number;
+  customer: string;
+  service?: string | null;
+  status: string;
+  created_at?: number | null;
+  notified_at?: number | null;
+}
+
+export type BroadcastStatus = "queued" | "finished" | "cancelled";
+
+/** One approved-template campaign, fanned out through the durable outbox. */
+export interface Broadcast {
+  id: number;
+  business_id?: number;
+  name?: string | null;
+  template_name: string;
+  template_lang: string;
+  params?: string | null;
+  /** JSON: { type: "all" | "tags" | "phones", tags?, count? }. */
+  audience?: string | null;
+  status: BroadcastStatus | string;
+  total: number;
+  sent: number;
+  failed: number;
+  skipped: number;
+  queued: number;
+  created_at: number;
+  started_at?: number | null;
+  finished_at?: number | null;
+}
+
+export interface BroadcastRecipient {
+  id: number;
+  broadcast_id: number;
+  business_id?: number;
+  phone: string;
+  outbox_id?: number | null;
+  status: string;
+  error?: string | null;
+  created_at: number;
+}

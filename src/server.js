@@ -1,0 +1,1412 @@
+import express from 'express';
+import crypto from 'node:crypto';
+import db from './db.js';
+import { handle } from './bot.js';
+import { serial } from './queue.js';
+import { config, assertConfig } from './config.js';
+import { validateBusinessInput } from './validate.js';
+import { buildAnalytics, normalizeDays } from './analytics.js';
+import { logger } from './logger.js';
+import { metrics, renderMetrics } from './metrics.js';
+import { enqueue } from './outbox.js';
+import {
+  MEDIA_TYPES,
+  interactivePayload,
+  mediaPayload,
+  normalizePhone,
+  textPayload,
+  templatePayload,
+} from './whatsapp.js';
+import { extractInboundText, statusUpdate } from './inbound.js';
+import {
+  automationPaused,
+  classifyOptOut,
+  getContact,
+  pauseAutomation,
+  resumeAutomation,
+  setOptOut,
+  touchContact,
+  windowOpen,
+} from './contacts.js';
+import {
+  MAX_BROADCAST_TAG_FILTERS,
+  getContactTags,
+  listTags,
+  normalizeTag,
+  parseTagList,
+  phonesWithTags,
+  setContactTags,
+  tagsByPhone,
+} from './tags.js';
+import { startWorker } from './worker.js';
+import { createBooking } from './bookings.js';
+import { CALENDAR_LOOKAHEAD_MS, buildCalendar, calendarToken, verifyCalendarToken } from './ics.js';
+import { isoOrEmpty, toCsv } from './csv.js';
+import { createLoadShed } from './limits.js';
+
+assertConfig();
+
+const app = express();
+app.disable('x-powered-by');
+app.use(express.json({ limit: '256kb', verify: (req, _res, buf) => { req.raw = buf; } }));
+
+// Conservative headers for an API that is normally fronted by Caddy. Safe for
+// JSON and for the public .ics feed (no inline HTML is ever served).
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  if (config.isProd) res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  return next();
+});
+
+// Shed load before it queues behind a synchronous SQLite writer. Health and
+// metrics must stay reachable while busy or an orchestrator may kill a healthy
+// instance; everything else gets a fast 503 with Retry-After.
+const shed = createLoadShed({
+  limit: Number(process.env.MAX_INFLIGHT) || 400,
+  skip: (req) => req.path === '/healthz' || req.path === '/metrics',
+});
+app.use(shed);
+
+app.use((req, res, next) => {
+  if (req.path === '/healthz' || req.path === '/metrics') return next();
+  const started = process.hrtime.bigint();
+  res.on('finish', () => {
+    metrics.inc('http_requests_total');
+    if (res.statusCode >= 500) metrics.inc('http_5xx_total');
+    if (res.statusCode === 503) metrics.inc('http_shed_total');
+    logger.info('http', {
+      method: req.method,
+      path: req.path,
+      status: res.statusCode,
+      ms: Math.round(Number(process.hrtime.bigint() - started) / 1e6),
+    });
+  });
+  return next();
+});
+
+const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+
+/** Constant-time string compare that is also safe for empty/undefined values. */
+const safeEqual = (a, b) => {
+  if (typeof a !== 'string' || typeof b !== 'string' || !a.length || !b.length) return false;
+  const left = Buffer.from(a);
+  const right = Buffer.from(b);
+  return left.length === right.length && crypto.timingSafeEqual(left, right);
+};
+
+const bizByPhone = (id) => db.prepare('select * from businesses where phone_number_id=?').get(id);
+
+const admin = (req, res, next) => {
+  if (!config.adminKey) return res.status(503).json({ error: 'admin api disabled: ADMIN_KEY is not configured' });
+  if (!safeEqual(req.get('x-api-key'), config.adminKey)) return res.status(401).json({ error: 'unauthorized' });
+  return next();
+};
+
+const parseId = (raw) => {
+  const id = Number(raw);
+  return Number.isInteger(id) && id > 0 ? id : null;
+};
+
+/** True only for a real YYYY-MM-DD date (rejects 2026-02-30). */
+const isRealDate = (value) => {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(value ?? ''));
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  return (
+    dt.getUTCFullYear() === year && dt.getUTCMonth() === month - 1 && dt.getUTCDate() === day
+  );
+};
+
+const page = (query) => ({
+  limit: Math.min(Math.max(Number(query?.limit) || 200, 1), 500),
+  offset: Math.max(Number(query?.offset) || 0, 0),
+});
+
+// ---------------------------------------------------------------------------
+// Outbound: every reply goes through the durable outbox so a Graph outage or a
+// restart cannot lose it. The worker sends it and records the wamid.
+// ---------------------------------------------------------------------------
+const worker = String(process.env.ROLE || 'all').toLowerCase() === 'api' ? null : startWorker();
+
+function queueReply(business, to, reply, ctx = {}) {
+  const quick = Array.isArray(ctx.quickReplies) ? ctx.quickReplies.filter((r) => r?.title) : [];
+  const payload = quick.length ? interactivePayload(to, { body: reply, quickReplies: quick }) : textPayload(to, reply);
+  const jobId = enqueue({
+    businessId: business.id,
+    to,
+    kind: 'reply',
+    payload,
+    meta: { messageId: ctx.replyMessageId ?? null },
+  });
+  metrics.inc('replies_queued');
+  worker?.kick();
+  return jobId;
+}
+
+// ---------------------------------------------------------------------------
+// WhatsApp webhook
+// ---------------------------------------------------------------------------
+app.get('/webhook', (req, res) => {
+  const mode = req.query['hub.mode'];
+  const token = req.query['hub.verify_token'];
+  const challenge = req.query['hub.challenge'];
+  if (mode === 'subscribe' && safeEqual(String(token ?? ''), config.verifyToken)) {
+    return res.status(200).type('text/plain').send(String(challenge ?? ''));
+  }
+  return res.sendStatus(403);
+});
+
+function verifySignature(req) {
+  if (!config.appSecret) return true; // dev only - advertised as a warning at startup
+  const received = req.get('x-hub-signature-256') || '';
+  const expected = 'sha256=' + crypto.createHmac('sha256', config.appSecret).update(req.raw ?? Buffer.alloc(0)).digest('hex');
+  return safeEqual(received, expected);
+}
+
+const claimEvent = db.prepare('insert into webhook_events(id, ts) values(?, ?) on conflict(id) do nothing');
+const updateMessageStatus = db.prepare('update messages set status=?, error_code=? where wamid=?');
+
+async function processMessage(business, message, profileName) {
+  // WhatsApp sends digits, but normalise anyway so contacts, messages and the
+  // outbox always agree on one phone format (no "+", spaces or dashes).
+  const from = normalizePhone(message.from) || String(message.from);
+  const contact = touchContact(business.id, from, profileName);
+  const text = extractInboundText(message, business.timezone);
+
+  // opt-out / opt-in keywords are handled before the bot ever sees the message
+  const opt = classifyOptOut(text);
+  if (opt === 'out') {
+    setOptOut(business.id, from, true);
+    metrics.inc('opt_outs');
+    queueReply(
+      business,
+      from,
+      'You have been unsubscribed and will not receive further messages. Reply START to opt back in.',
+    );
+    return;
+  }
+  if (opt === 'in') {
+    setOptOut(business.id, from, false);
+    metrics.inc('opt_ins');
+    queueReply(business, from, "You're subscribed again. How can I help?");
+    return;
+  }
+
+  if (contact?.opted_out) {
+    metrics.inc('messages_ignored_optout');
+    logger.info('ignoring message from opted-out contact', { businessId: business.id });
+    return;
+  }
+
+  // A human took over: record the message for the dashboard but do not auto-reply.
+  if (automationPaused(contact)) {
+    db.prepare('insert into messages(business_id,customer,role,body,ts) values(?,?,?,?,?)').run(
+      business.id,
+      from,
+      'user',
+      text || '[unsupported message]',
+      Date.now(),
+    );
+    metrics.inc('messages_while_paused');
+    logger.info('bot paused for contact, message stored only', { businessId: business.id });
+    return;
+  }
+
+  if (!text) {
+    queueReply(business, from, 'Sorry, I can only read text messages for now.');
+    return;
+  }
+
+  metrics.inc('messages_in');
+  const ctx = {};
+  const reply = await handle(business, from, text, ctx);
+  queueReply(business, from, reply, ctx);
+}
+
+app.post('/webhook', (req, res) => {
+  if (!verifySignature(req)) {
+    metrics.inc('webhook_bad_signature');
+    return res.sendStatus(401);
+  }
+  res.sendStatus(200); // ack immediately, process after
+
+  try {
+    metrics.inc('webhook_events');
+    for (const entry of req.body?.entry || []) {
+      for (const change of entry.changes || []) {
+        const value = change.value;
+        const business = bizByPhone(value?.metadata?.phone_number_id);
+        if (!business) continue;
+
+        // delivery receipts: sent -> delivered -> read, or failed with an error code
+        for (const raw of value.statuses || []) {
+          const update = statusUpdate(raw);
+          if (!update) continue;
+          updateMessageStatus.run(update.status, update.errorCode, update.wamid);
+          metrics.inc(`status_${update.status}`);
+        }
+
+        const names = new Map((value.contacts || []).map((c) => [c.wa_id, c.profile?.name ?? null]));
+
+        for (const message of value.messages || []) {
+          if (!message?.id) continue;
+          // durable dedupe: survives restarts, unlike the old in-memory Set
+          if (claimEvent.run(message.id, Date.now()).changes === 0) {
+            metrics.inc('webhook_duplicates');
+            continue;
+          }
+          // serialise per customer so two quick messages cannot race the session row
+          serial(`${business.id}:${normalizePhone(message.from)}`, () =>
+            processMessage(business, message, names.get(message.from) ?? null),
+          ).catch((err) => logger.error('message processing failed', err));
+        }
+      }
+    }
+  } catch (err) {
+    // A malformed entry must never take down the webhook (Meta retries on 5xx).
+    logger.error('webhook payload processing failed', err);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Local testing without WhatsApp (admin-only in production)
+// ---------------------------------------------------------------------------
+app.post(
+  '/simulate',
+  ...(config.isProd ? [admin] : []),
+  wrap(async (req, res) => {
+    const { phone_number_id = 'demo', text } = req.body ?? {};
+    if (typeof text !== 'string' || !text.trim()) return res.status(400).json({ error: 'text is required' });
+    const from = normalizePhone(req.body?.from) || '910000000000';
+    const business = bizByPhone(phone_number_id);
+    if (!business) return res.status(404).json({ error: 'unknown business' });
+
+    touchContact(business.id, from);
+    const opt = classifyOptOut(text);
+    if (opt === 'out') {
+      setOptOut(business.id, from, true);
+      return res.json({ reply: 'You have been unsubscribed and will not receive further messages. Reply START to opt back in.', optedOut: true });
+    }
+    if (opt === 'in') {
+      setOptOut(business.id, from, false);
+      return res.json({ reply: "You're subscribed again. How can I help?", optedOut: false });
+    }
+    if (getContact(business.id, from)?.opted_out) {
+      return res.json({ reply: null, ignored: 'opted_out' });
+    }
+    if (automationPaused(getContact(business.id, from))) {
+      db.prepare('insert into messages(business_id,customer,role,body,ts) values(?,?,?,?,?)').run(
+        business.id,
+        from,
+        'user',
+        text.trim(),
+        Date.now(),
+      );
+      return res.json({ reply: null, paused: true });
+    }
+
+    const ctx = {};
+    const reply = await handle(business, from, text, ctx);
+    return res.json({ reply, quickReplies: ctx.quickReplies || [] });
+  }),
+);
+
+// ---------------------------------------------------------------------------
+// Admin API (one customer business = one row)
+// ---------------------------------------------------------------------------
+app.get('/admin/businesses', admin, (req, res) => {
+  const { limit, offset } = page(req.query);
+  res.json(db.prepare('select * from businesses order by id limit ? offset ?').all(limit, offset));
+});
+
+app.get('/admin/businesses/:id', admin, (req, res) => {
+  const id = parseId(req.params.id);
+  if (!id) return res.status(400).json({ error: 'invalid business id' });
+  const business = db.prepare('select * from businesses where id=?').get(id);
+  if (!business) return res.status(404).json({ error: 'not found' });
+  return res.json(business);
+});
+
+/**
+ * Signed, read-only calendar feed URL. The token is derived from the server
+ * secret, so staff can subscribe without sharing the admin key.
+ */
+app.get('/admin/businesses/:id/calendar', admin, (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+  const secret = config.appSecret || config.adminKey;
+  if (!secret) return res.status(503).json({ error: 'calendar feed needs APP_SECRET or ADMIN_KEY' });
+  const token = calendarToken(secret, business.id);
+  return res.json({
+    business_id: business.id,
+    token,
+    path: `/calendar/${business.id}.ics?token=${token}`,
+  });
+});
+
+app.post('/admin/businesses', admin, (req, res) => {
+  const { errors, value } = validateBusinessInput(req.body ?? {});
+  if (errors.length) return res.status(400).json({ error: 'validation failed', details: errors });
+
+  try {
+    const result = db
+      .prepare(
+        'insert into businesses(name,phone_number_id,wa_token,info,services,open_hour,close_hour,slot_minutes,days,model,timezone,wa_waba_id,reminder_template_name,reminder_template_lang,currency) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+      )
+      .run(
+        value.name,
+        value.phone_number_id,
+        value.wa_token ?? null,
+        value.info ?? '',
+        JSON.stringify(value.services),
+        value.open_hour,
+        value.close_hour,
+        value.slot_minutes,
+        value.days,
+        value.model ?? null,
+        value.timezone ?? null,
+        value.wa_waba_id ?? null,
+        value.reminder_template_name ?? null,
+        value.reminder_template_lang ?? 'en_US',
+        value.currency ?? 'USD',
+      );
+    return res.status(201).json({ id: result.lastInsertRowid });
+  } catch (err) {
+    if (err.code === 'SQLITE_CONSTRAINT_UNIQUE') return res.status(409).json({ error: 'phone_number_id already exists' });
+    throw err;
+  }
+});
+
+app.patch('/admin/businesses/:id', admin, (req, res) => {
+  const id = parseId(req.params.id);
+  if (!id) return res.status(400).json({ error: 'invalid business id' });
+  if (!db.prepare('select 1 from businesses where id=?').get(id)) return res.status(404).json({ error: 'not found' });
+
+  const { errors, value } = validateBusinessInput(req.body ?? {}, { partial: true, requireServices: false });
+  if (errors.length) return res.status(400).json({ error: 'validation failed', details: errors });
+
+  if (value.services) value.services = JSON.stringify(value.services);
+  const keys = Object.keys(value);
+  if (!keys.length) return res.status(400).json({ error: 'nothing to update' });
+
+  try {
+    db.prepare(`update businesses set ${keys.map((k) => `${k}=?`).join(', ')} where id=?`).run(...keys.map((k) => value[k]), id);
+    return res.json(db.prepare('select * from businesses where id=?').get(id));
+  } catch (err) {
+    if (err.code === 'SQLITE_CONSTRAINT_UNIQUE') return res.status(409).json({ error: 'phone_number_id already exists' });
+    throw err;
+  }
+});
+
+app.get('/admin/businesses/:id/bookings', admin, (req, res) => {
+  const id = parseId(req.params.id);
+  if (!id) return res.status(400).json({ error: 'invalid business id' });
+  const { limit, offset } = page(req.query);
+  const status = req.query.status === 'confirmed' || req.query.status === 'cancelled' ? req.query.status : null;
+  const upcoming = req.query.upcoming === '1' || req.query.upcoming === 'true';
+
+  const where = ['business_id=?'];
+  const args = [id];
+  if (status) {
+    where.push('status=?');
+    args.push(status);
+  }
+  if (upcoming) {
+    where.push("status='confirmed' and start_ts >= ?");
+    args.push(Date.now());
+  }
+  const order = upcoming ? 'start_ts asc, id asc' : 'start_ts desc, id desc';
+  return res.json(
+    db.prepare(`select * from bookings where ${where.join(' and ')} order by ${order} limit ? offset ?`).all(...args, limit, offset),
+  );
+});
+
+/** Create a confirmed booking. Used by the dashboard for public web-chat bookings. */
+app.post(
+  '/admin/businesses/:id/bookings',
+  admin,
+  wrap(async (req, res) => {
+    const business = businessOr404(req.params.id, res);
+    if (!business) return;
+    const result = createBooking(business, req.body ?? {});
+    if (!result.ok) {
+      return res.status(result.status).json({
+        error: result.error,
+        ...(result.slots ? { slots: result.slots } : {}),
+      });
+    }
+    return res.status(result.created ? 201 : 200).json(result.booking);
+  }),
+);
+
+/** CSV export of the same filtered bookings the dashboard shows (no paging). */
+app.get('/admin/businesses/:id/bookings.csv', admin, (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+  const status = req.query.status === 'confirmed' || req.query.status === 'cancelled' ? req.query.status : null;
+  const upcoming = req.query.upcoming === '1' || req.query.upcoming === 'true';
+
+  const where = ['business_id=?'];
+  const args = [business.id];
+  if (status) {
+    where.push('status=?');
+    args.push(status);
+  }
+  if (upcoming) {
+    where.push("status='confirmed' and start_ts >= ?");
+    args.push(Date.now());
+  }
+  const order = upcoming ? 'start_ts asc, id asc' : 'start_ts desc, id desc';
+  const rows = db
+    .prepare(`select * from bookings where ${where.join(' and ')} order by ${order} limit 10000`)
+    .all(...args);
+
+  let prices = new Map();
+  try {
+    const parsed = JSON.parse(business.services ?? '[]');
+    if (Array.isArray(parsed)) {
+      prices = new Map(
+        parsed
+          .filter((service) => service && typeof service.name === 'string')
+          .map((service) => [service.name, Number(service.price_cents)])
+          .filter(([, cents]) => Number.isInteger(cents) && cents >= 0),
+      );
+    }
+  } catch {
+    prices = new Map();
+  }
+
+  const csv = toCsv(
+    [
+      'id',
+      'customer',
+      'service',
+      'status',
+      'start_utc',
+      'end_utc',
+      'duration_minutes',
+      'price',
+      'currency',
+      'reference',
+      'source',
+    ],
+    rows.map((booking) => {
+      const cents = Number.isInteger(booking.price_cents) ? booking.price_cents : prices.get(booking.service);
+      return [
+        booking.id,
+        booking.customer,
+        booking.service,
+        booking.status,
+        isoOrEmpty(booking.start_ts),
+        isoOrEmpty(booking.end_ts),
+        Math.max(0, Math.round((booking.end_ts - booking.start_ts) / 60000)),
+        Number.isInteger(cents) ? (cents / 100).toFixed(2) : '',
+        business.currency || 'USD',
+        booking.reference ?? '',
+        booking.source ?? 'whatsapp',
+      ];
+    }),
+  );
+
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="bookings-${new Date().toISOString().slice(0, 10)}.csv"`);
+  return res.send(csv);
+});
+
+/** Counts for the dashboard tabs, so pagination never hides the totals. */
+app.get('/admin/businesses/:id/bookings/counts', admin, (req, res) => {
+  const id = parseId(req.params.id);
+  if (!id) return res.status(400).json({ error: 'invalid business id' });
+  const row = db
+    .prepare(
+      `select count(*) as all_count,
+              sum(case when status='confirmed' then 1 else 0 end) as confirmed_count,
+              sum(case when status='cancelled' then 1 else 0 end) as cancelled_count,
+              sum(case when status='confirmed' and start_ts >= ? then 1 else 0 end) as upcoming_count
+       from bookings where business_id=?`,
+    )
+    .get(Date.now(), id);
+  return res.json({
+    all: Number(row?.all_count) || 0,
+    confirmed: Number(row?.confirmed_count) || 0,
+    cancelled: Number(row?.cancelled_count) || 0,
+    upcoming: Number(row?.upcoming_count) || 0,
+  });
+});
+
+/** Dashboard KPI/overview: one call returns every number the owner needs. */
+app.get('/admin/businesses/:id/analytics', admin, (req, res) => {
+  const id = parseId(req.params.id);
+  if (!id) return res.status(400).json({ error: 'invalid business id' });
+  const business = db.prepare('select * from businesses where id=?').get(id);
+  if (!business) return res.status(404).json({ error: 'not found' });
+  const days = req.query.days === undefined ? undefined : normalizeDays(req.query.days);
+  return res.json(buildAnalytics(business, { days }));
+});
+
+app.get('/admin/businesses/:id/messages', admin, (req, res) => {
+  const id = parseId(req.params.id);
+  if (!id) return res.status(400).json({ error: 'invalid business id' });
+  const { limit, offset } = page(req.query);
+  const customer = req.query.customer ? String(req.query.customer) : null;
+  return customer
+    ? res.json(
+        db
+          .prepare('select * from messages where business_id=? and customer=? order by id desc limit ? offset ?')
+          .all(id, customer, limit, offset),
+      )
+    : res.json(db.prepare('select * from messages where business_id=? order by id desc limit ? offset ?').all(id, limit, offset));
+});
+
+/**
+ * Paginated inbox: one row per customer with their latest message and the
+ * contact flags the dashboard needs. Grouping on the server keeps pagination
+ * correct no matter how many messages a customer has written.
+ */
+app.get('/admin/businesses/:id/conversations', admin, (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+  const { limit, offset } = page(req.query);
+  const total = Number(
+    db.prepare('select count(distinct customer) as c from messages where business_id=?').get(business.id)?.c,
+  ) || 0;
+  const items = db
+    .prepare(
+      `select m.customer,
+              c.name,
+              c.last_inbound_at,
+              c.opted_out,
+              c.automation_paused_until,
+              m.id as last_message_id,
+              m.role as last_role,
+              m.author as last_author,
+              m.body as last_body,
+              m.ts as last_ts,
+              m.status as last_status,
+              m.error_code as last_error_code,
+              (select count(*) from messages x where x.business_id=m.business_id and x.customer=m.customer) as message_count
+       from messages m
+       join (select customer, max(id) as id from messages where business_id=? group by customer) latest
+         on latest.id = m.id
+       left join contacts c on c.business_id = m.business_id and c.phone = m.customer
+       order by m.ts desc, m.id desc
+       limit ? offset ?`,
+    )
+    .all(business.id, limit, offset);
+  return res.json({ items, total, limit, offset });
+});
+
+// ---------------------------------------------------------------------------
+// Scheduling setup: resources, opening hours, holidays, waitlist.
+// ---------------------------------------------------------------------------
+function businessOr404(raw, res) {
+  const id = parseId(raw);
+  if (!id) {
+    res.status(400).json({ error: 'invalid business id' });
+    return null;
+  }
+  const business = db.prepare('select * from businesses where id=?').get(id);
+  if (!business) {
+    res.status(404).json({ error: 'not found' });
+    return null;
+  }
+  return business;
+}
+
+/** Decorate a page of contact rows with their tags in one extra query. */
+function withTags(businessId, rows) {
+  if (!rows.length) return rows;
+  const byPhone = tagsByPhone(businessId, rows.map((row) => row.phone));
+  return rows.map((row) => ({ ...row, tags: byPhone.get(row.phone) ?? [] }));
+}
+
+app.get('/admin/businesses/:id/contacts', admin, (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+  const { limit, offset } = page(req.query);
+  const tag = req.query.tag ? normalizeTag(req.query.tag) : '';
+
+  const rows = tag
+    ? db
+        .prepare(
+          `select c.phone,c.name,c.opted_out,c.last_inbound_at,c.automation_paused_until,c.created_at
+           from contacts c
+           join contact_tags t on t.business_id=c.business_id and t.phone=c.phone
+           where c.business_id=? and t.tag=?
+           order by coalesce(c.last_inbound_at, c.created_at) desc limit ? offset ?`,
+        )
+        .all(business.id, tag, limit, offset)
+    : db
+        .prepare(
+          'select phone,name,opted_out,last_inbound_at,automation_paused_until,created_at from contacts where business_id=? order by coalesce(last_inbound_at, created_at) desc limit ? offset ?',
+        )
+        .all(business.id, limit, offset);
+
+  return res.json(withTags(business.id, rows));
+});
+
+/** CSV export of contacts, honouring the same tag filter as the dashboard. */
+app.get('/admin/businesses/:id/contacts.csv', admin, (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+  const tag = req.query.tag ? normalizeTag(req.query.tag) : '';
+
+  const rows = tag
+    ? db
+        .prepare(
+          `select c.phone,c.name,c.opted_out,c.last_inbound_at,c.automation_paused_until,c.created_at
+           from contacts c
+           join contact_tags t on t.business_id=c.business_id and t.phone=c.phone
+           where c.business_id=? and t.tag=?
+           order by coalesce(c.last_inbound_at, c.created_at) desc limit 10000`,
+        )
+        .all(business.id, tag)
+    : db
+        .prepare(
+          'select phone,name,opted_out,last_inbound_at,automation_paused_until,created_at from contacts where business_id=? order by coalesce(last_inbound_at, created_at) desc limit 10000',
+        )
+        .all(business.id);
+
+  const decorated = withTags(business.id, rows);
+  const csv = toCsv(
+    ['phone', 'name', 'opted_out', 'tags', 'last_inbound_at', 'automation_paused_until', 'created_at'],
+    decorated.map((contact) => [
+      contact.phone,
+      contact.name ?? '',
+      contact.opted_out ? 'yes' : 'no',
+      (contact.tags ?? []).join('; '),
+      isoOrEmpty(contact.last_inbound_at),
+      isoOrEmpty(contact.automation_paused_until),
+      isoOrEmpty(contact.created_at),
+    ]),
+  );
+
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="contacts-${new Date().toISOString().slice(0, 10)}.csv"`);
+  return res.send(csv);
+});
+
+/** One contact, for the selected conversation header and composer. */
+app.get('/admin/businesses/:id/contacts/:phone', admin, (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+  const contact = getContact(business.id, normalizePhone(req.params.phone));
+  if (!contact) return res.status(404).json({ error: 'not found' });
+  return res.json({ ...contact, tags: getContactTags(business.id, contact.phone) });
+});
+
+app.get('/admin/businesses/:id/tags', admin, (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+  return res.json(listTags(business.id));
+});
+
+app.put('/admin/businesses/:id/contacts/:phone/tags', admin, (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+  const phone = normalizePhone(req.params.phone);
+  const contact = getContact(business.id, phone);
+  if (!contact) return res.status(404).json({ error: 'not found' });
+
+  const parsed = parseTagList(req.body?.tags);
+  if (parsed.error) return res.status(400).json({ error: parsed.error });
+
+  const tags = setContactTags(business.id, phone, parsed.tags);
+  return res.json({ ...getContact(business.id, phone), tags });
+});
+
+app.post('/admin/businesses/:id/contacts/:phone/opt-out', admin, (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+  if (typeof req.body?.opted_out !== 'boolean') return res.status(400).json({ error: 'opted_out must be a boolean' });
+  const contact = setOptOut(business.id, normalizePhone(req.params.phone), req.body.opted_out);
+  return res.json(contact);
+});
+
+app.post('/admin/businesses/:id/contacts/:phone/resume-bot', admin, (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+  const contact = resumeAutomation(business.id, normalizePhone(req.params.phone));
+  return res.json(contact);
+});
+
+app.get('/admin/businesses/:id/resources', admin, (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+  return res.json(db.prepare('select * from resources where business_id=? order by id').all(business.id));
+});
+
+app.post('/admin/businesses/:id/resources', admin, (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+  const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+  if (!name || name.length > 80) return res.status(400).json({ error: 'name is required (max 80 chars)' });
+  const active = req.body?.active === false ? 0 : 1;
+  const result = db
+    .prepare('insert into resources(business_id,name,active,created_at) values(?,?,?,?)')
+    .run(business.id, name, active, Date.now());
+  return res.status(201).json(db.prepare('select * from resources where id=?').get(result.lastInsertRowid));
+});
+
+app.patch('/admin/businesses/:id/resources/:resourceId', admin, (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+  const resourceId = parseId(req.params.resourceId);
+  if (!resourceId) return res.status(400).json({ error: 'invalid resource id' });
+  const row = db.prepare('select * from resources where id=? and business_id=?').get(resourceId, business.id);
+  if (!row) return res.status(404).json({ error: 'not found' });
+
+  const updates = {};
+  if (req.body?.name !== undefined) {
+    const name = String(req.body.name).trim();
+    if (!name || name.length > 80) return res.status(400).json({ error: 'name must be 1-80 chars' });
+    updates.name = name;
+  }
+  if (req.body?.active !== undefined) updates.active = req.body.active ? 1 : 0;
+  const keys = Object.keys(updates);
+  if (!keys.length) return res.status(400).json({ error: 'nothing to update' });
+  db.prepare(`update resources set ${keys.map((k) => `${k}=?`).join(', ')} where id=?`).run(
+    ...keys.map((k) => updates[k]),
+    resourceId,
+  );
+  return res.json(db.prepare('select * from resources where id=?').get(resourceId));
+});
+
+const validMinutes = (n, max) => Number.isInteger(n) && n >= 0 && n <= max;
+
+app.get('/admin/businesses/:id/hours', admin, (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+  return res.json(
+    db
+      .prepare(
+        'select * from hours where business_id=? order by weekday, resource_id is not null, resource_id, opens',
+      )
+      .all(business.id),
+  );
+});
+
+/** Replace the opening windows for one scope (business-wide or one resource). */
+function replaceHours(business, body, res) {
+  const resourceId = body?.resource_id === undefined || body?.resource_id === null ? null : parseId(body.resource_id);
+  if (body?.resource_id !== undefined && body?.resource_id !== null && !resourceId) {
+    res.status(400).json({ error: 'invalid resource_id' });
+    return;
+  }
+  if (resourceId != null && !db.prepare('select 1 from resources where id=? and business_id=?').get(resourceId, business.id)) {
+    res.status(404).json({ error: 'resource not found' });
+    return;
+  }
+
+  const rows = Array.isArray(body?.hours) ? body.hours : null;
+  if (!rows) {
+    res.status(400).json({ error: 'hours must be an array' });
+    return;
+  }
+
+  const clean = [];
+  for (const [i, row] of rows.entries()) {
+    const weekday = Number(row?.weekday);
+    const opens = Number(row?.opens);
+    const closes = Number(row?.closes);
+    if (!Number.isInteger(weekday) || weekday < 0 || weekday > 6) {
+      res.status(400).json({ error: `hours[${i}].weekday must be 0-6` });
+      return;
+    }
+    if (!validMinutes(opens, 1439) || !validMinutes(closes, 1440) || closes <= opens) {
+      res.status(400).json({ error: `hours[${i}] window is invalid (0 <= opens < closes <= 1440)` });
+      return;
+    }
+    clean.push({ weekday, opens, closes });
+  }
+
+  const tx = db.transaction(() => {
+    if (resourceId == null) {
+      db.prepare('delete from hours where business_id=? and resource_id is null').run(business.id);
+    } else {
+      db.prepare('delete from hours where business_id=? and resource_id=?').run(business.id, resourceId);
+    }
+    const insert = db.prepare('insert into hours(business_id,resource_id,weekday,opens,closes) values(?,?,?,?,?)');
+    for (const row of clean) insert.run(business.id, resourceId, row.weekday, row.opens, row.closes);
+  });
+  tx();
+
+  res.json(
+    db
+      .prepare('select * from hours where business_id=? and resource_id is ? order by weekday,opens')
+      .all(business.id, resourceId),
+  );
+}
+
+/** Append one opening window, or replace a whole scope when `hours[]` is supplied. */
+app.post('/admin/businesses/:id/hours', admin, (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+  if (Array.isArray(req.body?.hours)) return replaceHours(business, req.body, res);
+  const weekday = Number(req.body?.weekday);
+  const opens = Number(req.body?.opens);
+  const closes = Number(req.body?.closes);
+  if (!Number.isInteger(weekday) || weekday < 0 || weekday > 6)
+    return res.status(400).json({ error: 'weekday must be 0-6' });
+  if (!validMinutes(opens, 1439) || !validMinutes(closes, 1440) || closes <= opens)
+    return res.status(400).json({ error: 'window is invalid (0 <= opens < closes <= 1440)' });
+  const resourceId =
+    req.body?.resource_id === undefined || req.body?.resource_id === null ? null : parseId(req.body.resource_id);
+  if (req.body?.resource_id != null && !resourceId) return res.status(400).json({ error: 'invalid resource_id' });
+  if (resourceId != null && !db.prepare('select 1 from resources where id=? and business_id=?').get(resourceId, business.id))
+    return res.status(404).json({ error: 'resource not found' });
+  const result = db
+    .prepare('insert into hours(business_id,resource_id,weekday,opens,closes) values(?,?,?,?,?)')
+    .run(business.id, resourceId, weekday, opens, closes);
+  return res.status(201).json(db.prepare('select * from hours where id=?').get(result.lastInsertRowid));
+});
+
+/** Replace the opening windows for one scope (business-wide or one resource). */
+app.put('/admin/businesses/:id/hours', admin, (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+  return replaceHours(business, req.body, res);
+});
+
+app.get('/admin/businesses/:id/holidays', admin, (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+  return res.json(db.prepare('select * from holidays where business_id=? order by date').all(business.id));
+});
+
+app.post('/admin/businesses/:id/holidays', admin, (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+  const date = typeof req.body?.date === 'string' ? req.body.date.trim() : '';
+  if (!isRealDate(date)) return res.status(400).json({ error: 'date must be a real date in YYYY-MM-DD format' });
+  const resourceId =
+    req.body?.resource_id === undefined || req.body?.resource_id === null ? null : parseId(req.body.resource_id);
+  if (req.body?.resource_id != null && !resourceId) return res.status(400).json({ error: 'invalid resource_id' });
+  if (resourceId != null && !db.prepare('select 1 from resources where id=? and business_id=?').get(resourceId, business.id))
+    return res.status(404).json({ error: 'resource not found' });
+  const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim().slice(0, 120) : null;
+  const result = db
+    .prepare('insert into holidays(business_id,resource_id,date,reason) values(?,?,?,?)')
+    .run(business.id, resourceId, date, reason);
+  return res.status(201).json(db.prepare('select * from holidays where id=?').get(result.lastInsertRowid));
+});
+
+app.delete('/admin/businesses/:id/holidays/:holidayId', admin, (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+  const holidayId = parseId(req.params.holidayId);
+  if (!holidayId) return res.status(400).json({ error: 'invalid holiday id' });
+  const changed = db.prepare('delete from holidays where id=? and business_id=?').run(holidayId, business.id).changes;
+  if (!changed) return res.status(404).json({ error: 'not found' });
+  return res.sendStatus(204);
+});
+
+app.get('/admin/businesses/:id/waitlist', admin, (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+  const status = req.query.status ? String(req.query.status) : null;
+  return status
+    ? res.json(
+        db.prepare('select * from waitlist where business_id=? and status=? order by created_at').all(business.id, status),
+      )
+    : res.json(db.prepare('select * from waitlist where business_id=? order by created_at').all(business.id));
+});
+
+// Staff-initiated cancellation from the dashboard.
+app.post('/admin/bookings/:id/cancel', admin, (req, res) => {
+  const id = parseId(req.params.id);
+  if (!id) return res.status(400).json({ error: 'invalid booking id' });
+  const booking = db.prepare('select * from bookings where id=?').get(id);
+  if (!booking) return res.status(404).json({ error: 'not found' });
+  if (booking.status === 'cancelled') return res.status(409).json({ error: 'booking is already cancelled' });
+  db.prepare("update bookings set status='cancelled', reminder_queued_at=null where id=?").run(id);
+  return res.json(db.prepare('select * from bookings where id=?').get(id));
+});
+
+// Staff reply from the dashboard. Text and media obey Meta's 24-hour rule;
+// approved templates may be sent at any time. Every send goes through the same
+// durable outbox as bot replies, and pauses bot automation for that contact.
+const TEMPLATE_NAME = /^[a-z0-9_]{1,512}$/i;
+const TEMPLATE_LANG = /^[a-z]{2,3}(?:_[A-Za-z]{2,4})?$/;
+const MEDIA_ID = /^[A-Za-z0-9._:-]{1,256}$/;
+
+const isHttpUrl = (value) => {
+  try {
+    const url = new URL(String(value));
+    return url.protocol === 'http:' || url.protocol === 'https:';
+  } catch {
+    return false;
+  }
+};
+
+/** Validate a template object once, for both staff sends and broadcasts. */
+function parseTemplateInput(template, res) {
+  const name = String(template?.name ?? '').trim();
+  const language = String(template?.language ?? 'en_US').trim() || 'en_US';
+  if (!TEMPLATE_NAME.test(name)) {
+    res.status(400).json({ error: 'template.name must contain only letters, digits and underscores (max 512)' });
+    return null;
+  }
+  if (!TEMPLATE_LANG.test(language)) {
+    res.status(400).json({ error: 'template.language must look like en_US' });
+    return null;
+  }
+  const rawParams = template?.params === undefined || template?.params === null ? [] : template.params;
+  if (!Array.isArray(rawParams) || rawParams.length > 10) {
+    res.status(400).json({ error: 'template.params must be an array of at most 10 values' });
+    return null;
+  }
+  const params = rawParams.map((value) =>
+    typeof value === 'string' || typeof value === 'number' ? String(value).trim() : '',
+  );
+  if (params.some((value) => !value || value.length > 1024)) {
+    res.status(400).json({ error: 'each template param must be 1-1024 characters' });
+    return null;
+  }
+  return { name, language, params };
+}
+
+app.post('/admin/businesses/:id/messages', admin, (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+
+  const to = normalizePhone(req.body?.to ?? '');
+  if (!/^\d{6,32}$/.test(to)) return res.status(400).json({ error: 'to must be a phone number with country code' });
+
+  const hasTemplate = Boolean(req.body?.template) && typeof req.body.template === 'object';
+  const hasMedia = Boolean(req.body?.media) && typeof req.body.media === 'object';
+  const rawBody = typeof req.body?.body === 'string' ? req.body.body.trim() : '';
+  const modes = [hasTemplate, hasMedia, Boolean(rawBody)].filter(Boolean).length;
+  if (modes !== 1) {
+    return res.status(400).json({ error: 'provide exactly one of body, template or media' });
+  }
+
+  // Opt-out applies to every message type, including approved templates.
+  const contact = getContact(business.id, to);
+  if (contact?.opted_out) {
+    return res.status(409).json({
+      error: 'This contact opted out. They must send START before they can be messaged again.',
+      code: 'opted_out',
+    });
+  }
+
+  let kind = 'reply';
+  let payload;
+  let logBody;
+
+  if (hasTemplate) {
+    const parsed = parseTemplateInput(req.body.template, res);
+    if (!parsed) return;
+
+    kind = 'template';
+    payload = templatePayload(to, parsed.name, parsed.language, parsed.params);
+    logBody = parsed.params.length
+      ? `[template] ${parsed.name} (${parsed.params.join(', ')})`
+      : `[template] ${parsed.name}`;
+  } else if (hasMedia) {
+    const media = req.body.media;
+    const type = String(media.type ?? '').toLowerCase();
+    if (!MEDIA_TYPES.includes(type)) {
+      return res.status(400).json({ error: `media.type must be one of ${MEDIA_TYPES.join(', ')}` });
+    }
+    const link = typeof media.link === 'string' ? media.link.trim() : '';
+    const mediaId = typeof media.id === 'string' ? media.id.trim() : '';
+    if (Boolean(link) === Boolean(mediaId)) {
+      return res.status(400).json({ error: 'media needs exactly one of link or id' });
+    }
+    if (link && !isHttpUrl(link)) return res.status(400).json({ error: 'media.link must be an http(s) URL' });
+    if (mediaId && !MEDIA_ID.test(mediaId)) return res.status(400).json({ error: 'media.id is invalid' });
+
+    const caption = typeof media.caption === 'string' ? media.caption.trim() : '';
+    if (caption.length > 1024) return res.status(400).json({ error: 'media.caption must be 1024 characters or fewer' });
+    if (caption && type === 'audio') return res.status(400).json({ error: 'audio messages cannot have a caption' });
+
+    const filename = typeof media.filename === 'string' ? media.filename.trim() : '';
+    if (filename && type !== 'document') return res.status(400).json({ error: 'media.filename is only valid for documents' });
+    if (filename.length > 240) return res.status(400).json({ error: 'media.filename must be 240 characters or fewer' });
+
+    // Media is free-form, so it is only allowed inside the 24h window.
+    if (!windowOpen(contact)) {
+      return res.status(409).json({
+        error: 'The 24-hour WhatsApp window is closed. Use an approved template instead of media.',
+        code: 'window_closed',
+      });
+    }
+
+    kind = 'media';
+    payload = mediaPayload(to, { type, link, id: mediaId, caption, filename });
+    logBody = `[${type}]${caption ? ` ${caption}` : ''}`;
+  } else {
+    if (rawBody.length > 4096) return res.status(400).json({ error: 'body must be 4096 characters or fewer' });
+
+    if (!windowOpen(contact)) {
+      return res.status(409).json({
+        error:
+          'The 24-hour WhatsApp window is closed. A customer must message first, or you must use an approved template.',
+        code: 'window_closed',
+      });
+    }
+
+    payload = textPayload(to, rawBody);
+    logBody = rawBody;
+  }
+
+  const ts = Date.now();
+  const inserted = db
+    .prepare("insert into messages(business_id,customer,role,body,ts,author) values(?,?,?,?,?,?)")
+    .run(business.id, to, 'assistant', logBody, ts, 'human');
+  const messageId = Number(inserted.lastInsertRowid);
+
+  const jobId = enqueue({
+    businessId: business.id,
+    to,
+    kind,
+    payload,
+    meta: { messageId },
+  });
+  metrics.inc('human_replies_queued');
+  metrics.inc(`human_${kind}_queued`);
+  const pausedUntil = pauseAutomation(business.id, to)?.automation_paused_until ?? null;
+  worker?.kick();
+
+  return res.status(202).json({ id: messageId, jobId, status: 'queued', kind, ts, pausedUntil });
+});
+
+// ---------------------------------------------------------------------------
+// Broadcast campaigns: fan one approved template out to opted-in contacts.
+// Each recipient gets its own durable outbox row, so a restart or a Graph
+// outage can never double-send or silently lose part of a campaign.
+// ---------------------------------------------------------------------------
+const MAX_BROADCAST_RECIPIENTS = Math.max(1, Number(process.env.BROADCAST_MAX_RECIPIENTS) || 5000);
+const BROADCAST_STAGGER_MS = Math.max(0, Number(process.env.BROADCAST_STAGGER_MS) || 250);
+
+const broadcastSelect = `
+  select b.*,
+    (select count(*) from broadcast_recipients r where r.broadcast_id=b.id) as total,
+    (select count(*) from broadcast_recipients r where r.broadcast_id=b.id and r.status='sent') as sent,
+    (select count(*) from broadcast_recipients r where r.broadcast_id=b.id and r.status='failed') as failed,
+    (select count(*) from broadcast_recipients r where r.broadcast_id=b.id and r.status='skipped') as skipped,
+    (select count(*) from broadcast_recipients r where r.broadcast_id=b.id and r.status='queued') as queued
+  from broadcasts b
+`;
+
+/** How many contacts could receive a campaign right now. */
+app.get('/admin/businesses/:id/broadcasts/audience', admin, (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+  const row = db
+    .prepare(
+      'select count(*) as total from contacts where business_id=? and opted_out=0 and last_inbound_at is not null',
+    )
+    .get(business.id);
+  return res.json({ total: Number(row?.total) || 0 });
+});
+
+app.get('/admin/businesses/:id/broadcasts', admin, (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+  const { limit, offset } = page(req.query);
+  return res.json(
+    db
+      .prepare(`${broadcastSelect} where b.business_id=? order by b.id desc limit ? offset ?`)
+      .all(business.id, limit, offset),
+  );
+});
+
+app.get('/admin/businesses/:id/broadcasts/:broadcastId', admin, (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+  const id = parseId(req.params.broadcastId);
+  if (!id) return res.status(400).json({ error: 'invalid broadcast id' });
+  const broadcast = db
+    .prepare(`${broadcastSelect} where b.id=? and b.business_id=?`)
+    .get(id, business.id);
+  if (!broadcast) return res.status(404).json({ error: 'not found' });
+  return res.json(broadcast);
+});
+
+app.get('/admin/businesses/:id/broadcasts/:broadcastId/recipients', admin, (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+  const id = parseId(req.params.broadcastId);
+  if (!id) return res.status(400).json({ error: 'invalid broadcast id' });
+  const broadcast = db.prepare('select id from broadcasts where id=? and business_id=?').get(id, business.id);
+  if (!broadcast) return res.status(404).json({ error: 'not found' });
+  const { limit, offset } = page(req.query);
+  const status = req.query.status ? String(req.query.status) : null;
+  return status
+    ? res.json(
+        db
+          .prepare(
+            'select * from broadcast_recipients where broadcast_id=? and status=? order by id limit ? offset ?',
+          )
+          .all(id, status, limit, offset),
+      )
+    : res.json(
+        db
+          .prepare('select * from broadcast_recipients where broadcast_id=? order by id limit ? offset ?')
+          .all(id, limit, offset),
+      );
+});
+
+app.post('/admin/businesses/:id/broadcasts', admin, (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+
+  const parsed = parseTemplateInput(req.body?.template, res);
+  if (!parsed) return;
+  const name =
+    typeof req.body?.name === 'string' && req.body.name.trim()
+      ? req.body.name.trim().slice(0, 120)
+      : parsed.name;
+
+  const hasPhones = req.body?.phones !== undefined;
+  const hasTags = req.body?.tags !== undefined && req.body?.tags !== null;
+  if (hasPhones && hasTags) {
+    return res.status(400).json({ error: 'provide phones or tags, not both' });
+  }
+
+  const seen = new Set();
+  const recipients = [];
+  let audience;
+  if (hasPhones) {
+    if (!Array.isArray(req.body.phones)) return res.status(400).json({ error: 'phones must be an array' });
+    for (const raw of req.body.phones) {
+      const phone = normalizePhone(raw);
+      if (!/^\d{6,32}$/.test(phone) || seen.has(phone)) continue;
+      const contact = getContact(business.id, phone);
+      if (!contact || contact.opted_out) continue;
+      seen.add(phone);
+      recipients.push(phone);
+    }
+    audience = { type: 'phones', count: recipients.length };
+  } else if (hasTags) {
+    const parsedTags = parseTagList(req.body.tags, { max: MAX_BROADCAST_TAG_FILTERS });
+    if (parsedTags.error) return res.status(400).json({ error: parsedTags.error });
+    if (!parsedTags.tags.length) return res.status(400).json({ error: 'tags must not be empty' });
+    recipients.push(...phonesWithTags(business.id, parsedTags.tags));
+    audience = { type: 'tags', tags: parsedTags.tags };
+  } else {
+    const rows = db
+      .prepare(
+        'select phone from contacts where business_id=? and opted_out=0 and last_inbound_at is not null order by id',
+      )
+      .all(business.id);
+    for (const row of rows) {
+      if (seen.has(row.phone)) continue;
+      seen.add(row.phone);
+      recipients.push(row.phone);
+    }
+    audience = { type: 'all' };
+  }
+
+  if (!recipients.length) {
+    return res.status(409).json({
+      error:
+        'No reachable recipients. Contacts must be opted in and must have messaged the business at least once.',
+    });
+  }
+  if (recipients.length > MAX_BROADCAST_RECIPIENTS) {
+    return res
+      .status(400)
+      .json({ error: `Too many recipients (max ${MAX_BROADCAST_RECIPIENTS} per campaign).` });
+  }
+
+  const now = Date.now();
+  let broadcastId;
+  const tx = db.transaction(() => {
+    const inserted = db
+      .prepare(
+        'insert into broadcasts(business_id,name,template_name,template_lang,params,audience,status,total,created_at,started_at) values(?,?,?,?,?,?,?,?,?,?)',
+      )
+      .run(
+        business.id,
+        name,
+        parsed.name,
+        parsed.language,
+        JSON.stringify(parsed.params),
+        JSON.stringify(audience),
+        'queued',
+        recipients.length,
+        now,
+        now,
+      );
+    broadcastId = Number(inserted.lastInsertRowid);
+
+    const insertRecipient = db.prepare(
+      "insert into broadcast_recipients(broadcast_id,business_id,phone,status,created_at) values(?,?,?,'queued',?)",
+    );
+    const setOutbox = db.prepare('update broadcast_recipients set outbox_id=? where id=?');
+
+    recipients.forEach((phone, index) => {
+      const recipientId = Number(insertRecipient.run(broadcastId, business.id, phone, now).lastInsertRowid);
+      const jobId = enqueue({
+        businessId: business.id,
+        to: phone,
+        kind: 'template',
+        payload: templatePayload(phone, parsed.name, parsed.language, parsed.params),
+        meta: { broadcastId, recipientId },
+        // Stagger sends so a large list does not burst the Graph API.
+        delayMs: index * BROADCAST_STAGGER_MS,
+      });
+      setOutbox.run(jobId, recipientId);
+    });
+  });
+  tx();
+
+  metrics.inc('broadcasts_created');
+  metrics.inc('broadcast_recipients_queued', recipients.length);
+  worker?.kick();
+
+  return res
+    .status(201)
+    .json(db.prepare(`${broadcastSelect} where b.id=? and b.business_id=?`).get(broadcastId, business.id));
+});
+
+app.post('/admin/businesses/:id/broadcasts/:broadcastId/cancel', admin, (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+  const id = parseId(req.params.broadcastId);
+  if (!id) return res.status(400).json({ error: 'invalid broadcast id' });
+  const broadcast = db.prepare('select * from broadcasts where id=? and business_id=?').get(id, business.id);
+  if (!broadcast) return res.status(404).json({ error: 'not found' });
+  if (broadcast.status === 'cancelled') {
+    return res.status(409).json({ error: 'broadcast is already cancelled' });
+  }
+
+  const now = Date.now();
+  const tx = db.transaction(() => {
+    // Only jobs still waiting can be stopped; a message already handed to the
+    // Graph API cannot be unsent.
+    db.prepare(
+      "update outbox set status='dead', last_error='broadcast cancelled' where id in (select outbox_id from broadcast_recipients where broadcast_id=? and status='queued' and outbox_id is not null) and status='pending'",
+    ).run(id);
+    db.prepare(
+      "update broadcast_recipients set status='skipped', error='broadcast cancelled' where broadcast_id=? and status='queued' and outbox_id in (select id from outbox where status='dead')",
+    ).run(id);
+    db.prepare("update broadcasts set status='cancelled', finished_at=? where id=?").run(now, id);
+  });
+  tx();
+
+  metrics.inc('broadcasts_cancelled');
+  return res.json(db.prepare(`${broadcastSelect} where b.id=?`).get(id));
+});
+
+// outbox observability + manual retry for dead jobs
+app.get('/admin/outbox', admin, (req, res) => {
+  const { limit, offset } = page(req.query);
+  const status = req.query.status ? String(req.query.status) : null;
+  return status
+    ? res.json(db.prepare('select * from outbox where status=? order by id desc limit ? offset ?').all(status, limit, offset))
+    : res.json(db.prepare('select * from outbox order by id desc limit ? offset ?').all(limit, offset));
+});
+
+app.post('/admin/outbox/:id/retry', admin, (req, res) => {
+  const id = parseId(req.params.id);
+  if (!id) return res.status(400).json({ error: 'invalid job id' });
+  const changed = db
+    .prepare("update outbox set status='pending', attempts=0, next_attempt_at=? where id=? and status='dead'")
+    .run(Date.now(), id).changes;
+  if (!changed) return res.status(404).json({ error: 'no dead job with that id' });
+  worker?.kick();
+  return res.json({ retried: id });
+});
+
+app.get('/healthz', (req, res) => {
+  try {
+    db.prepare('select 1').get();
+    res.json({ ok: true, uptime: Math.round(process.uptime()) });
+  } catch {
+    res.status(503).json({ ok: false });
+  }
+});
+
+/**
+ * Public, read-only iCalendar feed. Staff paste this URL into Google Calendar,
+ * Outlook or Apple Calendar; the signed token scopes it to one business.
+ */
+app.get('/calendar/:id.ics', (req, res) => {
+  const id = parseId(req.params.id);
+  if (!id) return res.status(400).json({ error: 'invalid business id' });
+  const secret = config.appSecret || config.adminKey;
+  if (!secret || !verifyCalendarToken(secret, id, req.query.token)) {
+    return res.status(401).json({ error: 'invalid calendar token' });
+  }
+  const business = db.prepare('select * from businesses where id=?').get(id);
+  if (!business) return res.status(404).json({ error: 'not found' });
+
+  const now = Date.now();
+  const bookings = db
+    .prepare(
+      `select id, customer, service, start_ts, end_ts, status
+       from bookings
+       where business_id=? and status='confirmed' and start_ts>=? and start_ts<=?
+       order by start_ts asc`,
+    )
+    .all(id, now - 3600_000, now + CALENDAR_LOOKAHEAD_MS);
+
+  res.setHeader('Content-Type', 'text/calendar; charset=utf-8');
+  res.setHeader('Content-Disposition', `inline; filename="bookings-${id}.ics"`);
+  res.setHeader('Cache-Control', 'private, max-age=60');
+  return res.send(buildCalendar({ business, bookings, now }));
+});
+
+app.get('/metrics', ...(config.isProd ? [admin] : []), (req, res) => {
+  res.type('text/plain').send(renderMetrics());
+});
+
+// ---------------------------------------------------------------------------
+// Fallbacks
+// ---------------------------------------------------------------------------
+app.use((req, res) => res.status(404).json({ error: 'not found' }));
+
+// eslint-disable-next-line no-unused-vars
+app.use((err, req, res, _next) => {
+  logger.error('request failed', err, { method: req.method, path: req.path });
+  if (res.headersSent) return res.end();
+  return res.status(500).json({ error: 'internal server error' });
+});
+
+process.on('unhandledRejection', (reason) => logger.error('unhandledRejection', reason));
+process.on('uncaughtException', (err) => {
+  logger.error('uncaughtException', err);
+  process.exit(1);
+});
+
+// ---------------------------------------------------------------------------
+// Start / stop
+// ---------------------------------------------------------------------------
+const server = app.listen(config.port, () => logger.info(`listening on :${config.port}`, { role: process.env.ROLE || 'all' }));
+
+// Slow clients and half-open sockets must not pin memory. keepAliveTimeout is
+// deliberately longer than Caddy's so the proxy, not the origin, closes idle
+// connections (avoids 502s from a race).
+server.headersTimeout = 15_000;
+server.requestTimeout = 20_000;
+server.keepAliveTimeout = 65_000;
+server.timeout = 0; // requestTimeout governs; 0 disables the legacy socket timeout
+
+export { app, server };
+
+function shutdown(signal) {
+  logger.info('shutting down', { signal });
+  worker?.stop();
+  server.close(() => {
+    try {
+      db.close();
+    } catch {
+      /* already closed */
+    }
+    process.exit(0);
+  });
+  setTimeout(() => process.exit(1), 10_000).unref();
+}
+
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));

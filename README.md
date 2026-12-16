@@ -1,0 +1,304 @@
+# WhatsApp Booking Bot
+
+Customers message a business on WhatsApp. The bot books / reschedules / cancels appointments with
+deterministic code (no double bookings) and answers free-form questions with a local LLM (Ollama).
+
+> Single business, cloud-hosted. All outbound messages go through a durable outbox, so an API outage
+> or a restart never loses a reply. A Next.js staff dashboard lives in `dashboard/`.
+
+## 1. Install
+
+1. Install Node **20.6+** (Node 22/24 recommended) and [Ollama](https://ollama.com).
+2. Pull a model: `ollama pull llama3.2:3b`.
+3. ```
+   cd wa-bot
+   npm install
+   cp .env.example .env      # then edit .env
+   npm run seed
+   npm start
+   ```
+   `npm run seed` creates a demo business with `phone_number_id=demo` so you can test without WhatsApp.
+
+Run the test suite (no network, no Ollama needed): `npm test`
+
+## 2. Test without WhatsApp
+
+```bash
+curl -s localhost:3000/simulate -H 'Content-Type: application/json' -d '{"text":"book"}'
+curl -s localhost:3000/simulate -H 'Content-Type: application/json' -d '{"text":"book a haircut tomorrow at 3pm"}'
+curl -s localhost:3000/simulate -H 'Content-Type: application/json' -d '{"text":"reschedule my booking"}'
+curl -s localhost:3000/simulate -H 'Content-Type: application/json' -d '{"text":"my bookings"}'
+curl -s localhost:3000/simulate -H 'Content-Type: application/json' -d '{"text":"stop"}'
+```
+
+`/simulate` also returns `quickReplies` - the tappable buttons/list rows the bot would send.
+
+Run the full pipeline (webhook -> bot -> outbox -> sender) against the demo number:
+
+```bash
+curl -s localhost:3000/webhook -H 'Content-Type: application/json' -d '{
+  "entry":[{"changes":[{"value":{
+    "metadata":{"phone_number_id":"demo"},
+    "contacts":[{"wa_id":"919900000001","profile":{"name":"Test"}}],
+    "messages":[{"id":"wamid.test.1","from":"919900000001","type":"text","text":{"body":"book a haircut tomorrow at 3pm"}}]
+  }}]}]
+}'
+curl -s localhost:3000/admin/outbox -H "x-api-key: $ADMIN_KEY"
+```
+
+## 3. Configuration & security
+
+`src/config.js` validates the environment at boot.
+
+| Setting | Development | Production |
+|---|---|---|
+| `ADMIN_KEY` | warning | **required**, min 16 chars, no placeholders |
+| `VERIFY_TOKEN` | warning | **required**, min 16 chars |
+| `APP_SECRET` | signatures optional (warned) | **required** - webhook signatures verified |
+| `WA_TOKEN` | optional (demo mode) | required for real sends |
+
+With invalid production config the process **exits instead of starting**.
+`/admin/*` returns `503` when `ADMIN_KEY` is not configured - it never silently opens up.
+`/simulate` and `/metrics` are admin-protected in production.
+
+Other settings: `ROLE` (`all` | `api` | `worker`), `LOG_LEVEL`, `WORKER_INTERVAL_MS`,
+`OUTBOX_MAX_ATTEMPTS`, `HUMAN_TAKEOVER_MINUTES`, `BROADCAST_MAX_RECIPIENTS` (default 5000),
+`BROADCAST_STAGGER_MS` (default 250), `BACKUP_DIR`, `BACKUP_KEEP`, `BACKUP_UPLOAD_CMD`,
+`MAX_INFLIGHT` (default 400; requests above it get `503` + `Retry-After`, health/metrics
+are never shed), `SQLITE_SYNCHRONOUS` (default `FULL` in production, `NORMAL` in dev).
+
+## 4. Connect real WhatsApp
+
+1. developers.facebook.com → create app → add WhatsApp → note the Phone Number ID and a **permanent**
+   token (the 24h test token expires).
+2. Expose the server over HTTPS (`ngrok http 3000` locally, Caddy/Nginx in the cloud).
+3. Meta dashboard → WhatsApp → Configuration: callback URL `https://<host>/webhook`,
+   verify token = `VERIFY_TOKEN`, subscribe to `messages`. Put the Meta App Secret in `APP_SECRET`.
+4. Create/update the business:
+   ```bash
+   curl -X POST localhost:3000/admin/businesses \
+     -H "x-api-key: $ADMIN_KEY" -H 'Content-Type: application/json' -d '{
+       "name":"My Clinic","phone_number_id":"<PHONE_NUMBER_ID>","wa_token":"<TOKEN>",
+       "wa_waba_id":"<WABA_ID>",
+       "info":"Address, prices, policies...",
+       "services":[{"name":"Consultation","minutes":30,"aliases":["checkup"]}],
+       "open_hour":9,"close_hour":17,"slot_minutes":30,"days":"1,2,3,4,5,6",
+       "reminder_template_name":"appointment_reminder","reminder_template_lang":"en_US"
+     }'
+   ```
+5. Message the number from your phone.
+
+### Reminder templates (required by Meta)
+
+Business-initiated messages outside the 24h customer window **must** use an approved template.
+Create one in WhatsApp Manager with a body like:
+
+```
+Reminder: your {{1}} at {{2}} is on {{3}}. Reply "cancel" if you can't make it.
+```
+
+then set `reminder_template_name` / `reminder_template_lang` on the business.
+Without a template the bot skips the reminder and logs a warning instead of failing silently.
+
+## 5. Admin API
+
+All routes require `x-api-key: $ADMIN_KEY`.
+
+| Method | Route | Notes |
+|---|---|---|
+| `GET` | `/healthz` | liveness + DB check (public) |
+| `GET` | `/metrics` | Prometheus text (public in dev) |
+| `GET` | `/admin/businesses` | `?limit=&offset=` |
+| `GET` | `/admin/businesses/:id` | |
+| `POST` | `/admin/businesses` | validated, `409` on duplicate `phone_number_id` |
+| `PATCH` | `/admin/businesses/:id` | partial update, validated |
+| `GET` | `/admin/businesses/:id/bookings` | `?status=&upcoming=1&limit=&offset=`; newest first (upcoming: soonest first) |
+| `POST` | `/admin/businesses/:id/bookings` | create a confirmed booking from `{ service, date, minutes, name, phone }`; re-checks the slot, `409` + free `slots[]` when taken, idempotent per customer/slot |
+| `GET` | `/admin/businesses/:id/bookings/counts` | `{ all, confirmed, cancelled, upcoming }` |
+| `GET` | `/admin/businesses/:id/bookings.csv` | CSV export of the filtered list (`?status=&upcoming=1`), includes price, currency, reference + source |
+| `GET` | `/admin/businesses/:id/analytics` | `?days=7\|30\|90` (default 30, max 365): KPIs, daily series, revenue by service, campaigns, outbox |
+| `GET` | `/admin/businesses/:id/messages` | `?customer=&limit=&offset=` |
+| `GET` | `/admin/businesses/:id/conversations` | paginated inbox: `{ items, total, limit, offset }`, one row per customer |
+| `GET` | `/admin/businesses/:id/contacts` | `?tag=&limit=&offset=`, newest activity first; each row includes `tags[]` |
+| `GET` | `/admin/businesses/:id/contacts.csv` | CSV export (`?tag=`), one row per contact incl. tags |
+| `GET` | `/admin/businesses/:id/calendar` | `{ business_id, token, path }` - signed, read-only feed link |
+| `GET` | `/admin/businesses/:id/contacts/:phone` | one contact incl. `tags[]`, `404` if unknown |
+| `GET` | `/admin/businesses/:id/tags` | `[{ tag, contacts, reachable }]` for segmentation |
+| `PUT` | `/admin/businesses/:id/contacts/:phone/tags` | replace tags: `{ "tags": ["vip", "repeat customer"] }` |
+| `POST` | `/admin/businesses/:id/contacts/:phone/opt-out` | body `{ "opted_out": true \| false }` |
+| `POST` | `/admin/businesses/:id/contacts/:phone/resume-bot` | hand the conversation back to the bot |
+| `POST` | `/admin/businesses/:id/messages` | staff message: `{ to, body }`, `{ to, template: { name, language?, params? } }`, or `{ to, media: { type, link \| id, caption?, filename? } }` |
+| `GET` | `/admin/businesses/:id/broadcasts` | `?limit=&offset=`; template campaigns with live sent/failed/skipped/queued counts |
+| `GET` | `/admin/businesses/:id/broadcasts/audience` | `{ total }` reachable contacts (opted in + messaged before) |
+| `POST` | `/admin/businesses/:id/broadcasts` | `{ name?, template, phones? \| tags? }`; omit both to target the whole audience |
+| `GET` | `/admin/businesses/:id/broadcasts/:broadcastId` | one campaign with counts |
+| `GET` | `/admin/businesses/:id/broadcasts/:broadcastId/recipients` | `?status=&limit=&offset=` |
+| `POST` | `/admin/businesses/:id/broadcasts/:broadcastId/cancel` | stop every send still waiting in the outbox |
+| `GET` | `/admin/businesses/:id/resources` | staff / chairs / rooms |
+| `POST` | `/admin/businesses/:id/resources` | `{ name, active? }` |
+| `PATCH` | `/admin/businesses/:id/resources/:resourceId` | rename or deactivate |
+| `GET` | `/admin/businesses/:id/hours` | per-weekday windows in minutes |
+| `PUT` | `/admin/businesses/:id/hours` | replace a scope: `{ resource_id?, hours: [{ weekday, opens, closes }] }` |
+| `POST` | `/admin/businesses/:id/hours` | append one window, or replace a scope when `hours[]` is sent |
+| `GET` | `/admin/businesses/:id/holidays` | |
+| `POST` | `/admin/businesses/:id/holidays` | `{ date: "YYYY-MM-DD", reason?, resource_id? }` |
+| `DELETE` | `/admin/businesses/:id/holidays/:holidayId` | |
+| `GET` | `/admin/businesses/:id/waitlist` | `?status=waiting` |
+| `POST` | `/admin/bookings/:id/cancel` | staff cancellation (`409` if already cancelled) |
+| `GET` | `/admin/outbox` | `?status=pending\|sending\|sent\|dead` |
+| `POST` | `/admin/outbox/:id/retry` | requeue a `dead` job |
+| `GET` | `/calendar/:id.ics` | public read-only iCalendar feed; requires the signed `?token=` from the admin route above |
+
+## 6. Scheduling model
+
+- **Timezone**: each business stores an IANA zone (`timezone`, e.g. `Asia/Kolkata`). Customer text is
+  parsed against the business wall clock and rendered back in it, including across DST.
+- **Resources**: `resources` are staff/chairs/rooms. A service can list `resource_ids` to restrict who
+  performs it; with no restriction the bot assigns the first free resource.
+- **Opening hours**: `hours` rows are minutes from midnight per weekday. Precedence is
+  resource-specific → business-wide → legacy `open_hour`/`close_hour` + `days`. A resource that has
+  any custom hours is considered closed on days it has none.
+- **Holidays**: business-wide (`resource_id` null) or per-resource, matched on `YYYY-MM-DD`.
+- **Buffers**: a service's `buffer_minutes` keeps the resource blocked after the appointment
+  (cleanup / travel time) without lengthening the customer-facing slot.
+- **Parallel capacity**: with two resources, two customers can book the same time; the third gets
+  the nearest real openings or joins the waitlist. Claiming still happens in one immediate
+  transaction, so a race cannot double-book a resource.
+- **Waitlist**: when no slot exists in the next 7 days the customer is added to `waitlist` instead of
+  being told to try later.
+
+## 7. Behaviour notes
+
+- **Intent routing** is regex-first, LLM only as a fallback. Priority is
+  `cancel → reschedule → list → book → classify`, so "cancel my appointment" can never open a booking flow.
+- **No double bookings**: slot check + insert run in one SQLite transaction against the assigned resource.
+- **Reschedule** moves the existing booking in place (and re-arms the reminder).
+- **Durable outbox**: replies are persisted and sent by the worker with exponential backoff
+  (5s → 1h), up to `OUTBOX_MAX_ATTEMPTS`. 4xx errors fail fast; 5xx/429/timeouts retry.
+  Dead jobs are visible at `/admin/outbox` and can be retried.
+- **Delivery statuses**: `sent` / `delivered` / `read` / `failed` are written back onto the message
+  row via `wamid` (with Meta error codes).
+- **Opt-out compliance**: `stop`, `unsubscribe`, `opt out`, `remove me` set `contacts.opted_out`;
+  the bot then stops replying and never sends reminders. `start` / `subscribe` re-subscribes.
+  `stop` is handled before the bot, so it is no longer treated as "abort this booking".
+- **Interactive replies**: when the bot asks which service or offers alternative slots it sends
+  tappable buttons/list rows; the reply is mapped back to `svc:<name>` / `time:<epoch>`.
+- **Sessions** expire after 30 minutes; a pending booking can be abandoned with `cancel` / `never mind`.
+- **Concurrency**: messages from one customer are serialised, so two quick texts cannot corrupt the session.
+- **Webhook dedupe** is durable (`webhook_events` table), survives restarts.
+- **Human takeover**: a staff message from the dashboard is written as a message, queued in the
+  outbox, and pauses bot automation for that contact (`HUMAN_TAKEOVER_MINUTES`, default 60).
+  Incoming messages are stored but not answered until the pause expires or staff resume the bot.
+  Text and media are only accepted inside the 24h window; approved templates may be sent at any
+  time. Opted-out contacts are never messaged.
+- **Broadcasts**: one approved template fanned out to many contacts. Each recipient is a row with
+  its own durable outbox job (staggered by `BROADCAST_STAGGER_MS`, capped by
+  `BROADCAST_MAX_RECIPIENTS`), consent is re-checked at send time, and cancelling only stops jobs
+  still waiting in the outbox.
+- **Segmentation**: contacts can carry business-scoped tags (normalised, max 20 per contact, max 40
+  chars each). Campaigns target the whole reachable audience, explicit numbers, or any of one or
+  more tags; opt-outs and non-reachable contacts are always excluded and the chosen audience is
+  stored on the campaign for audit.
+- **Revenue reporting**: services can carry a `price_cents` and the business a 3-letter `currency`.
+  Every confirmed booking snapshots the price at booking time, so later price changes do not rewrite
+  history. `GET /analytics` aggregates revenue, bookings, average ticket, customers, messages and
+  campaign delivery server-side in the business timezone.
+- **LLM calls** have a 30s timeout, one retry, explicit `num_ctx`, and a safe fallback reply.
+
+## 8. Backups, deployment & operations
+
+```bash
+npm run backup        # VACUUM INTO backups/, re-opens + integrity-checks the snapshot, keeps BACKUP_KEEP
+```
+
+Set `BACKUP_UPLOAD_CMD` (for example `rclone copy {file} remote:wa-bot-backups/`) to copy
+every verified snapshot off the machine, and schedule `npm run backup` daily (the cron
+line and the quarterly restore drill are in [`docs/runbook.md`](docs/runbook.md)).
+
+```bash
+docker compose up -d --build                          # app on 127.0.0.1:3000, dashboard on 127.0.0.1:3100
+DOMAIN=bot.example.com docker compose --profile proxy up -d   # Caddy + TLS for both
+```
+
+The compose file builds two images: the API/worker (`Dockerfile`) and the Next.js dashboard
+(`dashboard/Dockerfile`, standalone output). Both services define healthchecks. Set `DOMAIN`,
+`ADMIN_KEY`, `DASHBOARD_SECRET` and the WhatsApp/AI variables in `.env`. Caddy serves the
+dashboard at `/` and routes `/webhook*`, `/calendar/*`, `/healthz`, `/metrics` and
+`/simulate` to the API, so the calendar feed URL shown in Settings is browser-reachable
+without extra configuration.
+
+SQLite in WAL mode is the storage engine, with `synchronous=FULL` in production so an
+acknowledged booking survives a power loss. For a single business on one VPS that is
+deliberate: one writer, no extra service to operate, and `VACUUM INTO` gives consistent
+backups. The database enforces slot uniqueness with a partial unique index, so even a
+race between requests cannot double-book a resource. If you later run multiple API
+instances or outgrow one box (trigger: second replica, or sustained >30 booking writes/s),
+move to Postgres and use Litestream for continuous replication in the meantime.
+
+**Reference docs:** [`docs/architecture.md`](docs/architecture.md) (workload, capacity
+math, diagrams, SLOs, failure modes), [`docs/runbook.md`](docs/runbook.md) (deploy,
+rollback, restore drill, incidents, secret rotation), [`docs/risks.md`](docs/risks.md)
+(assumptions, accepted advisories, open questions), [`docs/adr/`](docs/adr/) (decision
+records), [`deploy/prometheus/alerts.yml`](deploy/prometheus/alerts.yml) (alert rules).
+
+After a deploy, check the running service without touching any data:
+
+```bash
+npm run smoke                                   # local API on :3000
+SMOKE_URL=https://bot.example.com npm run smoke  # deployed instance
+```
+
+It verifies the health check, the Meta webhook handshake, admin auth, analytics, both CSV exports,
+the signed calendar feed and the hardening headers, then exits non-zero if anything is wrong.
+
+Local performance checks (real measurements, no cloud claims):
+
+```bash
+node scripts/bench.js                           # read-path rps + p50/p95/p99 against the local API
+k6 run -e BASE_URL=https://bot.example.com -e API_KEY=... loadtest/k6.js   # full traffic mix
+```
+
+## 9. Dashboard
+
+`dashboard/` is a Next.js 15 staff dashboard. It calls this API **server-side**, so the admin key
+never reaches the browser; the session is an HMAC-signed `httpOnly` cookie (12h TTL).
+
+```powershell
+# terminal 1, repository root
+npm start
+
+# terminal 2
+cd dashboard
+npm run dev -- -p 3100
+```
+
+Open <http://localhost:3100> and sign in with `ADMIN_KEY`. Production:
+`npm run build` then `npm start -- -p 3100`, with `API_URL`, `DASHBOARD_KEY` and a strong
+`DASHBOARD_SECRET` (16+ chars) configured - see `dashboard/README.md`.
+
+Implemented: overview revenue dashboard (7/30/90-day range: revenue, bookings, average ticket,
+upcoming, new/active customers, messages, campaign delivery, outbox health, revenue and booking
+charts, top services by revenue, recent campaigns), conversations with staff replies (durable queue,
+bot pause/resume), delivery status and 24h-window indicator, bookings with staff cancel, schedule
+(staff/resources, business and per-resource hours, holidays, waitlist), broadcast campaigns (one
+approved template to the opted-in audience or specific numbers, live progress and cancel), outbox
+with dead-job retry, contacts with opt-out toggle, and settings (services with prices, currency,
+hours, template, timezone). Messages can be sent as text or media inside the 24h window, or as an
+approved template at any time. All list pages are paginated, bookings and contacts export to CSV,
+and Settings shows a signed read-only calendar feed for Google/Outlook/Apple Calendar. A public
+`/chat` window shows the same booking conversation with a WhatsApp-style interface and saves
+confirmed bookings (source `chat`) so they appear in Bookings, Schedule and revenue. Not yet:
+multi-business switching.
+
+`npm run seed` now also fills a small, realistic demo history (contacts, tags, conversations,
+bookings with prices, one finished campaign) so the overview shows real numbers on first run.
+
+## 10. Roadmap
+
+- **Phase 3 (dashboard)**: shipped in `dashboard/` - see above.
+- **Phase 4**: billing, Playwright e2e tests, Postgres, two-way Google Calendar sync (a read-only
+  `.ics` feed already ships), DB-level exclusion constraint (`btree_gist` + `tstzrange`) once on
+  Postgres.
+
+> Note: all SQL currently lives in `src/db.js`, `src/outbox.js`, `src/contacts.js` and the route
+> handlers. Extracting it into `src/repo/*` is the prerequisite for a clean Postgres swap.

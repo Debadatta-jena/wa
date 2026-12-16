@@ -1,0 +1,116 @@
+import type { Metadata } from "next";
+
+import { CalendarFeed } from "@/components/calendar-feed";
+import { ChatLink } from "@/components/chat-link";
+import { PageHeader } from "@/components/page-header";
+import { SettingsForm } from "@/components/settings-form";
+import { Alert } from "@/components/ui/alert";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { businessTimezone, getCalendarLink, getPrimaryBusiness, parseServices } from "@/lib/data";
+import type { Business } from "@/lib/types";
+
+export const dynamic = "force-dynamic";
+
+export const metadata: Metadata = {
+  title: "Settings",
+};
+
+export default async function SettingsPage() {
+  const { business, reachable, error } = await getPrimaryBusiness();
+
+  if (!business) {
+    return (
+      <>
+        <PageHeader title="Settings" description="Business profile and bot configuration." />
+        <Alert variant={reachable ? "warning" : "error"} title={reachable ? "No business found" : "API unreachable"}>
+          {reachable
+            ? "Create a business through the admin API before editing settings."
+            : `${error ?? "Could not reach the API server."} Settings are unavailable while the API is offline.`}
+        </Alert>
+      </>
+    );
+  }
+
+  const tz = businessTimezone(business);
+  const services = parseServices(business);
+  const calendar = await getCalendarLink(business.id);
+  // Credentials never need to reach the browser; keep the RSC payload minimal.
+  const formBusiness: Business = { ...business, phone_number_id: "", wa_token: null };
+
+  // The feed must be reachable by a browser/calendar app, not just this container.
+  // Prefer PUBLIC_API_URL; otherwise use API_URL when it is loopback (local dev),
+  // and finally fall back to the dashboard origin (Caddy routes /calendar there).
+  const configured = process.env.PUBLIC_API_URL?.trim();
+  const apiUrl = (process.env.API_URL ?? "").trim().replace(/\/+$/, "");
+  const loopback = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(apiUrl);
+  const feedBase = configured || (loopback ? apiUrl : undefined);
+
+  return (
+    <>
+      <PageHeader
+        title="Settings"
+        description="Changes are saved through the API and apply to the bot immediately."
+      />
+
+      <Card className="mb-5">
+        <CardContent className="grid gap-4 p-5 text-sm sm:grid-cols-2 lg:grid-cols-4">
+          <div>
+            <p className="text-xs uppercase tracking-wide text-muted-foreground">Business ID</p>
+            <p className="mt-0.5 font-medium tabular-nums">{business.id}</p>
+          </div>
+          <div>
+            <p className="text-xs uppercase tracking-wide text-muted-foreground">Currency</p>
+            <p className="mt-0.5 font-medium">{business.currency || "USD"}</p>
+          </div>
+          <div>
+            <p className="text-xs uppercase tracking-wide text-muted-foreground">WABA ID</p>
+            <p className="mt-0.5 font-medium">{business.wa_waba_id || "—"}</p>
+          </div>
+          <div>
+            <p className="text-xs uppercase tracking-wide text-muted-foreground">Timezone</p>
+            <p className="mt-0.5 font-medium">{tz || "Server default"}</p>
+          </div>
+        </CardContent>
+      </Card>
+
+      <Alert variant="info" className="mb-5">
+        Reminder templates must already exist and be approved in WhatsApp Manager. Changing the
+        template here only changes which template the bot requests.
+      </Alert>
+
+      <SettingsForm business={formBusiness} services={services} />
+
+      <Card className="mt-6">
+        <CardHeader>
+          <CardTitle>Calendar feed</CardTitle>
+          <CardDescription>
+            Read-only subscription of upcoming confirmed appointments for Google Calendar, Outlook
+            or Apple Calendar. Cancelled and past bookings are excluded.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          {calendar.ok ? (
+            <CalendarFeed path={calendar.path} baseUrl={feedBase} />
+          ) : (
+            <Alert variant="warning" title="Calendar feed unavailable">
+              {calendar.error}
+            </Alert>
+          )}
+        </CardContent>
+      </Card>
+
+      <Card className="mt-6">
+        <CardHeader>
+          <CardTitle>Customer chat window</CardTitle>
+          <CardDescription>
+            A standalone booking window in the style of WhatsApp. It answers with this
+            business&apos;s services, prices, opening hours and availability, and needs no sign-in.
+          </CardDescription>
+        </CardHeader>
+        <CardContent>
+          <ChatLink />
+        </CardContent>
+      </Card>
+    </>
+  );
+}

@@ -1,0 +1,24 @@
+{
+  "name": "wa-bot",
+  "version": "1.1.0",
+  "private": true,
+  "description": "WhatsApp booking bot with dashboard-ready admin API (local AI via Ollama)",
+  "type": "module",
+  "engines": {
+    "node": ">=20.6"
+  },
+  "scripts": {
+    "start": "node --env-file=.env src/server.js",
+    "dev": "node --env-file=.env --watch src/server.js",
+    "worker": "node --env-file=.env src/worker-run.js",
+    "seed": "node --env-file=.env src/seed.js",
+    "backup": "node --env-file=.env src/backup.js",
+    "smoke": "node --env-file=.env scripts/smoke.js",
+    "test": "node --test \"tests/*.test.js\""
+  },
+  "dependencies": {
+    "better-sqlite3": "^12.11.1",
+    "chrono-node": "^2.7.7",
+    "express": "^4.21.0"
+  }
+}

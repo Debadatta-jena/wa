@@ -1,0 +1,72 @@
+# Single-VPS deployment. The app runs as one container (ROLE=all: API + worker).
+# Put real secrets in .env next to this file; never commit that file.
+services:
+  app:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      NODE_ENV: production
+      DB_PATH: /data/data.db
+      BACKUP_DIR: /data/backups
+      ROLE: all
+      TZ: ${TZ:-Asia/Kolkata}
+    volumes:
+      - wa-data:/data
+    ports:
+      - "127.0.0.1:3000:3000"   # only reachable by the proxy / SSH tunnel
+    stop_grace_period: 15s
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  # Staff dashboard. Server-side calls only; the admin key stays in this container.
+  dashboard:
+    build: ./dashboard
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      PORT: 3100
+      API_URL: http://app:3000
+      DASHBOARD_KEY: ${ADMIN_KEY:?set ADMIN_KEY in .env}
+      DASHBOARD_SECRET: ${DASHBOARD_SECRET:?set DASHBOARD_SECRET in .env}
+      # Only set this when the API is published on a different origin than the
+      # dashboard. Empty = use the dashboard origin (Caddy routes /calendar).
+      PUBLIC_API_URL: ${PUBLIC_API_URL:-}
+    ports:
+      - "127.0.0.1:3100:3100"   # only reachable by the proxy / SSH tunnel
+    stop_grace_period: 15s
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3100/login').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    depends_on:
+      - app
+
+  # Optional HTTPS reverse proxy: docker compose --profile proxy up -d
+  caddy:
+    profiles: ["proxy"]
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      - app
+      - dashboard
+    environment:
+      DOMAIN: ${DOMAIN:?set DOMAIN in .env}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+volumes:
+  wa-data:
+  caddy-data:
+  caddy-config:

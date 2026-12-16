@@ -1,0 +1,16 @@
+node_modules/
+.env
+.env.*
+!.env.example
+data.db
+data.db-*
+*.db-wal
+*.db-shm
+*.log
+npm-debug.log*
+.DS_Store
+coverage/
+.nyc_output/
+dist/
+.next/
+backups/

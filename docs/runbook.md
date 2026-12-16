@@ -1,0 +1,124 @@
+# Runbook
+
+Operational procedures for the single-VPS deployment (`docker compose`). Commands are
+run from the repository root on the server unless stated otherwise.
+
+## 0. Quick reference
+
+| What | Command |
+|---|---|
+| Deploy / upgrade | `git pull && docker compose up -d --build` |
+| Status | `docker compose ps` (both services have healthchecks) |
+| Logs | `docker compose logs -f --tail=200 app dashboard` |
+| Health | `curl -fsS http://127.0.0.1:3000/healthz` |
+| Smoke test | `npm run smoke` or `SMOKE_URL=https://DOMAIN npm run smoke` |
+| Metrics | `curl -fsS -H "x-api-key: $ADMIN_KEY" http://127.0.0.1:3000/metrics` |
+| Backup now | `docker compose exec app npm run backup` |
+| Restore | see §3 |
+| Rollback | see §2 |
+
+## 1. Deploy and upgrade
+
+1. `git pull` (CI must be green on the commit).
+2. `docker compose up -d --build` — the API container runs schema migrations on start;
+   migrations are additive (`addColumn`, `create index if not exists`).
+3. Watch `docker compose ps` until both services are `healthy`.
+4. `SMOKE_URL=https://DOMAIN npm run smoke` must pass (health, webhook handshake,
+   auth, analytics, CSV exports, calendar feed, security headers).
+5. Open the dashboard on `/` and `/bookings`, confirm the new booking appears.
+
+Because there is one instance, deploys have a short (seconds) gap. Schedule them outside
+opening hours.
+
+## 2. Rollback
+
+```bash
+git checkout <last-good-sha>
+docker compose up -d --build
+SMOKE_URL=https://DOMAIN npm run smoke
+```
+
+Migrations are additive, so older code runs against the newer schema. If a release
+changed data semantics (none currently), restore the pre-deploy backup before starting
+the old image.
+
+## 3. Backup and restore drill
+
+Backups are produced by `npm run backup` (`src/backup.js`): `VACUUM INTO` a snapshot,
+re-open it, run `pragma integrity_check`, count core tables, prune to `BACKUP_KEEP`,
+and optionally copy off-site with `BACKUP_UPLOAD_CMD` (for example
+`rclone copy {file} remote:wa-bot-backups/`).
+
+Schedule it daily (host cron):
+
+```cron
+15 2 * * * cd /srv/wa-bot && docker compose exec -T app npm run backup >> /var/log/wa-bot-backup.log 2>&1
+```
+
+A backup only counts if a restore has been tested. Quarterly (and after any schema
+change):
+
+1. Copy the latest snapshot from object storage to a scratch host.
+2. Start a throwaway stack against it:
+   `DB_PATH=/tmp/restore.db ADMIN_KEY=... VERIFY_TOKEN=... DASHBOARD_SECRET=... PORT=3999 npm start`
+   (Windows: `$env:DB_PATH='C:\\temp\\restore.db'; npm start`).
+3. `SMOKE_URL=http://127.0.0.1:3999 npm run smoke` must pass and `/analytics` must show
+   sensible numbers.
+4. Record the date, snapshot name and result in the ops log.
+
+**Restoring into production:**
+
+```bash
+docker compose stop app
+docker compose run --rm --no-deps -v "$PWD:/restore" app \
+  node -e "const D=require('better-sqlite3');const db=new D('/data/data.db');db.exec(\"vacuum into '/restore/pre-restore.db'\");db.close()"
+cp /restore/wa-bot-<stamp>.db /path/to/volume/data.db   # locate via docker volume inspect
+rm -f data.db-wal data.db-shm
+docker compose start app && curl -fsS http://127.0.0.1:3000/healthz
+```
+
+Before restoring an old snapshot into newer code, check for duplicate confirmed slots
+(the unique index refuses to build otherwise):
+
+```sql
+select business_id, resource_id, start_ts, count(*) c
+from bookings where status='confirmed' and resource_id is not null
+group by 1,2,3 having c>1;
+```
+
+## 4. Incidents
+
+| Symptom | Likely cause | Action |
+|---|---|---|
+| `/healthz` fails, container restarting | DB locked/corrupt, bad config | `docker compose logs app`; config errors from `assertConfig` name the variable; if `integrity_check` fails, restore §3 |
+| Dashboard shows "Could not reach the API server" | API down or wrong `DASHBOARD_KEY` | check app health and that `ADMIN_KEY` == `DASHBOARD_KEY`; pages show an error state, never stale data |
+| Web chat confirm says "Something went wrong" | API 5xx/503 | API logs; the customer can reply "yes" to retry; no booking was recorded unless the API returned 201/200 |
+| `wa_bot_http_shed_total` rising | overload / stuck DB | check the slow query / `docker stats`; restart app if the DB is wedged; raise `MAX_INFLIGHT` only after CPU headroom is verified |
+| `wa_bot_outbox_dead` > 0 | Meta 4xx (template/token), invalid number | inspect `select id, kind, last_error from outbox where status='dead'`; fix the cause, then `update outbox set status='pending', attempts=0, next_attempt_at=0 where status='dead' and id=?` |
+| Messages delayed | Meta 429/5xx, backlog | outbox retries with backoff; pause broadcasts if the backlog competes with replies |
+| `wa_bot_outbox_oldest_pending_seconds` > 300 | worker down or Meta slow | ensure `ROLE=all` includes the worker; check logs for fetch errors |
+| Chat page shows old prices/hours | ISR 60 s window | wait up to 60 s; booking validation always uses live data |
+| 502 from Caddy | origin sockets stale/closed | keepAliveTimeout (65 s) must stay longer than Caddy's; restart app and check `docker compose logs caddy` |
+
+## 5. Secret rotation
+
+- `ADMIN_KEY`: generate a new 32+ char random value, update `.env` `ADMIN_KEY` and the
+  dashboard's `DASHBOARD_KEY` (compose maps `ADMIN_KEY` to it), `docker compose up -d`.
+  No data change. Re-login to the dashboard is NOT required (session signs with
+  `DASHBOARD_SECRET`), so rotate that too if staff access should be revoked.
+- `DASHBOARD_SECRET`: change and restart the dashboard; all sessions are invalidated.
+- `VERIFY_TOKEN` / `APP_SECRET` / `WA_TOKEN`: rotate in Meta Business Manager first,
+  then in `.env`, then `docker compose up -d app`. Never commit `.env`.
+
+## 6. Local development
+
+```bash
+npm install
+npm run seed
+npm start                       # API on :3000
+cd dashboard && npm install && npm run build && npm start -- -p 3100   # dashboard on :3100
+npm test
+npm run smoke
+```
+
+Sign in at `http://localhost:3100/login` with `ADMIN_KEY` from `.env`.

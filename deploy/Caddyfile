@@ -1,0 +1,17 @@
+{$DOMAIN} {
+	encode zstd gzip
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+	}
+
+	# Public/API surfaces: webhook, calendar feed, health and metrics.
+	@api path /webhook* /calendar/* /healthz /metrics /simulate
+	reverse_proxy @api app:3000
+
+	# Everything else is the staff dashboard. It calls the API server-side only,
+	# so the admin key never reaches a browser.
+	reverse_proxy dashboard:3100
+}

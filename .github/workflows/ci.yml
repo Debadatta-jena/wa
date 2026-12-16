@@ -1,0 +1,52 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  api:
+    name: API tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - name: Backup + restore drill
+        run: npm run backup
+      - name: Dependency audit (block on critical)
+        # API dependencies are clean; the dashboard has a known build-time
+        # postcss advisory inside Next 15 (tracked in docs/risks.md).
+        run: npm audit --audit-level=critical
+
+  dashboard:
+    name: Dashboard typecheck + build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: dashboard
+    env:
+      API_URL: http://127.0.0.1:9
+      DASHBOARD_KEY: ci-dashboard-key-0123456789
+      DASHBOARD_SECRET: ci-dashboard-secret-0123456789abcdef
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: dashboard/package-lock.json
+      - run: npm ci
+      - run: npx tsc --noEmit
+      - run: npm run build
+      - name: Dependency audit (block on critical)
+        run: npm audit --audit-level=critical

@@ -1,0 +1,91 @@
+# Prometheus alert rules for wa-bot.
+#
+# /metrics is admin-gated in production. Scrape it through Caddy (or on the
+# loopback) with the admin key in a header:
+#
+#   scrape_configs:
+#     - job_name: wa-bot
+#       metrics_path: /metrics
+#       # Custom header, not Authorization:
+#       http_headers:
+#         x-api-key:
+#           values: ["<ADMIN_KEY>"]
+#       static_configs:
+#         - targets: ["app:3000"]
+#     - job_name: wa-bot-blackbox     # uptime + latency probe
+#       metrics_path: /probe
+#       params: { module: [http_2xx] }
+#       static_configs:
+#         - targets: ["https://bot.example.com/healthz"]
+#
+# `up{job="wa-bot-blackbox"}` and `probe_duration_seconds` require blackbox_exporter.
+groups:
+  - name: wa-bot
+    rules:
+      - alert: WaBotApiDown
+        expr: up{job="wa-bot"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "wa-bot API is unreachable"
+          runbook: "docs/runbook.md §4"
+
+      - alert: WaBotHealthProbeFailing
+        expr: probe_success{job="wa-bot-blackbox"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Public /healthz probe is failing"
+          runbook: "docs/runbook.md §4"
+
+      - alert: WaBot5xxRateHigh
+        expr: |
+          (rate(wa_bot_http_5xx_total[5m]) or vector(0))
+          /
+          clamp_min(rate(wa_bot_http_requests_total[5m]), 0.001) > 0.001
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "API 5xx rate above 0.1% SLO"
+          runbook: "docs/runbook.md §4"
+
+      - alert: WaBotSheddingLoad
+        expr: increase(wa_bot_http_shed_total[5m]) > 20
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "API is shedding load (503s); capacity or DB stall"
+          description: "Check docker stats, slow queries, and whether MAX_INFLIGHT is right for this VM."
+          runbook: "docs/runbook.md §4"
+
+      - alert: WaBotOutboxDeadLetters
+        expr: (wa_bot_outbox_dead or vector(0)) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Outbound messages exhausted retries and are dead"
+          description: "Inspect select id, kind, last_error from outbox where status='dead'."
+          runbook: "docs/runbook.md §4"
+
+      - alert: WaBotOutboxBacklog
+        expr: (wa_bot_outbox_oldest_pending_seconds or vector(0)) > 300
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Outbox has pending jobs older than 5 minutes"
+          description: "Meta outage, worker down, or broadcast starving replies."
+          runbook: "docs/runbook.md §4"
+
+      - alert: WaBotApiRestarted
+        expr: wa_bot_uptime_seconds < 600
+        for: 5m
+        labels:
+          severity: info
+        annotations:
+          summary: "wa-bot API restarted within the last 10 minutes"
