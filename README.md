@@ -157,7 +157,8 @@ Business routes accept either `x-api-key: $ADMIN_KEY` (platform operator) or
 | `POST` | `/admin/businesses/:id/messages` | staff message: `{ to, body }`, `{ to, template: { name, language?, params? } }`, or `{ to, media: { type, link \| id, caption?, filename? } }` |
 | `GET` | `/admin/businesses/:id/broadcasts` | `?limit=&offset=`; template campaigns with live sent/failed/skipped/queued counts |
 | `GET` | `/admin/businesses/:id/broadcasts/audience` | `{ total }` reachable contacts (opted in + messaged before) |
-| `POST` | `/admin/businesses/:id/broadcasts` | `{ name?, template, phones? \| tags? }`; omit both to target the whole audience |
+| `POST` | `/admin/businesses/:id/broadcasts` | `{ name?, template, phones? \| tags? \| segment? }`; omit all to target the whole audience. `segment` is one of `lapsed_60`, `new_30`, `upcoming`, `top_spenders`, `waitlist` |
+| `GET` | `/admin/businesses/:id/segments` | Data-driven audiences with counts (lapsed, new, upcoming, top spenders, waitlist) |
 | `GET` | `/admin/businesses/:id/broadcasts/:broadcastId` | one campaign with counts |
 | `GET` | `/admin/businesses/:id/broadcasts/:broadcastId/recipients` | `?status=&limit=&offset=` |
 | `POST` | `/admin/businesses/:id/broadcasts/:broadcastId/cancel` | stop every send still waiting in the outbox |
@@ -171,7 +172,7 @@ Business routes accept either `x-api-key: $ADMIN_KEY` (platform operator) or
 | `POST` | `/admin/businesses/:id/holidays` | `{ date: "YYYY-MM-DD", reason?, resource_id? }` |
 | `DELETE` | `/admin/businesses/:id/holidays/:holidayId` | |
 | `GET` | `/admin/businesses/:id/waitlist` | `?status=waiting` |
-| `POST` | `/admin/bookings/:id/cancel` | staff cancellation (`409` if already cancelled) |
+| `POST` | `/admin/bookings/:id/cancel` | staff cancellation (`409` if already cancelled); waiting customers are offered the freed slot when they are inside the 24h window |
 | `GET` | `/admin/outbox` | `?status=pending\|sending\|sent\|dead` |
 | `POST` | `/admin/outbox/:id/retry` | requeue a `dead` job |
 | `GET` | `/calendar/:id.ics` | public read-only iCalendar feed; requires the signed `?token=` from the admin route above |

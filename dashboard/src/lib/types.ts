@@ -277,6 +277,14 @@ export interface WaitlistEntry {
   notified_at?: number | null;
 }
 
+/** Data-driven outreach audience from `GET /admin/businesses/:id/segments`. */
+export interface SegmentSummary {
+  key: string;
+  label: string;
+  description: string;
+  count: number;
+}
+
 export type BroadcastStatus = "queued" | "finished" | "cancelled";
 
 /** One approved-template campaign, fanned out through the durable outbox. */

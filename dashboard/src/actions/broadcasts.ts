@@ -33,6 +33,7 @@ export async function createBroadcastAction(
     .split(/[\r\n,]+/)
     .map((value) => value.trim())
     .filter(Boolean);
+  const segment = String(formData.get("segment") ?? "").trim();
   const tags = formData
     .getAll("tags")
     .map((value) => String(value).trim())
@@ -49,12 +50,16 @@ export async function createBroadcastAction(
   if (mode === "tags" && !tags.length) {
     return { error: "Select at least one tag for this campaign." };
   }
+  if (mode === "segment" && !segment) {
+    return { error: "Choose a segment for this campaign." };
+  }
 
   const payload: Record<string, unknown> = {
     template: { name: templateName, language, params },
     ...(name ? { name } : {}),
     ...(mode === "phones" && phones.length ? { phones } : {}),
     ...(mode === "tags" ? { tags } : {}),
+    ...(mode === "segment" ? { segment } : {}),
   };
 
   const result = await apiSend<{ id: number; total: number }>(

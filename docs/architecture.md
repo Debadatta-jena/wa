@@ -88,6 +88,9 @@ Why this shape:
 - Outbox rows are written in the same transaction as the booking/message; the worker
   sends with exponential backoff, then marks `dead` (DLQ) after `OUTBOX_MAX_ATTEMPTS`.
 - Messages are deduplicated by unique `wamid`; webhooks are recorded in `webhook_events`.
+- Outreach is data-driven: broadcast segments are computed from bookings/contacts
+  (`src/segments.js`), and a cancellation notifies waiting customers through the
+  outbox when consent and the 24-hour window allow it (`src/waitlist.js`).
 - Multi-tenancy: `users`, `user_sessions` (SHA-256 of opaque tokens),
   `memberships(user_id, business_id, role)`, `invitations` (hashed one-time
   tokens) and `audit_log`. `businesses.slug` is the public chat identifier and is

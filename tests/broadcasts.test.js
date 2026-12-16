@@ -280,3 +280,24 @@ test('a contact who opts out mid-campaign is skipped, not messaged', async () =>
   );
   assert.equal(broadcast.json.status, 'finished');
 });
+
+test('a data-driven segment becomes a campaign audience', async () => {
+  const segments = await api('GET', `/admin/businesses/${businessId}/segments`);
+  assert.equal(segments.status, 200, segments.text);
+  const fresh = segments.json.find((row) => row.key === 'new_30');
+  assert.ok(fresh && fresh.count >= 1, 'reachable contacts are in the new-contacts segment');
+
+  const res = await api('POST', `/admin/businesses/${businessId}/broadcasts`, {
+    template,
+    segment: 'new_30',
+  });
+  assert.equal(res.status, 201, res.text);
+  assert.equal(res.json.total, fresh.count);
+  assert.equal(JSON.parse(res.json.audience).type, 'segment');
+
+  const bad = await api('POST', `/admin/businesses/${businessId}/broadcasts`, {
+    template,
+    segment: 'not_a_segment',
+  });
+  assert.equal(bad.status, 400);
+});

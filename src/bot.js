@@ -2,6 +2,7 @@ import * as chrono from 'chrono-node';
 import db from './db.js';
 import { chat, classify } from './llm.js';
 import { dateKey, formatInZone, zonedReferenceDate } from './time.js';
+import { notifyWaitlist } from './waitlist.js';
 import {
   conflicts,
   findSlot,
@@ -346,6 +347,8 @@ export function cancel(b, c) {
   setS(b, c, {});
   if (!row) return "You don't have any upcoming bookings.";
   db.prepare("update bookings set status='cancelled' where id=?").run(row.id);
+  // The freed slot is offered to waiting customers (consent + 24h window checked).
+  notifyWaitlist(b, { service: row.service, freedTs: row.start_ts, excludePhone: c });
   return `Cancelled your ${row.service} on ${fmt(b, row.start_ts)}. Want to book another time?`;
 }
 

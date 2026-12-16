@@ -67,6 +67,8 @@ import { clientIp, logAudit } from './audit.js';
 import { uniqueSlug } from './slug.js';
 import { applyStripeEvent, entitlement, verifyStripeSignature } from './billing.js';
 import { sendMail } from './mail.js';
+import { isSegment, segmentCounts, segmentPhones } from './segments.js';
+import { notifyWaitlist } from './waitlist.js';
 
 assertConfig();
 
@@ -1617,8 +1619,17 @@ app.post('/admin/bookings/:id/cancel', authenticate, (req, res) => {
   if (!booking || !canAccessBusiness(req, booking.business_id)) return res.status(404).json({ error: 'not found' });
   if (booking.status === 'cancelled') return res.status(409).json({ error: 'booking is already cancelled' });
   db.prepare("update bookings set status='cancelled', reminder_queued_at=null where id=?").run(id);
+  const business = db.prepare('select * from businesses where id=?').get(booking.business_id);
+  const outreach = business
+    ? notifyWaitlist(business, {
+        service: booking.service,
+        freedTs: booking.start_ts,
+        excludePhone: booking.customer,
+      })
+    : { notified: 0 };
+  worker?.kick();
   logAudit(db, req, { businessId: booking.business_id, action: 'booking_cancelled', entity: 'booking', entityId: id });
-  return res.json(db.prepare('select * from bookings where id=?').get(id));
+  return res.json({ ...db.prepare('select * from bookings where id=?').get(id), waitlist_notified: outreach.notified });
 });
 
 // Staff reply from the dashboard. Text and media obey Meta's 24-hour rule;
@@ -1800,6 +1811,13 @@ app.get('/admin/businesses/:id/broadcasts/audience', authenticate, businessAcces
   return res.json({ total: Number(row?.total) || 0 });
 });
 
+/** Data-driven audiences for outreach (lapsed, new, top spenders, ...). */
+app.get('/admin/businesses/:id/segments', authenticate, businessAccess, (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+  return res.json(segmentCounts(business.id));
+});
+
 app.get('/admin/businesses/:id/broadcasts', authenticate, businessAccess, (req, res) => {
   const business = businessOr404(req.params.id, res);
   if (!business) return;
@@ -1860,8 +1878,9 @@ app.post('/admin/businesses/:id/broadcasts', authenticate, businessAccess, requi
 
   const hasPhones = req.body?.phones !== undefined;
   const hasTags = req.body?.tags !== undefined && req.body?.tags !== null;
-  if (hasPhones && hasTags) {
-    return res.status(400).json({ error: 'provide phones or tags, not both' });
+  const hasSegment = req.body?.segment !== undefined && req.body?.segment !== null && req.body?.segment !== '';
+  if ([hasPhones, hasTags, hasSegment].filter(Boolean).length > 1) {
+    return res.status(400).json({ error: 'provide only one of phones, tags or segment' });
   }
 
   const seen = new Set();
@@ -1884,6 +1903,16 @@ app.post('/admin/businesses/:id/broadcasts', authenticate, businessAccess, requi
     if (!parsedTags.tags.length) return res.status(400).json({ error: 'tags must not be empty' });
     recipients.push(...phonesWithTags(business.id, parsedTags.tags));
     audience = { type: 'tags', tags: parsedTags.tags };
+  } else if (hasSegment) {
+    const segment = String(req.body.segment).trim();
+    if (!isSegment(segment)) return res.status(400).json({ error: 'unknown segment' });
+    const phones = segmentPhones(business.id, segment, { limit: MAX_BROADCAST_RECIPIENTS }) ?? [];
+    for (const phone of phones) {
+      if (seen.has(phone)) continue;
+      seen.add(phone);
+      recipients.push(phone);
+    }
+    audience = { type: 'segment', segment, count: recipients.length };
   } else {
     const rows = db
       .prepare(

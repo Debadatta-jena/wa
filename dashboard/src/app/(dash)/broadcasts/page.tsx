@@ -28,7 +28,7 @@ import { apiGet, qs } from "@/lib/api";
 import { businessTimezone, getPrimaryBusiness, getTags } from "@/lib/data";
 import { formatDateTime } from "@/lib/format";
 import { PAGE_SIZE, pageFrom, pageOffset, paginationHref } from "@/lib/pagination";
-import type { Broadcast, BroadcastRecipient } from "@/lib/types";
+import type { Broadcast, BroadcastRecipient, SegmentSummary } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
 
@@ -107,7 +107,7 @@ export default async function BroadcastsPage({ searchParams }: PageProps) {
 
   const tz = businessTimezone(business);
 
-  const [audienceResult, listResult, tagsResult] = await Promise.all([
+  const [audienceResult, listResult, tagsResult, segmentsResult] = await Promise.all([
     apiGet<{ total: number }>(`/admin/businesses/${business.id}/broadcasts/audience`),
     apiGet<Broadcast[]>(
       `/admin/businesses/${business.id}/broadcasts${qs({
@@ -116,10 +116,12 @@ export default async function BroadcastsPage({ searchParams }: PageProps) {
       })}`,
     ),
     getTags(business.id),
+    apiGet<SegmentSummary[]>(`/admin/businesses/${business.id}/segments`),
   ]);
 
   const audienceTotal = audienceResult.ok ? Number(audienceResult.data?.total) || 0 : 0;
   const availableTags = tagsResult.ok ? tagsResult.items : [];
+  const segments = segmentsResult.ok && Array.isArray(segmentsResult.data) ? segmentsResult.data : [];
   const rows = listResult.ok && Array.isArray(listResult.data) ? listResult.data : [];
   const hasMore = rows.length > PAGE_SIZE;
   const broadcasts = hasMore ? rows.slice(0, PAGE_SIZE) : rows;
@@ -171,6 +173,7 @@ export default async function BroadcastsPage({ searchParams }: PageProps) {
             businessId={business.id}
             audienceTotal={audienceTotal}
             tags={availableTags}
+            segments={segments}
           />
         </CardContent>
       </Card>

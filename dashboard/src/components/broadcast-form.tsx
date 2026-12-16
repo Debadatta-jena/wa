@@ -10,19 +10,20 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
-import type { TagSummary } from "@/lib/types";
+import type { SegmentSummary, TagSummary } from "@/lib/types";
 
 interface BroadcastFormProps {
   businessId: number;
   audienceTotal: number;
   tags: TagSummary[];
+  segments: SegmentSummary[];
 }
 
 const initialState: ActionState = {};
 
-type AudienceMode = "audience" | "tags" | "phones";
+type AudienceMode = "audience" | "tags" | "phones" | "segment";
 
-export function BroadcastForm({ businessId, audienceTotal, tags }: BroadcastFormProps) {
+export function BroadcastForm({ businessId, audienceTotal, tags, segments }: BroadcastFormProps) {
   const [state, formAction, pending] = useActionState(createBroadcastAction, initialState);
   const [mode, setMode] = React.useState<AudienceMode>("audience");
 
@@ -116,6 +117,25 @@ export function BroadcastForm({ businessId, audienceTotal, tags }: BroadcastForm
           <input
             type="radio"
             name="audienceMode"
+            value="segment"
+            checked={mode === "segment"}
+            onChange={() => setMode("segment")}
+            disabled={!segments.length}
+            className="mt-1"
+          />
+          <span className={segments.length ? undefined : "text-muted-foreground"}>
+            Smart segment
+            <span className="block text-xs text-muted-foreground">
+              {segments.length
+                ? "An audience computed from this business's booking data (lapsed, new, top spenders...)."
+                : "Segments need the latest booking bot server."}
+            </span>
+          </span>
+        </label>
+        <label className="flex items-start gap-2 text-sm">
+          <input
+            type="radio"
+            name="audienceMode"
             value="phones"
             checked={mode === "phones"}
             onChange={() => setMode("phones")}
@@ -129,6 +149,26 @@ export function BroadcastForm({ businessId, audienceTotal, tags }: BroadcastForm
           </span>
         </label>
       </fieldset>
+
+      {mode === "segment" ? (
+        <div className="space-y-2">
+          <Label htmlFor="segment">SEGMENT</Label>
+          <select
+            id="segment"
+            name="segment"
+            className="flex h-9 w-full rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-sm"
+          >
+            {segments.map((segment) => (
+              <option key={segment.key} value={segment.key}>
+                {segment.label} - {segment.count} contact{segment.count === 1 ? "" : "s"}
+              </option>
+            ))}
+          </select>
+          <p className="text-xs text-muted-foreground">
+            Only opted-in contacts who have messaged the business are included.
+          </p>
+        </div>
+      ) : null}
 
       {mode === "tags" ? (
         <div className="space-y-2">
