@@ -639,6 +639,75 @@ app.get('/admin/businesses/:id/audit', authenticate, businessAccess, requireOwne
   );
 });
 
+// Data portability and account closure (GDPR/DPDP style): owners can export
+// everything for one business and delete it after typing its name.
+const BUSINESS_DATA_TABLES = [
+  'bookings',
+  'sessions',
+  'messages',
+  'outbox',
+  'contacts',
+  'resources',
+  'hours',
+  'holidays',
+  'waitlist',
+  'broadcasts',
+  'broadcast_recipients',
+  'contact_tags',
+  'invitations',
+  'memberships',
+  'audit_log',
+];
+
+app.get('/admin/businesses/:id/export', authenticate, businessAccess, requireOwner, (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+  const data = {};
+  for (const table of BUSINESS_DATA_TABLES) {
+    data[table] = db.prepare(`select * from ${table} where business_id=?`).all(business.id);
+  }
+  data.staff = db
+    .prepare('select u.email, u.name, m.role, m.created_at from memberships m join users u on u.id=m.user_id where m.business_id=?')
+    .all(business.id);
+  // Credentials are included because this is the owner's own data; never log it.
+  const payload = {
+    exported_at: new Date().toISOString(),
+    format_version: 1,
+    business,
+    ...data,
+  };
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader(
+    'Content-Disposition',
+    `attachment; filename="business-${business.id}-export-${new Date().toISOString().slice(0, 10)}.json"`,
+  );
+  res.setHeader('Cache-Control', 'no-store');
+  return res.send(JSON.stringify(payload, null, 2));
+});
+
+app.delete('/admin/businesses/:id', authenticate, businessAccess, requireOwner, (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+  if (String(req.body?.confirm ?? '').trim() !== business.name) {
+    return res.status(400).json({ error: 'confirm must exactly match the business name' });
+  }
+  const tx = db.transaction(() => {
+    for (const table of BUSINESS_DATA_TABLES) {
+      db.prepare(`delete from ${table} where business_id=?`).run(business.id);
+    }
+    db.prepare('delete from businesses where id=?').run(business.id);
+  });
+  tx();
+  logAudit(db, req, {
+    action: 'business_deleted',
+    entity: 'business',
+    entityId: business.id,
+    detail: { name: business.name },
+  });
+  logger.warn('business deleted', { businessId: business.id, by: req.auth.user?.id ?? 'admin-key' });
+  return res.status(204).end();
+});
+
 // Billing: Stripe is optional. The webhook below is the only writer of plan and
 // subscription status; the dashboard only displays the resulting entitlement.
 app.get('/admin/businesses/:id/billing', authenticate, businessAccess, requireOwner, (req, res) => {

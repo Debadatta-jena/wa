@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 
 import { CalendarFeed } from "@/components/calendar-feed";
 import { ChatLink } from "@/components/chat-link";
+import { DeleteBusinessButton } from "@/components/delete-business-button";
 import { PageHeader } from "@/components/page-header";
 import { SettingsForm } from "@/components/settings-form";
 import { Alert } from "@/components/ui/alert";
@@ -111,6 +112,23 @@ export default async function SettingsPage() {
           <ChatLink path={business.slug ? `/chat/${business.slug}` : "/chat"} />
         </CardContent>
       </Card>
+
+      {business.role === "owner" ? (
+        <Card className="mt-6">
+          <CardHeader>
+            <CardTitle>Data &amp; account</CardTitle>
+            <CardDescription>
+              Export everything stored for this business, or close it permanently.
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="flex flex-wrap items-start gap-3">
+            <a href="/settings/export" className="inline-flex h-8 items-center rounded-md border px-3 text-sm font-medium hover:bg-accent">
+              Export all data (JSON)
+            </a>
+            <DeleteBusinessButton businessId={business.id} businessName={business.name} />
+          </CardContent>
+        </Card>
+      ) : null}
     </>
   );
 }

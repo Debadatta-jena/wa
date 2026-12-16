@@ -202,3 +202,19 @@ test('sign-out revokes the session token', async () => {
   assert.equal((await api('POST', '/auth/logout', undefined, { token })).status, 200);
   assert.equal((await api('GET', '/auth/me', undefined, { token })).status, 401);
 });
+
+test('owners can export their data and close the business', async () => {
+  const exported = await api('GET', `/admin/businesses/${second.businessId}/export`, undefined, { token: second.token });
+  assert.equal(exported.status, 200);
+  assert.equal(exported.json.format_version, 1);
+  assert.equal(exported.json.business.id, second.businessId);
+  assert.ok(Array.isArray(exported.json.staff));
+
+  // Staff (even of another business) cannot export or delete.
+  assert.equal((await api('GET', `/admin/businesses/${owner.businessId}/export`, undefined, { token: second.token })).status, 403);
+  assert.equal((await api('DELETE', `/admin/businesses/${second.businessId}`, { confirm: 'wrong name' }, { token: second.token })).status, 400);
+
+  const deleted = await api('DELETE', `/admin/businesses/${second.businessId}`, { confirm: 'Tenant Two Salon' }, { token: second.token });
+  assert.equal(deleted.status, 204);
+  assert.equal((await api('GET', `/admin/businesses/${second.businessId}`, undefined, { token: second.token })).status, 404);
+});
