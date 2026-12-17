@@ -2534,9 +2534,9 @@ function businessOr404(raw, res) {
 }
 
 /** Decorate a page of contact rows with their tags in one extra query. */
-function withTags(businessId, rows) {
+async function withTags(businessId, rows) {
   if (!rows.length) return rows;
-  const byPhone = tagsByPhone(businessId, rows.map((row) => row.phone));
+  const byPhone = await tagsByPhone(businessId, rows.map((row) => row.phone));
   return rows.map((row) => ({
     ...row,
     attributes: parseAttributes(row.attributes),
@@ -2575,7 +2575,7 @@ app.post('/admin/businesses/:id/contacts/import', authenticate, businessAccess, 
   return res.status(201).json(report);
 });
 
-app.get('/admin/businesses/:id/contacts', authenticate, businessAccess, (req, res) => {
+app.get('/admin/businesses/:id/contacts', authenticate, businessAccess, wrap(async (req, res) => {
   const business = businessOr404(req.params.id, res);
   if (!business) return;
   const { limit, offset } = page(req.query);
@@ -2597,11 +2597,11 @@ app.get('/admin/businesses/:id/contacts', authenticate, businessAccess, (req, re
         )
         .all(business.id, limit, offset);
 
-  return res.json(withTags(business.id, rows));
-});
+  return res.json(await withTags(business.id, rows));
+}));
 
 /** CSV export of contacts, honouring the same tag filter as the dashboard. */
-app.get('/admin/businesses/:id/contacts.csv', authenticate, businessAccess, (req, res) => {
+app.get('/admin/businesses/:id/contacts.csv', authenticate, businessAccess, wrap(async (req, res) => {
   const business = businessOr404(req.params.id, res);
   if (!business) return;
   const tag = req.query.tag ? normalizeTag(req.query.tag) : '';
@@ -2622,7 +2622,7 @@ app.get('/admin/businesses/:id/contacts.csv', authenticate, businessAccess, (req
         )
         .all(business.id);
 
-  const decorated = withTags(business.id, rows);
+  const decorated = await withTags(business.id, rows);
   const csv = toCsv(
     ['phone', 'name', 'opted_out', 'tags', 'last_inbound_at', 'automation_paused_until', 'created_at'],
     decorated.map((contact) => [
@@ -2639,10 +2639,10 @@ app.get('/admin/businesses/:id/contacts.csv', authenticate, businessAccess, (req
   res.setHeader('Content-Type', 'text/csv; charset=utf-8');
   res.setHeader('Content-Disposition', `attachment; filename="contacts-${new Date().toISOString().slice(0, 10)}.csv"`);
   return res.send(csv);
-});
+}));
 
 /** One contact, for the selected conversation header and composer. */
-app.get('/admin/businesses/:id/contacts/:phone', authenticate, businessAccess, (req, res) => {
+app.get('/admin/businesses/:id/contacts/:phone', authenticate, businessAccess, wrap(async (req, res) => {
   const business = businessOr404(req.params.id, res);
   if (!business) return;
   const contact = getContact(business.id, normalizePhone(req.params.phone));
@@ -2650,17 +2650,17 @@ app.get('/admin/businesses/:id/contacts/:phone', authenticate, businessAccess, (
   return res.json({
     ...contact,
     attributes: parseAttributes(contact.attributes),
-    tags: getContactTags(business.id, contact.phone),
+    tags: await getContactTags(business.id, contact.phone),
   });
-});
+}));
 
-app.get('/admin/businesses/:id/tags', authenticate, businessAccess, (req, res) => {
+app.get('/admin/businesses/:id/tags', authenticate, businessAccess, wrap(async (req, res) => {
   const business = businessOr404(req.params.id, res);
   if (!business) return;
-  return res.json(listTags(business.id));
-});
+  return res.json(await listTags(business.id));
+}));
 
-app.put('/admin/businesses/:id/contacts/:phone/tags', authenticate, businessAccess, (req, res) => {
+app.put('/admin/businesses/:id/contacts/:phone/tags', authenticate, businessAccess, wrap(async (req, res) => {
   const business = businessOr404(req.params.id, res);
   if (!business) return;
   const phone = normalizePhone(req.params.phone);
@@ -2670,9 +2670,9 @@ app.put('/admin/businesses/:id/contacts/:phone/tags', authenticate, businessAcce
   const parsed = parseTagList(req.body?.tags);
   if (parsed.error) return res.status(400).json({ error: parsed.error });
 
-  const tags = setContactTags(business.id, phone, parsed.tags);
+  const tags = await setContactTags(business.id, phone, parsed.tags);
   return res.json({ ...getContact(business.id, phone), tags });
-});
+}));
 
 app.post('/admin/businesses/:id/contacts/:phone/opt-out', authenticate, businessAccess, (req, res) => {
   const business = businessOr404(req.params.id, res);
@@ -3136,7 +3136,7 @@ app.get('/admin/businesses/:id/broadcasts/:broadcastId/recipients', authenticate
       );
 });
 
-app.post('/admin/businesses/:id/broadcasts', authenticate, businessAccess, requireOwner, (req, res) => {
+app.post('/admin/businesses/:id/broadcasts', authenticate, businessAccess, requireOwner, wrap(async (req, res) => {
   const business = businessOr404(req.params.id, res);
   if (!business) return;
   const broadcastLimit = limitExceeded(business, 'broadcasts_per_month', broadcastsThisMonth(db, business.id));
@@ -3174,7 +3174,7 @@ app.post('/admin/businesses/:id/broadcasts', authenticate, businessAccess, requi
     const parsedTags = parseTagList(req.body.tags, { max: MAX_BROADCAST_TAG_FILTERS });
     if (parsedTags.error) return res.status(400).json({ error: parsedTags.error });
     if (!parsedTags.tags.length) return res.status(400).json({ error: 'tags must not be empty' });
-    recipients.push(...phonesWithTags(business.id, parsedTags.tags));
+    recipients.push(...(await phonesWithTags(business.id, parsedTags.tags)));
     audience = { type: 'tags', tags: parsedTags.tags };
   } else if (hasSegment) {
     const segment = String(req.body.segment).trim();
@@ -3290,7 +3290,7 @@ app.post('/admin/businesses/:id/broadcasts', authenticate, businessAccess, requi
   return res
     .status(201)
     .json(db.prepare(`${broadcastSelect} where b.id=? and b.business_id=?`).get(broadcastId, business.id));
-});
+}));
 
 app.post('/admin/businesses/:id/broadcasts/:broadcastId/cancel', authenticate, businessAccess, requireOwner, (req, res) => {
   const business = businessOr404(req.params.id, res);
