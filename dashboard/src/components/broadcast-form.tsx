@@ -10,22 +10,32 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
-import type { SegmentSummary, TagSummary } from "@/lib/types";
+import type { MessageTemplate, SegmentSummary, TagSummary } from "@/lib/types";
 
 interface BroadcastFormProps {
   businessId: number;
   audienceTotal: number;
   tags: TagSummary[];
   segments: SegmentSummary[];
+  templates?: MessageTemplate[];
 }
 
 const initialState: ActionState = {};
 
 type AudienceMode = "audience" | "tags" | "phones" | "segment";
 
-export function BroadcastForm({ businessId, audienceTotal, tags, segments }: BroadcastFormProps) {
+export function BroadcastForm({
+  businessId,
+  audienceTotal,
+  tags,
+  segments,
+  templates = [],
+}: BroadcastFormProps) {
   const [state, formAction, pending] = useActionState(createBroadcastAction, initialState);
   const [mode, setMode] = React.useState<AudienceMode>("audience");
+  const approved = templates.filter((template) => template.status === "approved");
+  const [templateName, setTemplateName] = React.useState("");
+  const selectedTemplate = approved.find((template) => template.name === templateName);
 
   return (
     <form action={formAction} className="space-y-4">
@@ -43,7 +53,29 @@ export function BroadcastForm({ businessId, audienceTotal, tags, segments }: Bro
             placeholder="diwali_offer"
             required
             autoComplete="off"
+            list={approved.length ? "approved-templates" : undefined}
+            value={templateName}
+            onChange={(event) => setTemplateName(event.target.value)}
           />
+          {approved.length ? (
+            <>
+              <datalist id="approved-templates">
+                {approved.map((template) => (
+                  <option key={template.id} value={template.name}>
+                    {template.language} · {template.category}
+                  </option>
+                ))}
+              </datalist>
+              <p className="text-xs text-muted-foreground">
+                Approved templates: {approved.map((template) => template.name).join(", ")}
+              </p>
+            </>
+          ) : null}
+          {selectedTemplate ? (
+            <p className="rounded-md border bg-muted/40 p-2 text-xs text-muted-foreground">
+              {selectedTemplate.body_text}
+            </p>
+          ) : null}
         </div>
         <div className="space-y-2">
           <Label htmlFor="templateLanguage">Template language</Label>
@@ -71,7 +103,17 @@ export function BroadcastForm({ businessId, audienceTotal, tags, segments }: Bro
           placeholder={"Glow Studio\n20% off until Sunday"}
         />
         <p className="text-xs text-muted-foreground">
-          Filled into {"{{1}}"}, {"{{2}}"}… in order. Leave empty if the template has no variables.
+          Filled into {"{{1}}"}, {"{{2}}"}… in order. Use {"{{name}}"}, {"{{phone}}"} or an
+          imported CSV column such as {"{{city}}"} to personalise each message. Leave empty if the
+          template has no variables.
+        </p>
+      </div>
+
+      <div className="space-y-2">
+        <Label htmlFor="scheduledAt">Schedule send (optional)</Label>
+        <Input id="scheduledAt" name="scheduledAt" type="datetime-local" className="max-w-xs" />
+        <p className="text-xs text-muted-foreground">
+          Leave empty to send now. Scheduled campaigns can still be cancelled before they start.
         </p>
       </div>
 

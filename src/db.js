@@ -191,6 +191,57 @@ create table if not exists canned_responses(
   title text not null,
   body text not null,
   created_at integer not null);
+-- template studio: local drafts and Meta approval status per business
+create table if not exists message_templates(
+  id integer primary key,
+  business_id integer not null,
+  name text not null,
+  language text not null default 'en_US',
+  category text not null default 'MARKETING',
+  header_text text,
+  body_text text not null,
+  footer_text text,
+  buttons text,
+  examples text,
+  param_count integer not null default 0,
+  status text not null default 'draft',
+  meta_template_id text,
+  rejected_reason text,
+  submitted_at integer,
+  created_by integer,
+  created_at integer not null,
+  updated_at integer not null,
+  unique(business_id, name, language));
+-- Meta cost tracking: one row per successfully sent message (rates from env)
+create table if not exists message_costs(
+  id integer primary key,
+  business_id integer not null,
+  outbox_id integer,
+  category text not null,
+  phone text,
+  rate_micros integer not null,
+  cost_micros integer not null,
+  created_at integer not null);
+-- RAG knowledge base: curated Q&A answered without an LLM, with confidence
+-- threshold and human handoff when nothing matches.
+create table if not exists knowledge_entries(
+  id integer primary key,
+  business_id integer not null,
+  question text not null,
+  answer text not null,
+  keywords text,
+  created_at integer not null,
+  updated_at integer not null);
+-- No-code keyword flows: deterministic auto-replies with optional buttons.
+create table if not exists bot_flows(
+  id integer primary key,
+  business_id integer not null,
+  name text not null,
+  keywords text not null,
+  steps text not null,
+  active integer not null default 1,
+  created_at integer not null,
+  updated_at integer not null);
 `);
 
 // --- schema migrations (additive, safe to run on an existing data.db) ---
@@ -224,6 +275,10 @@ addColumn('businesses', 'subscription_status', 'text');
 addColumn('businesses', 'stripe_customer_id', 'text');
 addColumn('businesses', 'stripe_subscription_id', 'text');
 addColumn('businesses', 'trial_ends_at', 'integer');
+addColumn('contacts', 'attributes', 'text');
+addColumn('broadcast_recipients', 'vars', 'text');
+addColumn('broadcasts', 'scheduled_at', 'integer');
+addColumn('message_templates', 'param_count', 'integer not null default 0');
 
 // carry over the old boolean flag so we never re-send reminders that already went out
 db.exec('update bookings set reminded_at = start_ts where reminded = 1 and reminded_at is null');
@@ -288,6 +343,12 @@ create index if not exists idx_conv_state_status on conversation_state(business_
 create index if not exists idx_conv_state_assigned on conversation_state(business_id, assigned_user_id);
 create index if not exists idx_conv_notes on conversation_notes(business_id, customer, id);
 create index if not exists idx_canned_business on canned_responses(business_id, id);
+create index if not exists idx_templates_business on message_templates(business_id, id);
+create index if not exists idx_templates_meta on message_templates(meta_template_id);
+create unique index if not exists idx_message_costs_outbox on message_costs(outbox_id) where outbox_id is not null;
+create index if not exists idx_message_costs_business on message_costs(business_id, created_at);
+create index if not exists idx_knowledge_business on knowledge_entries(business_id, id);
+create index if not exists idx_flows_business on bot_flows(business_id, active, id);
 `);
 
 /** Drop dedupe rows older than the retention window. */

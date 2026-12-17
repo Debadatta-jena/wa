@@ -265,7 +265,9 @@ test('a new inbound message reopens a resolved conversation', async () => {
   const simulated = await fetch(`${base()}/simulate`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ phone_number_id: 'inbox_pn_1', from: PHONE_TWO, text: 'hello again' }),
+    // A message the deterministic booking bot answers itself (an unmatched
+    // "hello again" would be handed off to a human, setting status pending).
+    body: JSON.stringify({ phone_number_id: 'inbox_pn_1', from: PHONE_TWO, text: 'book a haircut' }),
   });
   assert.equal(simulated.status, 200);
 

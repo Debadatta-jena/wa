@@ -28,7 +28,7 @@ import { apiGet, qs } from "@/lib/api";
 import { businessTimezone, getPrimaryBusiness, getTags } from "@/lib/data";
 import { formatDateTime } from "@/lib/format";
 import { PAGE_SIZE, pageFrom, pageOffset, paginationHref } from "@/lib/pagination";
-import type { Broadcast, BroadcastRecipient, SegmentSummary } from "@/lib/types";
+import type { Broadcast, BroadcastRecipient, MessageTemplate, SegmentSummary } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
 
@@ -107,7 +107,7 @@ export default async function BroadcastsPage({ searchParams }: PageProps) {
 
   const tz = businessTimezone(business);
 
-  const [audienceResult, listResult, tagsResult, segmentsResult] = await Promise.all([
+  const [audienceResult, listResult, tagsResult, segmentsResult, templatesResult] = await Promise.all([
     apiGet<{ total: number }>(`/admin/businesses/${business.id}/broadcasts/audience`),
     apiGet<Broadcast[]>(
       `/admin/businesses/${business.id}/broadcasts${qs({
@@ -117,11 +117,13 @@ export default async function BroadcastsPage({ searchParams }: PageProps) {
     ),
     getTags(business.id),
     apiGet<SegmentSummary[]>(`/admin/businesses/${business.id}/segments`),
+    apiGet<MessageTemplate[]>(`/admin/businesses/${business.id}/templates`),
   ]);
 
   const audienceTotal = audienceResult.ok ? Number(audienceResult.data?.total) || 0 : 0;
   const availableTags = tagsResult.ok ? tagsResult.items : [];
   const segments = segmentsResult.ok && Array.isArray(segmentsResult.data) ? segmentsResult.data : [];
+  const templates = templatesResult.ok && Array.isArray(templatesResult.data) ? templatesResult.data : [];
   const rows = listResult.ok && Array.isArray(listResult.data) ? listResult.data : [];
   const hasMore = rows.length > PAGE_SIZE;
   const broadcasts = hasMore ? rows.slice(0, PAGE_SIZE) : rows;
@@ -174,6 +176,7 @@ export default async function BroadcastsPage({ searchParams }: PageProps) {
             audienceTotal={audienceTotal}
             tags={availableTags}
             segments={segments}
+            templates={templates}
           />
         </CardContent>
       </Card>
@@ -226,6 +229,12 @@ export default async function BroadcastsPage({ searchParams }: PageProps) {
                     const pct = broadcast.total
                       ? Math.round((done / broadcast.total) * 100)
                       : 0;
+                    const scheduledFor =
+                      broadcast.status === "queued" &&
+                      typeof broadcast.scheduled_at === "number" &&
+                      broadcast.scheduled_at > Date.now()
+                        ? broadcast.scheduled_at
+                        : null;
                     return (
                       <TableRow key={broadcast.id}>
                         <TableCell>
@@ -243,9 +252,16 @@ export default async function BroadcastsPage({ searchParams }: PageProps) {
                           </span>
                         </TableCell>
                         <TableCell>
-                          <Badge variant={statusVariant(broadcast.status)} className="capitalize">
-                            {broadcast.status}
+                          <Badge
+                            variant={scheduledFor ? "outline" : statusVariant(broadcast.status)}
+                          >
+                            {scheduledFor ? "scheduled" : broadcast.status}
                           </Badge>
+                          {scheduledFor ? (
+                            <span className="mt-1 block text-xs text-muted-foreground">
+                              {formatDateTime(scheduledFor, tz)}
+                            </span>
+                          ) : null}
                         </TableCell>
                         <TableCell className="min-w-40">
                           <div className="h-2 w-full overflow-hidden rounded-full bg-muted">

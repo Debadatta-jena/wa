@@ -18,6 +18,10 @@ Living list. Updated at the end of Phase 4.
 | Stripe billing | Webhook verifier and entitlement transitions are unit-tested, checkout creation is not run against live Stripe. | Stripe test-mode run before selling |
 | Audit log | Written for signup, logins that change data, bookings, staff, invites and billing; not every admin mutation yet. No retention policy. | Add actions coverage; prune with backups |
 | Trial enforcement | Trial/plan status is shown but does not lock the owner out of their data. | Decide the dunning policy (block new sends, never block exports) |
+| Meta cost estimate | Rates are configured via `META_RATE_*_USD` (default 0) because Meta pricing varies by country/category and must be verified. Usage page is an estimate, not an invoice. | Configure rates from the current Meta rate card; reconcile against Meta billing monthly |
+| Template submission | Submitted to Meta only with `wa_waba_id` + token; simulated in development, `503` in production. Approval status is eventually consistent (webhook or Sync from Meta). | Live Meta app review and template submission test in staging |
+| RAG / flows | Lexical retrieval and keyword matching are deterministic and dependency-free, weaker than embeddings for paraphrases; flows are keyword graphs, not a drag-and-drop canvas. | Knowledge base beyond lexical quality, or >20 flows with branching → evaluate embeddings / canvas over `bot_flows` |
+| Unmatched WhatsApp questions | Without an LLM, low-confidence questions hand off (`pending` + internal note); with no staff working the inbox they wait until someone replies. | Staff notification/SLA alerts when inbox pending grows |
 
 ## Unverified in this environment (no fabricated results)
 
@@ -30,6 +34,8 @@ Living list. Updated at the end of Phase 4.
 | Postgres migration | No Postgres available | When trigger is hit: port schema, add exclusion constraint + idempotency key, dual-read test |
 | CI pipeline execution | Workflow committed, not yet run on GitHub | Push to a GitHub repo and confirm both jobs are green |
 | Off-site backup upload | No object storage credentials | Set `BACKUP_UPLOAD_CMD` (e.g. rclone) and run the quarterly restore drill |
+| Meta template submit / status sync | No real WABA id/token; tested with mocked Graph responses and webhook payloads | Staging with a Meta test WABA: submit a template, approve/reject it, confirm Sync and webhook update the studio |
+| Embedded Signup, WhatsApp Flows, native payments | Require Meta Tech Provider app, Flow JSON / payment approval and supported country; credentials and policy approval are external | Apply for Meta Tech Provider access; integrate OAuth/Flow JSON/payment config on top of existing `wa_waba_id`/token fields |
 
 ## Open product questions (owner input needed)
 

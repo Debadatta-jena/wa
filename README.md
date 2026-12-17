@@ -71,7 +71,11 @@ Other settings: `ROLE` (`all` | `api` | `worker`), `LOG_LEVEL`, `WORKER_INTERVAL
 are never shed), `SQLITE_SYNCHRONOUS` (default `FULL` in production, `NORMAL` in dev),
 `MAIL_CMD` (optional email command for invitations/password resets),
 `PUBLIC_APP_URL` (origin used in emailed links),
-`STRIPE_SECRET_KEY`, `STRIPE_PRICE_ID`, `STRIPE_WEBHOOK_SECRET` (optional billing).
+`STRIPE_SECRET_KEY`, `STRIPE_PRICE_ID`, `STRIPE_WEBHOOK_SECRET` (optional billing),
+`RAG_CONFIDENCE_THRESHOLD` (0-1, default `0.45`, knowledge-base match needed to answer without an LLM),
+and `META_RATE_MARKETING_USD`, `META_RATE_UTILITY_USD`, `META_RATE_AUTHENTICATION_USD`,
+`META_RATE_SERVICE_USD` (per-message rates used only for the usage/cost estimate; unset = 0 -
+set them from Meta's current rate card for your country, they are not hard-coded).
 
 ## 3a. Accounts and tenancy
 
@@ -99,7 +103,8 @@ npm run owner -- --email owner@salon.com --password "a long password" --business
    token (the 24h test token expires).
 2. Expose the server over HTTPS (`ngrok http 3000` locally, Caddy/Nginx in the cloud).
 3. Meta dashboard → WhatsApp → Configuration: callback URL `https://<host>/webhook`,
-   verify token = `VERIFY_TOKEN`, subscribe to `messages`. Put the Meta App Secret in `APP_SECRET`.
+   verify token = `VERIFY_TOKEN`, subscribe to `messages` and `message_template_status_update`
+   (the latter drives template approval updates). Put the Meta App Secret in `APP_SECRET`.
 4. Create/update the business:
    ```bash
    curl -X POST localhost:3000/admin/businesses \
@@ -113,6 +118,11 @@ npm run owner -- --email owner@salon.com --password "a long password" --business
      }'
    ```
 5. Message the number from your phone.
+
+Storing `wa_waba_id` also enables **Templates** in the dashboard: create a draft, submit it to
+Meta (`POST /{waba_id}/message_templates`) and track approval through the status webhook or
+**Sync from Meta**. Without a WABA id + token, submission is simulated in development and fails
+with `503` in production.
 
 ### Reminder templates (required by Meta)
 
@@ -155,7 +165,8 @@ Business routes accept either `x-api-key: $ADMIN_KEY` (platform operator) or
 | `POST` | `/admin/businesses/:id/canned-responses` | `{ title, body }` |
 | `PATCH` | `/admin/businesses/:id/canned-responses/:cannedId` | partial update |
 | `DELETE` | `/admin/businesses/:id/canned-responses/:cannedId` | |
-| `GET` | `/admin/businesses/:id/contacts` | `?tag=&limit=&offset=`, newest activity first; each row includes `tags[]` |
+| `GET` | `/admin/businesses/:id/contacts` | `?tag=&limit=&offset=`, newest activity first; each row includes `tags[]` and `attributes{}` |
+| `POST` | `/admin/businesses/:id/contacts/import` | `{ csv }` up to 2 MB: header row with `phone` required; `name`, `tags` (`;`-separated), `opt_in`; every other column becomes a contact attribute usable as `{{column}}` in campaigns. Existing opt-outs are never cleared |
 | `GET` | `/admin/businesses/:id/contacts.csv` | CSV export (`?tag=`), one row per contact incl. tags |
 | `GET` | `/admin/businesses/:id/calendar` | `{ business_id, token, path }` - signed, read-only feed link |
 | `GET` | `/admin/businesses/:id/contacts/:phone` | one contact incl. `tags[]`, `404` if unknown |
@@ -166,11 +177,26 @@ Business routes accept either `x-api-key: $ADMIN_KEY` (platform operator) or
 | `POST` | `/admin/businesses/:id/messages` | staff message: `{ to, body }`, `{ to, template: { name, language?, params? } }`, or `{ to, media: { type, link \| id, caption?, filename? } }` |
 | `GET` | `/admin/businesses/:id/broadcasts` | `?limit=&offset=`; template campaigns with live sent/failed/skipped/queued counts |
 | `GET` | `/admin/businesses/:id/broadcasts/audience` | `{ total }` reachable contacts (opted in + messaged before) |
-| `POST` | `/admin/businesses/:id/broadcasts` | `{ name?, template, phones? \| tags? \| segment? }`; omit all to target the whole audience. `segment` is one of `lapsed_60`, `new_30`, `upcoming`, `top_spenders`, `waitlist` |
+| `POST` | `/admin/businesses/:id/broadcasts` | `{ name?, template, phones? \| tags? \| segment?, scheduled_at? }`; omit all audience fields to target the whole audience. `segment` is one of `lapsed_60`, `new_30`, `upcoming`, `top_spenders`, `waitlist`. `template.params` may contain `{{name}}`, `{{phone}}` or imported CSV columns resolved per recipient. `scheduled_at` (epoch ms or ISO, future, max 30 days) delays every outbox job |
 | `GET` | `/admin/businesses/:id/segments` | Data-driven audiences with counts (lapsed, new, upcoming, top spenders, waitlist) |
 | `GET` | `/admin/businesses/:id/broadcasts/:broadcastId` | one campaign with counts |
 | `GET` | `/admin/businesses/:id/broadcasts/:broadcastId/recipients` | `?status=&limit=&offset=` |
-| `POST` | `/admin/businesses/:id/broadcasts/:broadcastId/cancel` | stop every send still waiting in the outbox |
+| `POST` | `/admin/businesses/:id/broadcasts/:broadcastId/cancel` | stop every send still waiting in the outbox (including scheduled ones) |
+| `GET` | `/admin/businesses/:id/templates` | template studio rows: drafts, pending/approved/rejected status, components, Meta id, rejection reason |
+| `POST` | `/admin/businesses/:id/templates` | create a draft `{ name, language, category, header?, body, footer?, buttons?, examples? }` |
+| `PATCH` | `/admin/businesses/:id/templates/:templateId` | edit a draft or rejected template (resets status to draft) |
+| `DELETE` | `/admin/businesses/:id/templates/:templateId` | delete a draft or rejected template |
+| `POST` | `/admin/businesses/:id/templates/:templateId/submit` | submit to Meta; simulated in dev without `wa_waba_id`+token, `503` in production |
+| `POST` | `/admin/businesses/:id/templates/sync` | pull approval statuses from Meta for the WABA |
+| `GET` | `/admin/businesses/:id/usage` | `?from=&to=` epoch ms (default last 30 days): messages and estimated cost by category (`marketing`, `utility`, `authentication`, `service`) and configured rates |
+| `GET` | `/admin/businesses/:id/knowledge` | curated Q&A entries answered by the bot without an LLM |
+| `POST` | `/admin/businesses/:id/knowledge` | `{ question, answer, keywords? }` |
+| `PATCH` | `/admin/businesses/:id/knowledge/:entryId` | partial update |
+| `DELETE` | `/admin/businesses/:id/knowledge/:entryId` | |
+| `GET` | `/admin/businesses/:id/flows` | keyword auto-reply flows |
+| `POST` | `/admin/businesses/:id/flows` | `{ name, keywords[], steps: [{ body, buttons? }] }` - 1-5 steps, up to 3 quick-reply buttons per step (titles max 20 chars) |
+| `PATCH` | `/admin/businesses/:id/flows/:flowId` | partial update, including `{ active: true \| false }` |
+| `DELETE` | `/admin/businesses/:id/flows/:flowId` | |
 | `GET` | `/admin/businesses/:id/resources` | staff / chairs / rooms |
 | `POST` | `/admin/businesses/:id/resources` | `{ name, active? }` |
 | `PATCH` | `/admin/businesses/:id/resources/:resourceId` | rename or deactivate |
@@ -252,7 +278,31 @@ Accounts, public chat and billing:
 - **Broadcasts**: one approved template fanned out to many contacts. Each recipient is a row with
   its own durable outbox job (staggered by `BROADCAST_STAGGER_MS`, capped by
   `BROADCAST_MAX_RECIPIENTS`), consent is re-checked at send time, and cancelling only stops jobs
-  still waiting in the outbox.
+  still waiting in the outbox. Campaign parameters containing `{{name}}`, `{{phone}}` or an
+  imported CSV column are resolved per recipient when the campaign is queued (`recipients.vars`
+  keeps the snapshot). Optional `scheduled_at` delays jobs; they stay cancellable until sent.
+- **Contacts CSV import**: a bounded RFC 4180 parser (10k rows, 40 columns, 2 MB) creates or
+  updates contacts, merges custom attributes into `contacts.attributes` and adds tags. Rows with
+  `opt_in` false, invalid phones or duplicate phones in the same file are skipped and reported.
+- **Template studio**: drafts are validated locally (sequential `{{1}}..{{n}}`, header/footer and
+  button limits), submitted to Meta with example values and synced back through
+  `message_template_status_update` webhooks or **Sync from Meta**. Only drafts and rejected
+  templates can be edited or deleted. See ADR 0010.
+- **Knowledge base (RAG)**: the bot scores each inbound question against curated entries with a
+  deterministic token scorer. A match at or above `RAG_CONFIDENCE_THRESHOLD` (default 0.45) is
+  answered directly without an LLM. Below it, matching entries are passed to the LLM as context;
+  if the LLM is unavailable or asks to follow up, the conversation is set to `pending` and an
+  internal note `Bot handoff: ...` is added for the team (assignee preserved, customer never sees
+  the note). See ADR 0011.
+- **Keyword flows**: owner-configured trigger keywords match when every keyword word is in the
+  message; the flow returns its combined steps and quick-reply buttons. Booking, cancel,
+  reschedule and list requests always win over flows. Button taps arrive as text, so a button
+  label can be another flow's keyword. Deterministic and LLM-free.
+- **Usage & cost tracking**: every successful non-demo send inserts one `message_costs` row
+  (idempotent per outbox job) with its category: campaign templates use the studio template's
+  category (default `marketing`), reminders `utility`, replies `service`. Rates are read from
+  `META_RATE_*` environment variables at send time; unset rates count messages at zero cost and
+  the dashboard says so. This is an estimate, not a Meta invoice.
 - **Segmentation**: contacts can carry business-scoped tags (normalised, max 20 per contact, max 40
   chars each). Campaigns target the whole reachable audience, explicit numbers, or any of one or
   more tags; opt-outs and non-reachable contacts are always excluded and the chosen audience is
@@ -261,7 +311,8 @@ Accounts, public chat and billing:
   Every confirmed booking snapshots the price at booking time, so later price changes do not rewrite
   history. `GET /analytics` aggregates revenue, bookings, average ticket, customers, messages and
   campaign delivery server-side in the business timezone.
-- **LLM calls** have a 30s timeout, one retry, explicit `num_ctx`, and a safe fallback reply.
+- **LLM calls** have a 30s timeout, one retry, explicit `num_ctx`, and hand the conversation to a
+  human on failure instead of leaving the customer without an answer.
 
 ## 8. Backups, deployment & operations
 
@@ -339,31 +390,46 @@ Open <http://localhost:3100> and sign in (or create an account at `/signup`). Pr
 
 Implemented: overview revenue dashboard (7/30/90-day range: revenue, bookings, average ticket,
 upcoming, new/active customers, messages, campaign delivery, outbox health, revenue and booking
-charts, top services by revenue, recent campaigns), conversations with staff replies (durable queue,
-bot pause/resume), delivery status and 24h-window indicator, bookings with staff cancel, schedule
-(staff/resources, business and per-resource hours, holidays, waitlist), broadcast campaigns (one
-approved template to the opted-in audience or specific numbers, live progress and cancel), outbox
-with dead-job retry, contacts with opt-out toggle, staff invitations and roles, billing status,
-audit log, business switcher for users with several businesses, and settings (services with prices,
-currency, hours, template, timezone). Messages can be sent as text or media inside the 24h window,
-or as an approved template at any time. All list pages are paginated, bookings and contacts export
-to CSV, and Settings shows a signed read-only calendar feed for Google/Outlook/Apple Calendar. A
-public chat window per business (`/chat/<slug>`, plus `/chat` for the first business) shows the
-booking conversation with a WhatsApp-style interface and saves confirmed bookings (source `chat`)
-so they appear in Bookings, Schedule and revenue.
+charts, top services by revenue, recent campaigns), shared team inbox (status/assignee filters,
+assignment picker, internal notes, canned replies page + composer picker, live 24h CSW countdown),
+conversations with staff replies (durable queue, bot pause/resume), delivery status, bookings with
+staff cancel, schedule (staff/resources, business and per-resource hours, holidays, waitlist),
+broadcast campaigns (all reachable, tags, segments or specific numbers; per-recipient `{{name}}` /
+CSV variables; optional scheduled send; live progress and cancel), contacts with opt-out toggle,
+tags and CSV import, **Templates** studio (draft, submit, sync), **Knowledge** base editor,
+**Flows** builder (pause/enable/delete), **Usage & costs** report, outbox with dead-job retry,
+staff invitations and roles, billing status, audit log, business switcher for users with several
+businesses, and settings (services with prices, currency, hours, template, timezone). Messages can
+be sent as text or media inside the 24h window, or as an approved template at any time. All list
+pages are paginated, bookings and contacts export to CSV, and Settings shows a signed read-only
+calendar feed for Google/Outlook/Apple Calendar. A public chat window per business (`/chat/<slug>`,
+plus `/chat` for the first business) shows the booking conversation with a WhatsApp-style
+interface and saves confirmed bookings (source `chat`) so they appear in Bookings, Schedule and
+revenue.
 
 `npm run seed` now also fills a small, realistic demo history (contacts, tags, conversations,
-bookings with prices, one finished campaign) so the overview shows real numbers on first run.
+bookings with prices, one finished campaign, canned replies, approved/draft templates, knowledge
+entries and flows) so the dashboard shows real numbers on first run.
 
 ## 10. Roadmap
 
-- **Phase 3 (dashboard)**: shipped in `dashboard/` - see above.
-- **Phase 4**: Playwright e2e tests, Postgres, two-way Google Calendar sync (a read-only
-  `.ics` feed already ships), DB-level exclusion constraint (`btree_gist` + `tstzrange`)
-  once on Postgres.
-- **Phase 5 (SaaS)**: shipped - accounts, memberships/roles, per-business chat, Stripe
-  webhook entitlements, audit log, verified backups, CI and load tests. Still needs a
-  live Stripe test-mode run, email delivery (`MAIL_CMD`) and a real deployment.
+Blueprint status (see ADR 0009-0011):
+
+- **Shipped**: multi-agent shared team inbox; campaign upgrades (CSV import, per-recipient
+  variables, scheduled sends); template studio (drafts, Meta submit, status sync + webhook);
+  Meta usage/cost tracking; keyword flow builder; knowledge base (RAG) with confidence handoff.
+- **Requires Meta Tech Provider / app review (not buildable in this environment)**: Embedded
+  Signup onboarding flow (needs a Meta Tech Provider app, config id and OAuth redirect), WhatsApp
+  Flows (needs Meta Flow JSON approval), native WhatsApp payments (needs Meta payment
+  configuration and a supported country). The template studio, webhook verification and
+  per-business token fields are the integration points these will use.
+- **Deferred until measured triggers** (ADR 0001, 0009): Postgres + Redis/BullMQ, SSE/WebSocket
+  live inbox (trigger: several agents working one queue continuously), two-way Google Calendar
+  sync, Playwright e2e.
+- **Operational validation still needed on your side**: real Meta credentials (`WA_TOKEN`,
+  `APP_SECRET`, `VERIFY_TOKEN`, WABA id) for live sends/template submission, live Stripe
+  test-mode run, `MAIL_CMD` email delivery, a real Docker/Caddy deploy, and running the CI
+  workflow on a GitHub remote.
 
 > Note: all SQL currently lives in `src/db.js`, `src/outbox.js`, `src/contacts.js` and the route
 > handlers. Extracting it into `src/repo/*` is the prerequisite for a clean Postgres swap.

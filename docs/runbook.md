@@ -107,6 +107,11 @@ group by 1,2,3 having c>1;
 | Stripe webhook returns 503 | secret not configured | set `STRIPE_WEBHOOK_SECRET` and restart app |
 | Password-reset email never arrives | `MAIL_CMD` unset or failing | check `docker compose logs app` for "reset link could not be emailed"; configure an email command or reset via the owner CLI |
 | 502 from Caddy | origin sockets stale/closed | keepAliveTimeout (65 s) must stay longer than Caddy's; restart app and check `docker compose logs caddy` |
+| Template submit returns 503 | business has no `wa_waba_id` or token in production | set both on the business (or `WA_TOKEN`), confirm the token can manage templates, retry Submit |
+| Template stuck on pending | webhook not subscribed or Meta still reviewing | subscribe to `message_template_status_update`, use Sync from Meta; rejection reason appears on the template card |
+| Scheduled campaign not sending | worker down or scheduled time not reached | check campaign `scheduled_at` and outbox `next_attempt_at`; ensure worker is running |
+| Usage page shows $0 cost | `META_RATE_*_USD` not configured | set the per-message rates from the current Meta rate card and restart; counts are still accurate |
+| Questions marked "Bot handoff" in pending | unmatched question / LLM unavailable | staff reply from Conversations (claims the thread and sets pending/paused); add the answer to Knowledge to avoid repeats |
 
 ## 5. Secret rotation
 
@@ -119,6 +124,9 @@ group by 1,2,3 having c>1;
 - `STRIPE_WEBHOOK_SECRET` / `STRIPE_SECRET_KEY`: rotate in Stripe, update `.env`, restart app.
 - `VERIFY_TOKEN` / `APP_SECRET` / `WA_TOKEN`: rotate in Meta Business Manager first,
   then in `.env`, then `docker compose up -d app`. Never commit `.env`.
+- `META_RATE_*_USD`, `RAG_CONFIDENCE_THRESHOLD`: safe config changes; update `.env` and
+  restart the app. Usage cost is recalculated at send time, so historical rows keep the
+  rate that was configured when each message was sent.
 
 ## 6. Local development
 

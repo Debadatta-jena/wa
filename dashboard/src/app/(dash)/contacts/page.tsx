@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 
+import { ContactImportForm } from "@/components/contact-import-form";
 import { ContactOptOutButton } from "@/components/contact-opt-out-button";
 import { ContactTagsEditor } from "@/components/contact-tags-editor";
 import { PageHeader } from "@/components/page-header";
@@ -8,7 +9,13 @@ import { Pagination } from "@/components/pagination";
 import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { buttonVariants } from "@/components/ui/button";
-import { Card, CardContent } from "@/components/ui/card";
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
 import { EmptyState } from "@/components/ui/empty-state";
 import {
   Table,
@@ -93,6 +100,19 @@ export default async function ContactsPage({ searchParams }: PageProps) {
         }
       />
 
+      <Card className="mb-6">
+        <CardHeader className="pb-3">
+          <CardTitle className="text-base">Import contacts from CSV</CardTitle>
+          <CardDescription>
+            Add or update contacts in bulk. Imported columns become personalisation variables such
+            as {"{{city}}"} for campaigns; existing opt-outs are never cleared.
+          </CardDescription>
+        </CardHeader>
+        <CardContent>
+          <ContactImportForm businessId={business.id} />
+        </CardContent>
+      </Card>
+
       {tags.length ? (
         <div className="mb-4 flex flex-wrap items-center gap-2">
           <Link
@@ -171,6 +191,11 @@ export default async function ContactsPage({ searchParams }: PageProps) {
                             ) : (
                               <span className="text-xs text-muted-foreground">—</span>
                             )}
+                            {Object.entries(contact.attributes ?? {}).map(([key, value]) => (
+                              <Badge key={key} variant="secondary">
+                                {key}: {value}
+                              </Badge>
+                            ))}
                           </div>
                           <div className="mt-2">
                             <ContactTagsEditor

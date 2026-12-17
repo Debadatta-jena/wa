@@ -4,6 +4,8 @@ import { chat, classify } from './llm.js';
 import { dateKey, formatInZone, zonedReferenceDate } from './time.js';
 import { notifyWaitlist } from './waitlist.js';
 import { newBookingReference } from './reference.js';
+import { confidenceThreshold, handoffToHuman, retrieveKnowledge } from './knowledge.js';
+import { matchFlow } from './flows.js';
 import {
   conflicts,
   findSlot,
@@ -387,7 +389,23 @@ export function reschedule(b, c) {
   return `Sure — moving your ${row.service} (currently ${fmt(b, row.start_ts)}). Which day and time would you prefer?`;
 }
 
-async function answer(b, c, t) {
+async function answer(b, c, t, ctx = {}) {
+  // 1. Deterministic keyword flow (owner-configured).
+  const flow = matchFlow(b.id, t);
+  if (flow) {
+    if (flow.buttons.length) {
+      ctx.quickReplies = flow.buttons
+        .slice(0, 3)
+        .map((title, index) => ({ id: `flow_${flow.flow.id}_${index}`, title }));
+    }
+    return flow.body;
+  }
+
+  // 2. Knowledge base with a confidence threshold: answer without an LLM when
+  //    the match is confident, otherwise fall through to the LLM or a handoff.
+  const kb = retrieveKnowledge(b.id, t);
+  if (kb.best && kb.confidence >= confidenceThreshold()) return kb.best.answer;
+
   const history = db
     .prepare('select role,body from messages where business_id=? and customer=? order by id desc limit 6')
     .all(b.id, c)
@@ -403,18 +421,34 @@ async function answer(b, c, t) {
         .join('; ')
     : `${b.open_hour}:00-${b.close_hour}:00`;
 
+  const kbContext = kb.matches.length
+    ? `\nPossibly relevant knowledge-base entries (use only if they fit the question):\n${kb.matches
+        .map((match) => `Q: ${match.entry.question}\nA: ${match.entry.answer}`)
+        .join('\n')}`
+    : '';
+
   const system = `You are the WhatsApp assistant for "${b.name}". Be friendly and brief (max 3 sentences). Reply in the customer's language.
 Only use the facts below. If you don't know, say a team member will follow up. Never invent prices or times.
 Business info: ${String(b.info ?? '').slice(0, 2000)}
 Services: ${svcs(b).map((x) => `${x.name} (${x.minutes} min${x.price_cents != null ? `, ${(x.price_cents / 100).toFixed(2)} ${b.currency || 'USD'}` : ''})`).join(', ') || 'none listed'}
-Hours: ${hoursText}. Timezone: ${b.timezone || process.env.TZ || 'local'}.
+Hours: ${hoursText}. Timezone: ${b.timezone || process.env.TZ || 'local'}.${kbContext}
 If it fits, invite the customer to book by saying "book" plus a service and time.`;
 
   try {
-    return await chat(model(b), [{ role: 'system', content: system }, ...history]);
+    const reply = await chat(model(b), [{ role: 'system', content: system }, ...history]);
+    // The LLM itself signalled uncertainty: queue the thread for a human.
+    if (/\b(team member|a human|someone from (our|the) team|follow up|get back to you)\b/i.test(reply)) {
+      handoffToHuman(b.id, c, `Low-confidence answer for: "${t.slice(0, 140)}"`);
+    }
+    return reply;
   } catch (err) {
     console.error('FAQ answer failed:', err.message);
-    return 'Sorry, I had trouble replying. A team member will get back to you shortly.';
+    handoffToHuman(
+      b.id,
+      c,
+      `No confident answer (best match ${kb.confidence.toFixed(2)}) for: "${t.slice(0, 140)}"`,
+    );
+    return "I don't have a confident answer for that, so I've passed your question to a team member who will get back to you shortly.";
   }
 }
 
@@ -424,7 +458,7 @@ async function route(intent, b, c, t, state, ctx) {
   if (intent === 'cancel') return cancel(b, c);
   if (intent === 'reschedule') return reschedule(b, c);
   if (intent === 'list') return list(b, c);
-  return answer(b, c, t);
+  return answer(b, c, t, ctx);
 }
 
 /** Continue an in-progress booking without trapping the customer in it. */
@@ -440,7 +474,7 @@ async function continuePending(b, c, t, state, ctx) {
   if (RX_LIST.test(t) && !RX_BOOK.test(t)) return list(b, c); // keep pending state
   if (RX_RESCHEDULE.test(t)) return reschedule(b, c);
   // a real question mid-flow should be answered, not force-fitted into a booking
-  if (/\?\s*$/.test(t) && !hasDate(b, t) && !namesService(b, t)) return answer(b, c, t);
+  if (/\?\s*$/.test(t) && !hasDate(b, t) && !namesService(b, t)) return answer(b, c, t, ctx);
   return book(b, c, t, state, ctx);
 }
 

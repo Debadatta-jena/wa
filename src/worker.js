@@ -8,6 +8,7 @@ import { claimDue, complete, fail, backoffMs, recoverStuck, enqueue, pruneOutbox
 import { deliver, textPayload, templatePayload } from './whatsapp.js';
 import { getContact, windowOpen } from './contacts.js';
 import { formatInZone } from './time.js';
+import { categoryForJob, recordMessageCost } from './costs.js';
 
 const MAX_ATTEMPTS = Number(process.env.OUTBOX_MAX_ATTEMPTS) || 6;
 const REMINDER_LOOKAHEAD_MS = 24 * 3600 * 1000;
@@ -145,6 +146,20 @@ export async function processJob(job) {
     }
 
     setRecipient(meta.broadcastId, meta.recipientId, 'sent');
+
+    // Demo-mode sends never reach Meta, so they carry no cost.
+    if (!result.demo) {
+      try {
+        recordMessageCost({
+          businessId: business.id,
+          outboxId: job.id,
+          category: categoryForJob(job, business),
+          phone: job.to_phone,
+        });
+      } catch (err) {
+        logger.warn('could not record message cost', { jobId: job.id, error: err.message });
+      }
+    }
 
     metrics.inc('outbox_sent');
     return 'sent';

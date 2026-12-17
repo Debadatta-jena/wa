@@ -4,6 +4,11 @@ import { uniqueSlug } from './slug.js';
 // Idempotent demo tenant for /simulate and local testing: remove the old demo
 // data first so re-seeding leaves no orphaned bookings/messages behind.
 const existing = db.prepare('select id from businesses where phone_number_id=?').get('demo');
+// Re-seeding recreates the tenant with a new id, so keep the people who belong
+// to it (otherwise the demo owner is locked out after every seed).
+const previousMembers = existing
+  ? db.prepare('select user_id, role, created_at from memberships where business_id=?').all(existing.id)
+  : [];
 if (existing) {
   db.prepare('delete from bookings where business_id=?').run(existing.id);
   db.prepare('delete from sessions where business_id=?').run(existing.id);
@@ -17,6 +22,10 @@ if (existing) {
   db.prepare('delete from conversation_state where business_id=?').run(existing.id);
   db.prepare('delete from conversation_notes where business_id=?').run(existing.id);
   db.prepare('delete from canned_responses where business_id=?').run(existing.id);
+  db.prepare('delete from message_templates where business_id=?').run(existing.id);
+  db.prepare('delete from message_costs where business_id=?').run(existing.id);
+  db.prepare('delete from knowledge_entries where business_id=?').run(existing.id);
+  db.prepare('delete from bot_flows where business_id=?').run(existing.id);
   db.prepare('delete from contact_tags where business_id=?').run(existing.id);
   db.prepare('delete from waitlist where business_id=?').run(existing.id);
   db.prepare('delete from holidays where business_id=?').run(existing.id);
@@ -56,6 +65,12 @@ const result = db
 
 // Two staff, business-wide 09:00-18:00 Monday-Saturday, closed Monday next week.
 const businessId = Number(result.lastInsertRowid);
+const insertMember = db.prepare(
+  'insert or ignore into memberships(user_id,business_id,role,created_at) values(?,?,?,?)',
+);
+for (const member of previousMembers) {
+  insertMember.run(member.user_id, businessId, member.role, member.created_at);
+}
 db.prepare('insert into resources(business_id,name,active,created_at) values(?,?,1,?)').run(
   businessId,
   'Priya',
@@ -249,5 +264,93 @@ const insertCanned = db.prepare(
   'insert into canned_responses(business_id,title,body,created_at) values(?,?,?,?)',
 );
 for (const [title, body] of canned) insertCanned.run(businessId, title, body, slot(-10, 9));
+
+// Template studio examples: one approved campaign template and one draft.
+const seededTemplates = [
+  {
+    name: 'weekend_offer',
+    language: 'en_US',
+    category: 'MARKETING',
+    header_text: 'Glow Studio',
+    body_text: 'Hi {{1}}, enjoy {{2}} on us this weekend! Reply BOOK to reserve your slot.',
+    footer_text: 'Reply STOP to opt out',
+    buttons: [{ type: 'QUICK_REPLY', text: 'Book now' }],
+    examples: ['Asha', '20% off'],
+    status: 'approved',
+    meta_template_id: 'seeded_weekend_offer',
+  },
+  {
+    name: 'festive_offer',
+    language: 'en_US',
+    category: 'MARKETING',
+    header_text: null,
+    body_text: 'Hi {{1}}, our festive packages are open for booking in {{2}}. Want to see times?',
+    footer_text: null,
+    buttons: [{ type: 'QUICK_REPLY', text: 'Show times' }],
+    examples: ['Asha', 'Pune'],
+    status: 'draft',
+    meta_template_id: null,
+  },
+];
+const insertTemplateRow = db.prepare(
+  `insert into message_templates(business_id,name,language,category,header_text,body_text,footer_text,buttons,examples,param_count,status,meta_template_id,submitted_at,created_at,updated_at)
+   values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+);
+for (const template of seededTemplates) {
+  insertTemplateRow.run(
+    businessId,
+    template.name,
+    template.language,
+    template.category,
+    template.header_text,
+    template.body_text,
+    template.footer_text,
+    JSON.stringify(template.buttons),
+    JSON.stringify(template.examples),
+    template.examples.length,
+    template.status,
+    template.meta_template_id,
+    template.status === 'draft' ? null : slot(-6, 12),
+    slot(-7, 12),
+    slot(-6, 12),
+  );
+}
+
+// RAG knowledge base: confident answers without an LLM; everything else hands off.
+const knowledge = [
+  ['What are your opening hours?', 'We are open Monday to Saturday, 9:00-18:00.', 'hours, open, timing, closed'],
+  ['Where are you located?', 'We are at 12 Main Street, first floor. Free parking is behind the building.', 'location, address, where, parking, directions'],
+  ['What services do you offer?', 'We offer haircuts (20 USD), facials (35 USD) and massages (50 USD).', 'services, treatments, menu, price list'],
+  ['Can I cancel or reschedule?', 'Yes - reply "cancel" or "reschedule" any time up to 2 hours before your appointment.', 'cancel, reschedule, refund, policy'],
+];
+const insertKnowledge = db.prepare(
+  'insert into knowledge_entries(business_id,question,answer,keywords,created_at,updated_at) values(?,?,?,?,?,?)',
+);
+for (const [question, answer, keywords] of knowledge) {
+  insertKnowledge.run(businessId, question, answer, JSON.stringify(keywords.split(', ')), slot(-8, 10), slot(-8, 10));
+}
+
+// Keyword flows: deterministic auto-replies with tappable options.
+const flows = [
+  {
+    name: 'First visit',
+    keywords: ['first visit', 'new customer', 'new here'],
+    steps: [
+      { body: 'Welcome to Glow Studio! Here is what to expect on your first visit.' },
+      { body: 'Arrive 5 minutes early, tell reception your name, and your stylist will take it from there.', buttons: ['Book now', 'Opening hours'] },
+    ],
+  },
+  {
+    name: 'Gift cards',
+    keywords: ['gift card', 'voucher'],
+    steps: [{ body: 'We offer gift cards in any amount. Reply with the recipient name and amount to arrange one.' }],
+  },
+];
+const insertFlow = db.prepare(
+  'insert into bot_flows(business_id,name,keywords,steps,active,created_at,updated_at) values(?,?,?,?,1,?,?)',
+);
+for (const flow of flows) {
+  insertFlow.run(businessId, flow.name, JSON.stringify(flow.keywords), JSON.stringify(flow.steps), slot(-8, 10), slot(-8, 10));
+}
 
 console.log(`Demo business created (id=${businessId}, phone_number_id=demo)`);

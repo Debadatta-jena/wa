@@ -71,6 +71,41 @@ import { applyStripeEvent, entitlement, verifyStripeSignature } from './billing.
 import { sendMail } from './mail.js';
 import { isSegment, segmentCounts, segmentPhones } from './segments.js';
 import { notifyWaitlist } from './waitlist.js';
+import {
+  contactVars,
+  hasTemplateVariables,
+  importContacts,
+  parseAttributes,
+  resolveTemplateParams,
+} from './contacts-import.js';
+import { usageSummary } from './costs.js';
+import {
+  createKnowledge,
+  deleteKnowledge,
+  getKnowledge,
+  listKnowledge,
+  updateKnowledge,
+  validateKnowledge,
+} from './knowledge.js';
+import {
+  createFlow,
+  deleteFlow,
+  getFlow,
+  listFlows,
+  updateFlow,
+  validateFlow,
+} from './flows.js';
+import {
+  applyTemplateStatusEvent,
+  deleteTemplate,
+  getTemplate,
+  insertTemplate,
+  listTemplates,
+  submitTemplate,
+  syncTemplates,
+  updateTemplate,
+  validateTemplate,
+} from './templates.js';
 
 assertConfig();
 
@@ -387,6 +422,15 @@ app.post('/webhook', (req, res) => {
     for (const entry of req.body?.entry || []) {
       for (const change of entry.changes || []) {
         const value = change.value;
+        // Template approval events are WABA-level and carry no phone_number_id.
+        if (change.field === 'message_template_status_update' || (value?.message_template_id && value?.event)) {
+          try {
+            if (applyTemplateStatusEvent(value)) metrics.inc('template_status_events');
+          } catch (err) {
+            logger.error('template status webhook failed', err);
+          }
+          continue;
+        }
         const business = bizByPhone(value?.metadata?.phone_number_id);
         if (!business) continue;
 
@@ -1720,8 +1764,31 @@ function businessOr404(raw, res) {
 function withTags(businessId, rows) {
   if (!rows.length) return rows;
   const byPhone = tagsByPhone(businessId, rows.map((row) => row.phone));
-  return rows.map((row) => ({ ...row, tags: byPhone.get(row.phone) ?? [] }));
+  return rows.map((row) => ({
+    ...row,
+    attributes: parseAttributes(row.attributes),
+    tags: byPhone.get(row.phone) ?? [],
+  }));
 }
+
+/** CSV import: creates/updates contacts, tags and per-contact campaign attributes. */
+app.post('/admin/businesses/:id/contacts/import', authenticate, businessAccess, (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+  const csv = typeof req.body?.csv === 'string' ? req.body.csv : '';
+  if (!csv.trim()) return res.status(400).json({ error: 'csv is required' });
+  if (csv.length > 2_000_000) return res.status(413).json({ error: 'CSV must be 2 MB or smaller' });
+
+  const report = importContacts(business.id, csv);
+  if (report.error) return res.status(400).json({ error: report.error });
+  logAudit(db, req, {
+    businessId: business.id,
+    action: 'contacts_imported',
+    entity: 'contact',
+    detail: { created: report.created, updated: report.updated, skipped: report.skipped },
+  });
+  return res.status(201).json(report);
+});
 
 app.get('/admin/businesses/:id/contacts', authenticate, businessAccess, (req, res) => {
   const business = businessOr404(req.params.id, res);
@@ -1795,7 +1862,11 @@ app.get('/admin/businesses/:id/contacts/:phone', authenticate, businessAccess, (
   if (!business) return;
   const contact = getContact(business.id, normalizePhone(req.params.phone));
   if (!contact) return res.status(404).json({ error: 'not found' });
-  return res.json({ ...contact, tags: getContactTags(business.id, contact.phone) });
+  return res.json({
+    ...contact,
+    attributes: parseAttributes(contact.attributes),
+    tags: getContactTags(business.id, contact.phone),
+  });
 });
 
 app.get('/admin/businesses/:id/tags', authenticate, businessAccess, (req, res) => {
@@ -2354,12 +2425,28 @@ app.post('/admin/businesses/:id/broadcasts', authenticate, businessAccess, requi
       .json({ error: `Too many recipients (max ${MAX_BROADCAST_RECIPIENTS} per campaign).` });
   }
 
+  // Optional scheduled send: a past or far-future time is rejected rather than
+  // silently sent now or left queued forever.
   const now = Date.now();
+  const rawSchedule = req.body?.scheduled_at ?? req.body?.scheduledAt ?? null;
+  let scheduledAt = null;
+  if (rawSchedule !== null && rawSchedule !== '' && rawSchedule !== undefined) {
+    const parsedTime =
+      typeof rawSchedule === 'number' ? rawSchedule : Date.parse(String(rawSchedule));
+    if (!Number.isFinite(parsedTime)) return res.status(400).json({ error: 'scheduled_at must be a valid date' });
+    if (parsedTime <= now) return res.status(400).json({ error: 'scheduled_at must be in the future' });
+    if (parsedTime > now + 30 * 24 * 3600 * 1000) {
+      return res.status(400).json({ error: 'scheduled_at must be within 30 days' });
+    }
+    scheduledAt = Math.round(parsedTime);
+  }
+  const personalized = hasTemplateVariables(parsed.params);
+
   let broadcastId;
   const tx = db.transaction(() => {
     const inserted = db
       .prepare(
-        'insert into broadcasts(business_id,name,template_name,template_lang,params,audience,status,total,created_at,started_at) values(?,?,?,?,?,?,?,?,?,?)',
+        'insert into broadcasts(business_id,name,template_name,template_lang,params,audience,status,total,created_at,started_at,scheduled_at) values(?,?,?,?,?,?,?,?,?,?,?)',
       )
       .run(
         business.id,
@@ -2372,24 +2459,37 @@ app.post('/admin/businesses/:id/broadcasts', authenticate, businessAccess, requi
         recipients.length,
         now,
         now,
+        scheduledAt,
       );
     broadcastId = Number(inserted.lastInsertRowid);
 
     const insertRecipient = db.prepare(
-      "insert into broadcast_recipients(broadcast_id,business_id,phone,status,created_at) values(?,?,?,'queued',?)",
+      "insert into broadcast_recipients(broadcast_id,business_id,phone,status,created_at,vars) values(?,?,?,'queued',?,?)",
     );
     const setOutbox = db.prepare('update broadcast_recipients set outbox_id=? where id=?');
 
+    const baseDelay = scheduledAt ? scheduledAt - now : 0;
     recipients.forEach((phone, index) => {
-      const recipientId = Number(insertRecipient.run(broadcastId, business.id, phone, now).lastInsertRowid);
+      // Per-recipient variables: {{name}}, {{phone}} and imported CSV columns.
+      const vars = personalized ? contactVars(getContact(business.id, phone)) : null;
+      const params = personalized ? resolveTemplateParams(parsed.params, vars) : parsed.params;
+      const recipientId = Number(
+        insertRecipient.run(
+          broadcastId,
+          business.id,
+          phone,
+          now,
+          vars ? JSON.stringify(vars) : null,
+        ).lastInsertRowid,
+      );
       const jobId = enqueue({
         businessId: business.id,
         to: phone,
         kind: 'template',
-        payload: templatePayload(phone, parsed.name, parsed.language, parsed.params),
+        payload: templatePayload(phone, parsed.name, parsed.language, params),
         meta: { broadcastId, recipientId },
         // Stagger sends so a large list does not burst the Graph API.
-        delayMs: index * BROADCAST_STAGGER_MS,
+        delayMs: baseDelay + index * BROADCAST_STAGGER_MS,
       });
       setOutbox.run(jobId, recipientId);
     });
@@ -2432,6 +2532,227 @@ app.post('/admin/businesses/:id/broadcasts/:broadcastId/cancel', authenticate, b
 
   metrics.inc('broadcasts_cancelled');
   return res.json(db.prepare(`${broadcastSelect} where b.id=?`).get(id));
+});
+
+// ---------------------------------------------------------------------------
+// Template studio: local drafts, Meta submission and approval-status sync.
+// ---------------------------------------------------------------------------
+app.get('/admin/businesses/:id/templates', authenticate, businessAccess, requireOwner, (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+  return res.json(listTemplates(business.id));
+});
+
+app.post('/admin/businesses/:id/templates', authenticate, businessAccess, requireOwner, (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+  const parsed = validateTemplate(req.body ?? {});
+  if (parsed.error) return res.status(400).json({ error: parsed.error });
+  const created = insertTemplate(business.id, parsed.value, req.auth?.user?.id ?? null);
+  if (created.error) return res.status(409).json({ error: created.error });
+  logAudit(db, req, {
+    businessId: business.id,
+    action: 'template_created',
+    entity: 'template',
+    entityId: created.id,
+    detail: { name: parsed.value.name, language: parsed.value.language },
+  });
+  return res.status(201).json(getTemplate(business.id, created.id));
+});
+
+app.patch('/admin/businesses/:id/templates/:templateId', authenticate, businessAccess, requireOwner, (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+  const id = parseId(req.params.templateId);
+  if (!id) return res.status(400).json({ error: 'invalid template id' });
+  const parsed = validateTemplate(req.body ?? {}, { partial: true });
+  if (parsed.error) return res.status(400).json({ error: parsed.error });
+  const result = updateTemplate(business.id, id, parsed.value);
+  if (result.notFound) return res.status(404).json({ error: 'not found' });
+  if (result.error) return res.status(409).json({ error: result.error });
+  logAudit(db, req, {
+    businessId: business.id,
+    action: 'template_updated',
+    entity: 'template',
+    entityId: id,
+  });
+  return res.json(getTemplate(business.id, id));
+});
+
+app.delete('/admin/businesses/:id/templates/:templateId', authenticate, businessAccess, requireOwner, (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+  const id = parseId(req.params.templateId);
+  if (!id) return res.status(400).json({ error: 'invalid template id' });
+  const result = deleteTemplate(business.id, id);
+  if (result.notFound) return res.status(404).json({ error: 'not found' });
+  if (result.error) return res.status(409).json({ error: result.error });
+  logAudit(db, req, {
+    businessId: business.id,
+    action: 'template_deleted',
+    entity: 'template',
+    entityId: id,
+  });
+  return res.json({ deleted: id });
+});
+
+app.post('/admin/businesses/:id/templates/:templateId/submit', authenticate, businessAccess, requireOwner, wrap(async (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+  const id = parseId(req.params.templateId);
+  if (!id) return res.status(400).json({ error: 'invalid template id' });
+  const result = await submitTemplate(business, id);
+  if (result.error) return res.status(result.status || 502).json({ error: result.error });
+  logAudit(db, req, {
+    businessId: business.id,
+    action: 'template_submitted',
+    entity: 'template',
+    entityId: id,
+    detail: { simulated: Boolean(result.simulated) },
+  });
+  return res.status(200).json({ ...result.template, simulated: Boolean(result.simulated) });
+}));
+
+app.post('/admin/businesses/:id/templates/sync', authenticate, businessAccess, requireOwner, wrap(async (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+  const result = await syncTemplates(business);
+  if (result.error) return res.status(result.status || 502).json({ error: result.error });
+  logAudit(db, req, {
+    businessId: business.id,
+    action: 'templates_synced',
+    entity: 'template',
+    detail: { updated: result.updated, simulated: Boolean(result.simulated) },
+  });
+  return res.json(result);
+}));
+
+// ---------------------------------------------------------------------------
+// RAG knowledge base: curated Q&A answered by the bot without an LLM.
+// ---------------------------------------------------------------------------
+app.get('/admin/businesses/:id/knowledge', authenticate, businessAccess, requireOwner, (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+  return res.json(listKnowledge(business.id));
+});
+
+app.post('/admin/businesses/:id/knowledge', authenticate, businessAccess, requireOwner, (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+  const parsed = validateKnowledge(req.body ?? {});
+  if (parsed.error) return res.status(400).json({ error: parsed.error });
+  const id = createKnowledge(business.id, parsed.value);
+  logAudit(db, req, {
+    businessId: business.id,
+    action: 'knowledge_created',
+    entity: 'knowledge',
+    entityId: id,
+    detail: { question: parsed.value.question },
+  });
+  return res.status(201).json(getKnowledge(business.id, id));
+});
+
+app.patch('/admin/businesses/:id/knowledge/:entryId', authenticate, businessAccess, requireOwner, (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+  const id = parseId(req.params.entryId);
+  if (!id) return res.status(400).json({ error: 'invalid entry id' });
+  const parsed = validateKnowledge(req.body ?? {}, { partial: true });
+  if (parsed.error) return res.status(400).json({ error: parsed.error });
+  const result = updateKnowledge(business.id, id, parsed.value);
+  if (result.notFound) return res.status(404).json({ error: 'not found' });
+  logAudit(db, req, {
+    businessId: business.id,
+    action: 'knowledge_updated',
+    entity: 'knowledge',
+    entityId: id,
+  });
+  return res.json(getKnowledge(business.id, id));
+});
+
+app.delete('/admin/businesses/:id/knowledge/:entryId', authenticate, businessAccess, requireOwner, (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+  const id = parseId(req.params.entryId);
+  if (!id) return res.status(400).json({ error: 'invalid entry id' });
+  if (!deleteKnowledge(business.id, id)) return res.status(404).json({ error: 'not found' });
+  logAudit(db, req, {
+    businessId: business.id,
+    action: 'knowledge_deleted',
+    entity: 'knowledge',
+    entityId: id,
+  });
+  return res.json({ deleted: id });
+});
+
+// ---------------------------------------------------------------------------
+// Keyword flows: deterministic auto-replies with optional quick-reply buttons.
+// ---------------------------------------------------------------------------
+app.get('/admin/businesses/:id/flows', authenticate, businessAccess, requireOwner, (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+  return res.json(listFlows(business.id));
+});
+
+app.post('/admin/businesses/:id/flows', authenticate, businessAccess, requireOwner, (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+  const parsed = validateFlow(req.body ?? {});
+  if (parsed.error) return res.status(400).json({ error: parsed.error });
+  const id = createFlow(business.id, parsed.value);
+  logAudit(db, req, {
+    businessId: business.id,
+    action: 'flow_created',
+    entity: 'flow',
+    entityId: id,
+    detail: { name: parsed.value.name },
+  });
+  return res.status(201).json(getFlow(business.id, id));
+});
+
+app.patch('/admin/businesses/:id/flows/:flowId', authenticate, businessAccess, requireOwner, (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+  const id = parseId(req.params.flowId);
+  if (!id) return res.status(400).json({ error: 'invalid flow id' });
+  const parsed = validateFlow(req.body ?? {}, { partial: true });
+  if (parsed.error) return res.status(400).json({ error: parsed.error });
+  const result = updateFlow(business.id, id, parsed.value);
+  if (result.notFound) return res.status(404).json({ error: 'not found' });
+  logAudit(db, req, {
+    businessId: business.id,
+    action: 'flow_updated',
+    entity: 'flow',
+    entityId: id,
+  });
+  return res.json(getFlow(business.id, id));
+});
+
+app.delete('/admin/businesses/:id/flows/:flowId', authenticate, businessAccess, requireOwner, (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+  const id = parseId(req.params.flowId);
+  if (!id) return res.status(400).json({ error: 'invalid flow id' });
+  if (!deleteFlow(business.id, id)) return res.status(404).json({ error: 'not found' });
+  logAudit(db, req, {
+    businessId: business.id,
+    action: 'flow_deleted',
+    entity: 'flow',
+    entityId: id,
+  });
+  return res.json({ deleted: id });
+});
+
+// Meta usage and estimated cost report (rates configured via META_RATE_* env).
+app.get('/admin/businesses/:id/usage', authenticate, businessAccess, requireOwner, (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+  const from = req.query.from !== undefined ? Number(req.query.from) : undefined;
+  const to = req.query.to !== undefined ? Number(req.query.to) : undefined;
+  if ((from !== undefined && !Number.isFinite(from)) || (to !== undefined && !Number.isFinite(to))) {
+    return res.status(400).json({ error: 'from and to must be epoch milliseconds' });
+  }
+  return res.json(usageSummary(business.id, { from, to }));
 });
 
 // outbox observability + manual retry for dead jobs (scoped to the caller's businesses)

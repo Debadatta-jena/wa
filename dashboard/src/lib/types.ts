@@ -110,6 +110,8 @@ export interface Contact {
   automation_paused_until?: number | null;
   /** Business-scoped segmentation tags; always an array from the current API. */
   tags?: string[];
+  /** Columns imported from CSV, usable as {{name}} variables in campaigns. */
+  attributes?: Record<string, string>;
 }
 
 /** Tag usage counts for filter chips and targeted broadcasts. */
@@ -363,6 +365,80 @@ export interface Broadcast {
   created_at: number;
   started_at?: number | null;
   finished_at?: number | null;
+  scheduled_at?: number | null;
+}
+
+export interface TemplateButton {
+  type: "QUICK_REPLY" | "URL" | "PHONE_NUMBER" | string;
+  text: string;
+  url?: string;
+  phone_number?: string;
+}
+
+export interface MessageTemplate {
+  id: number;
+  business_id: number;
+  name: string;
+  language: string;
+  category: string;
+  header_text?: string | null;
+  body_text: string;
+  footer_text?: string | null;
+  buttons: TemplateButton[];
+  examples: string[];
+  param_count: number;
+  status: "draft" | "pending" | "approved" | "rejected" | "paused" | "disabled" | string;
+  meta_template_id?: string | null;
+  rejected_reason?: string | null;
+  submitted_at?: number | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface KnowledgeEntry {
+  id: number;
+  business_id: number;
+  question: string;
+  answer: string;
+  keywords: string[];
+  created_at: number;
+  updated_at: number;
+}
+
+export interface FlowStep {
+  body: string;
+  buttons?: string[];
+}
+
+export interface BotFlow {
+  id: number;
+  business_id: number;
+  name: string;
+  keywords: string[];
+  steps: FlowStep[];
+  active: boolean;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface UsageCategory {
+  category: string;
+  messages: number;
+  cost_micros: number;
+  rate_usd: number;
+}
+
+export interface UsageSummary {
+  from: number;
+  to: number;
+  currency: string;
+  rates: Record<string, number>;
+  rates_configured: boolean;
+  categories: UsageCategory[];
+  total_messages: number;
+  total_cost_micros: number;
+  total_cost_usd: number;
+  note: string;
 }
 
 export interface BroadcastRecipient {
@@ -373,5 +449,6 @@ export interface BroadcastRecipient {
   outbox_id?: number | null;
   status: string;
   error?: string | null;
+  vars?: string | null;
   created_at: number;
 }

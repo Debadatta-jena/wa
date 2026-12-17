@@ -22,6 +22,14 @@ export async function createBroadcastAction(
   }
 
   const name = String(formData.get("name") ?? "").trim();
+  const scheduledRaw = String(formData.get("scheduledAt") ?? "").trim();
+  let scheduledAt: string | undefined;
+  if (scheduledRaw) {
+    const when = new Date(scheduledRaw);
+    if (Number.isNaN(when.getTime())) return { error: "Enter a valid send time." };
+    if (when.getTime() <= Date.now()) return { error: "The scheduled time must be in the future." };
+    scheduledAt = when.toISOString();
+  }
   const templateName = String(formData.get("templateName") ?? "").trim();
   const language = String(formData.get("templateLanguage") ?? "").trim() || "en_US";
   const mode = String(formData.get("audienceMode") ?? "audience");
@@ -60,9 +68,10 @@ export async function createBroadcastAction(
     ...(mode === "phones" && phones.length ? { phones } : {}),
     ...(mode === "tags" ? { tags } : {}),
     ...(mode === "segment" ? { segment } : {}),
+    ...(scheduledAt ? { scheduled_at: scheduledAt } : {}),
   };
 
-  const result = await apiSend<{ id: number; total: number }>(
+  const result = await apiSend<{ id: number; total: number; scheduled_at?: number | null }>(
     "POST",
     `/admin/businesses/${businessId}/broadcasts`,
     payload,
@@ -80,9 +89,13 @@ export async function createBroadcastAction(
 
   revalidatePath("/broadcasts");
   revalidatePath("/");
+  const scheduled =
+    typeof result.data.scheduled_at === "number" && result.data.scheduled_at > Date.now();
   return {
     ok: true,
-    message: `Campaign queued for ${result.data.total} recipient${result.data.total === 1 ? "" : "s"} — sending in the background.`,
+    message: scheduled
+      ? `Campaign scheduled for ${result.data.total} recipient${result.data.total === 1 ? "" : "s"}.`
+      : `Campaign queued for ${result.data.total} recipient${result.data.total === 1 ? "" : "s"} - sending in the background.`,
   };
 }
 

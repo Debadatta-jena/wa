@@ -103,6 +103,17 @@ Why this shape:
   and never enter the WhatsApp outbox. CSW expiry is derived from
   `contacts.last_inbound_at`, so it cannot drift from what the API enforces. See
   ADR 0009.
+- Campaign upgrades reuse the outbox: `contacts.attributes` stores imported CSV
+  columns, `broadcast_recipients.vars` snapshots the resolved per-recipient values
+  and `broadcasts.scheduled_at` only shifts the first `next_attempt_at`. Template
+  drafts and approval state live in `message_templates` and are updated by the
+  status webhook or Sync from Meta. See ADR 0010.
+- The deterministic assistant uses `knowledge_entries` (lexical confidence scorer,
+  `RAG_CONFIDENCE_THRESHOLD`) and `bot_flows` (keyword triggers, steps, quick
+  replies). Low-confidence/failed LLM replies call `handoffToHuman`, which sets
+  `conversation_state.status='pending'` and adds an internal note. Usage is
+  recorded per successful non-demo send in `message_costs` with rates from
+  `META_RATE_*` environment variables. See ADR 0011.
 
 ### Authorization matrix
 
@@ -219,3 +230,6 @@ Short ADRs live in [`docs/adr/`](adr/):
 - [0006](adr/0006-signed-stateless-session.md) - signed dashboard session envelope
 - [0007](adr/0007-multi-tenant-accounts.md) - multi-tenant accounts, memberships and roles
 - [0008](adr/0008-stripe-entitlements.md) - Stripe webhook drives plan entitlements
+- [0009](adr/0009-shared-team-inbox.md) - shared team inbox as workflow state beside message history
+- [0010](adr/0010-campaign-upgrades-and-template-studio.md) - CSV import, per-recipient variables, scheduling and template studio
+- [0011](adr/0011-deterministic-assistant-and-cost-tracking.md) - lexical RAG, keyword flows, handoff and configurable cost tracking
