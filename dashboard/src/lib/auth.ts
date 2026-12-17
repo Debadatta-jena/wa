@@ -1,6 +1,6 @@
 import "server-only";
 
-import { cookies } from "next/headers";
+import { cookies, headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { cache } from "react";
 
@@ -90,13 +90,26 @@ export async function requireBusiness() {
   return { session, business };
 }
 
+/**
+ * Whether auth cookies must be marked Secure. Only when the request really is
+ * HTTPS: a Secure cookie sent over plain HTTP is silently dropped by the
+ * browser, which turns every navigation into a login redirect on self-hosted
+ * HTTP deployments (the proxy sets x-forwarded-proto when TLS terminates there).
+ */
+export async function secureCookies(): Promise<boolean> {
+  if (process.env.NODE_ENV !== "production") return false;
+  const store = await headers();
+  const proto = (store.get("x-forwarded-proto") ?? "").split(",")[0].trim().toLowerCase();
+  return proto === "https";
+}
+
 export async function createSessionCookie(token: string, expiresAt?: number): Promise<void> {
   const store = await cookies();
   const expiry = expiresAt && expiresAt > Date.now() ? expiresAt : Date.now() + SESSION_TTL_SECONDS * 1000;
   store.set(SESSION_COOKIE, await signSession(token, expiry), {
     httpOnly: true,
     sameSite: "lax",
-    secure: process.env.NODE_ENV === "production",
+    secure: await secureCookies(),
     path: "/",
     maxAge: Math.max(1, Math.floor((expiry - Date.now()) / 1000)),
   });
@@ -109,7 +122,7 @@ export async function destroySessionCookie(): Promise<void> {
   store.set(SESSION_COOKIE, "", {
     httpOnly: true,
     sameSite: "lax",
-    secure: process.env.NODE_ENV === "production",
+    secure: await secureCookies(),
     path: "/",
     maxAge: 0,
   });

@@ -5,6 +5,7 @@ import { redirect } from "next/navigation";
 import { cache } from "react";
 
 import { apiGetWithToken } from "@/lib/api";
+import { secureCookies } from "@/lib/auth";
 import { OPS_COOKIE, SESSION_TTL_SECONDS, signSession, verifySession } from "@/lib/session";
 
 export const OPS_HOME = "/ops";
@@ -71,7 +72,7 @@ export async function createOpsSessionCookie(token: string, expiresAt?: number):
   store.set(OPS_COOKIE, await signSession(token, expiry), {
     httpOnly: true,
     sameSite: "lax",
-    secure: process.env.NODE_ENV === "production",
+    secure: await secureCookies(),
     // Scoped to the operator console: the tenant dashboard never receives it.
     path: "/ops",
     maxAge: Math.max(1, Math.floor((expiry - Date.now()) / 1000)),
@@ -83,7 +84,7 @@ export async function destroyOpsSessionCookie(): Promise<void> {
   store.set(OPS_COOKIE, "", {
     httpOnly: true,
     sameSite: "lax",
-    secure: process.env.NODE_ENV === "production",
+    secure: await secureCookies(),
     path: "/ops",
     maxAge: 0,
   });
