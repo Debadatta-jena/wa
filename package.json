@@ -18,12 +18,14 @@
     "preflight": "node scripts/preflight.js",
     "smoke": "node --env-file=.env scripts/smoke.js",
     "test": "node --test \"tests/*.test.js\"",
-    "reencrypt-secrets": "node --env-file=.env scripts/reencrypt-secrets.js"
+    "reencrypt-secrets": "node --env-file=.env scripts/reencrypt-secrets.js",
+    "db:postgres": "node --env-file=.env scripts/postgres-init.js"
   },
   "dependencies": {
     "better-sqlite3": "^12.11.1",
     "chrono-node": "^2.7.7",
-    "express": "^4.21.0"
+    "express": "^4.21.0",
+    "pg": "^8.23.1"
   },
   "allowScripts": {
     "better-sqlite3@12.11.1": true
