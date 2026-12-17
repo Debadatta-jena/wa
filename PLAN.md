@@ -13,12 +13,17 @@ source of truth, and `.env.example` lists every supported setting.
   accounts and roles, shared team inbox, campaign upgrades (CSV import, template
   variables, scheduling), template studio, Meta usage/cost tracking, knowledge base
   (RAG) and keyword flows, platform operator console with tenant activity, usage and
-  billing views.
-- **Verified locally**: 255/255 tests, smoke checks, dashboard typecheck and production
+  billing views, self-serve per-tenant WhatsApp onboarding (encrypted credentials,
+  tenant webhook signatures, Graph test/subscribe, dashboard WhatsApp channel page),
+  device session management, plan limits, Stripe customer portal, Resend email,
+  retention pruning, dashboard CSP, request ids and latency histograms (ADR 0013),
+  TOTP two-factor authentication with recovery codes and rotating refresh tokens (ADR 0014).
+- **Verified locally**: 294/294 tests, smoke checks, dashboard typecheck and production
   build. CI runs the same checks on GitHub.
-- **Docs**: `README.md`, `docs/architecture.md`, ADRs `0001`-`0012`, `docs/risks.md`,
+- **Docs**: `README.md`, `docs/architecture.md`, ADRs `0001`-`0014`, `docs/risks.md`,
   `docs/runbook.md`.
-- **Branch**: `main` tracks `origin/main`; the working tree is clean.
+- **Branch**: `main` tracks `origin/main`; the production-hardening work is committed
+  locally on `main` (see the latest commit) and awaits push.
 
 ## 2. What is deliberately NOT in git
 

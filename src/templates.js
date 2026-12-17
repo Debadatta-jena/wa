@@ -4,6 +4,7 @@
 // fails loudly instead of pretending a template is pending.
 import db from './db.js';
 import { config } from './config.js';
+import { decryptSecret } from './secrets.js';
 
 export const TEMPLATE_CATEGORIES = ['MARKETING', 'UTILITY', 'AUTHENTICATION'];
 export const TEMPLATE_STATUSES = ['draft', 'pending', 'approved', 'rejected', 'paused', 'disabled'];
@@ -307,7 +308,9 @@ export function deleteTemplate(businessId, id) {
 
 function credentialsFor(business) {
   const wabaId = business.wa_waba_id || '';
-  const token = business.wa_token || config.waToken || '';
+  // Tenant tokens are encrypted at rest; fail closed when present but unreadable.
+  const tenantToken = business.wa_token ? decryptSecret(business.wa_token) : null;
+  const token = business.wa_token ? tenantToken || '' : config.waToken || '';
   return { wabaId, token };
 }
 

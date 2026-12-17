@@ -166,6 +166,9 @@ export async function deliver({ phoneNumberId, token, payload }) {
   const to = payload?.to ?? 'unknown';
 
   if (phoneNumberId === 'demo') {
+    if (config.isProd) {
+      return { ok: false, retryable: false, error: 'demo phone_number_id is disabled in production' };
+    }
     logger.info('demo send (not delivered)', { to, type: payload?.type });
     return { ok: true, demo: true };
   }

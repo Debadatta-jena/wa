@@ -3,9 +3,13 @@ import "server-only";
 import { apiBase } from "@/lib/api";
 
 export interface AuthSessionResponse {
-  token: string;
+  token?: string;
   expires_at: number;
-  user?: { id: number; email: string; name?: string | null };
+  refresh_token?: string;
+  refresh_expires_at?: number;
+  two_factor_required?: boolean;
+  challenge?: string;
+  user?: { id: number; email: string; name?: string | null; two_factor_enabled?: boolean };
   businesses?: unknown[];
 }
 

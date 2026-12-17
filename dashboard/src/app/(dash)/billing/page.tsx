@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 
 import { PageHeader } from "@/components/page-header";
+import { PortalButton } from "@/components/portal-button";
 import { UpgradeButton } from "@/components/upgrade-button";
 import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -21,6 +22,9 @@ interface BillingInfo {
   trial_ends_at: number | null;
   entitlement: { active: boolean; reason: string; trial_days_left?: number };
   configured: boolean;
+  portal_available?: boolean;
+  limits?: { staff: number; contacts: number; broadcasts_per_month: number };
+  usage?: { staff: number; contacts: number; broadcasts_this_month: number };
 }
 
 function statusVariant(status: string | null): "success" | "warning" | "destructive" | "secondary" {
@@ -133,10 +137,45 @@ export default async function BillingPage() {
               : "Stripe is not configured on this server yet, so checkout is disabled."}
           </CardDescription>
         </CardHeader>
-        <CardContent>
+        <CardContent className="flex flex-wrap items-start gap-3">
           <UpgradeButton businessId={business.id} disabled={!billing.configured} />
+          {billing.portal_available ? (
+            <PortalButton businessId={business.id} disabled={!billing.configured} />
+          ) : null}
         </CardContent>
       </Card>
+
+      {billing.limits && billing.usage ? (
+        <Card className="mt-5">
+          <CardHeader>
+            <CardTitle>Plan usage</CardTitle>
+            <CardDescription>
+              Limits for the {billing.plan || "free"} plan. Existing data stays accessible if you
+              downgrade; new resources above the limit are blocked until you upgrade.
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="grid gap-4 text-sm sm:grid-cols-3">
+            <div>
+              <p className="text-xs uppercase tracking-wide text-muted-foreground">Team members</p>
+              <p className="mt-0.5 font-medium tabular-nums">
+                {billing.usage.staff} / {billing.limits.staff}
+              </p>
+            </div>
+            <div>
+              <p className="text-xs uppercase tracking-wide text-muted-foreground">Contacts</p>
+              <p className="mt-0.5 font-medium tabular-nums">
+                {billing.usage.contacts.toLocaleString()} / {billing.limits.contacts.toLocaleString()}
+              </p>
+            </div>
+            <div>
+              <p className="text-xs uppercase tracking-wide text-muted-foreground">Broadcasts this month</p>
+              <p className="mt-0.5 font-medium tabular-nums">
+                {billing.usage.broadcasts_this_month} / {billing.limits.broadcasts_per_month}
+              </p>
+            </div>
+          </CardContent>
+        </Card>
+      ) : null}
     </>
   );
 }

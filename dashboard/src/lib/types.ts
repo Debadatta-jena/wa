@@ -46,6 +46,51 @@ export interface Business {
   [key: string]: unknown;
 }
 
+/** Per-tenant WhatsApp channel status. Secrets are never included, only hints. */
+export interface ChannelStatus {
+  business_id: number;
+  phone_number_id: string;
+  wa_waba_id: string | null;
+  connected: boolean;
+  token_configured: boolean;
+  token_hint: string | null;
+  token_unreadable: boolean;
+  platform_token_fallback: boolean;
+  app_secret_configured: boolean;
+  webhook_verify_token_configured: boolean;
+  webhook_verify_token_hint: string | null;
+  platform_verify_token_configured: boolean;
+  webhook_url: string;
+  tenant_webhook_url: string;
+  last_inbound_at: number | null;
+  last_outbound_at: number | null;
+}
+
+export interface ChannelTestResult {
+  ok: boolean;
+  phone?: {
+    display_phone_number: string | null;
+    verified_name: string | null;
+    quality_rating: string | null;
+  };
+  waba?: { name?: string | null; account_review_status?: string | null; error?: string } | null;
+}
+
+export interface UserSessionInfo {
+  id: string;
+  created_at: number;
+  last_seen_at: number | null;
+  expires_at: number;
+  ip: string | null;
+  user_agent: string | null;
+  current: boolean;
+}
+
+export interface TwoFactorStatus {
+  enabled: boolean;
+  recovery_codes_remaining: number;
+}
+
 export type BookingStatus = "confirmed" | "cancelled";
 
 export interface Booking {

@@ -9,6 +9,8 @@ import { deliver, textPayload, templatePayload } from './whatsapp.js';
 import { getContact, windowOpen } from './contacts.js';
 import { formatInZone } from './time.js';
 import { categoryForJob, recordMessageCost } from './costs.js';
+import { decryptSecret } from './secrets.js';
+import { runMaintenance } from './maintenance.js';
 
 const MAX_ATTEMPTS = Number(process.env.OUTBOX_MAX_ATTEMPTS) || 6;
 const REMINDER_LOOKAHEAD_MS = 24 * 3600 * 1000;
@@ -118,9 +120,14 @@ export async function processJob(job) {
     payload = textPayload(job.to_phone, job.payload);
   }
 
+  // Tenant tokens are encrypted at rest. If a tenant has a token row but it
+  // cannot be decrypted (wrong key / tampered), fail closed: never silently
+  // fall back to the platform token for a tenant that configured its own.
+  const tenantToken = business.wa_token ? decryptSecret(business.wa_token) : null;
+  const token = business.wa_token ? tenantToken : config.waToken;
   const result = await deliver({
     phoneNumberId: business.phone_number_id,
-    token: business.wa_token || config.waToken,
+    token,
     payload,
   });
 
@@ -289,7 +296,13 @@ function housekeeping(now) {
   pruneWebhookEvents();
   pruneOutbox();
   db.prepare('delete from sessions where updated < ?').run(now - 7 * 24 * 3600 * 1000);
-  db.prepare("delete from contacts where last_inbound_at is null and created_at < ?").run(now - 30 * 24 * 3600 * 1000);
+  // Never delete contacts automatically: imported/opted-in contacts may never
+  // have messaged the bot (last_inbound_at is null) and are still valid audience.
+  try {
+    runMaintenance({ now });
+  } catch (err) {
+    logger.error('maintenance prune failed', err);
+  }
 }
 
 let timer = null;

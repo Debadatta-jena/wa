@@ -4,11 +4,14 @@ import { CalendarFeed } from "@/components/calendar-feed";
 import { ChatLink } from "@/components/chat-link";
 import { DeleteBusinessButton } from "@/components/delete-business-button";
 import { PageHeader } from "@/components/page-header";
+import { SessionsCard } from "@/components/sessions-card";
 import { SettingsForm } from "@/components/settings-form";
+import { TwoFactorCard } from "@/components/two-factor-card";
 import { Alert } from "@/components/ui/alert";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { apiGet } from "@/lib/api";
 import { businessTimezone, getCalendarLink, getPrimaryBusiness, parseServices } from "@/lib/data";
-import type { Business } from "@/lib/types";
+import type { Business, TwoFactorStatus, UserSessionInfo } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
 
@@ -34,7 +37,16 @@ export default async function SettingsPage() {
 
   const tz = businessTimezone(business);
   const services = parseServices(business);
-  const calendar = await getCalendarLink(business.id);
+  const [calendar, sessionsResult, twoFactorResult] = await Promise.all([
+    getCalendarLink(business.id),
+    apiGet<UserSessionInfo[]>("/auth/sessions"),
+    apiGet<TwoFactorStatus>("/auth/2fa/status"),
+  ]);
+  const sessions = sessionsResult.ok && Array.isArray(sessionsResult.data) ? sessionsResult.data : [];
+  const twoFactor: TwoFactorStatus =
+    twoFactorResult.ok && twoFactorResult.data
+      ? twoFactorResult.data
+      : { enabled: false, recovery_codes_remaining: 0 };
   // Credentials never need to reach the browser; keep the RSC payload minimal.
   const formBusiness: Business = { ...business, phone_number_id: "", wa_token: null };
 
@@ -112,6 +124,30 @@ export default async function SettingsPage() {
           <ChatLink path={business.slug ? `/chat/${business.slug}` : "/chat"} />
         </CardContent>
       </Card>
+
+      {business.role === "owner" ? (
+        <Card className="mt-6">
+          <CardHeader>
+            <CardTitle>WhatsApp channel</CardTitle>
+            <CardDescription>
+              Connect this business&apos;s own Meta WhatsApp Cloud API credentials, webhook and app
+              subscription.
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            <a
+              href="/channels"
+              className="inline-flex h-8 items-center rounded-md border px-3 text-sm font-medium hover:bg-accent"
+            >
+              Open WhatsApp channel settings
+            </a>
+          </CardContent>
+        </Card>
+      ) : null}
+
+      <TwoFactorCard status={twoFactor} />
+
+      <SessionsCard sessions={sessions} />
 
       {business.role === "owner" ? (
         <Card className="mt-6">

@@ -36,6 +36,28 @@ export function validateBusinessInput(input = {}, options = {}) {
     }
   }
 
+  // Per-tenant Meta app secret (used to verify that tenant's webhook signatures).
+  if (has('app_secret')) {
+    if (input.app_secret === null || input.app_secret === '') value.app_secret = null;
+    else {
+      const secret = String(input.app_secret).trim();
+      if (secret.length > 512) errors.push('app_secret is too long');
+      else value.app_secret = secret || null;
+    }
+  }
+
+  // Per-tenant webhook verify token. When unset the platform VERIFY_TOKEN is used.
+  if (has('webhook_verify_token')) {
+    if (input.webhook_verify_token === null || input.webhook_verify_token === '') {
+      value.webhook_verify_token = null;
+    } else {
+      const token = String(input.webhook_verify_token).trim();
+      if (token.length > 256) errors.push('webhook_verify_token is too long');
+      else if (!/^[\x21-\x7e]+$/.test(token)) errors.push('webhook_verify_token must contain printable ASCII without spaces');
+      else value.webhook_verify_token = token;
+    }
+  }
+
   if (!partial || has('info')) {
     const info = typeof input.info === 'string' ? input.info.trim() : '';
     if (info.length > 5000) errors.push('info must be 5000 characters or fewer');

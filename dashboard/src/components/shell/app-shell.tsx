@@ -44,6 +44,7 @@ const NAV_ITEMS: NavItem[] = [
   { href: "/usage", label: "Usage & costs", icon: MegaphoneIcon, ownerOnly: true },
   { href: "/billing", label: "Billing", icon: MegaphoneIcon, ownerOnly: true },
   { href: "/audit", label: "Audit log", icon: OutboxIcon, ownerOnly: true },
+  { href: "/channels", label: "WhatsApp channel", icon: ChatIcon, ownerOnly: true },
   { href: "/settings", label: "Settings", icon: SettingsIcon },
 ];
 

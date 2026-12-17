@@ -1,5 +1,12 @@
-import db from './db.js';
-import { uniqueSlug } from './slug.js';
+// Demo seed is a development/onboarding tool. Never let it create a demo tenant
+// in a production database by accident.
+if (process.env.NODE_ENV === 'production' && process.env.ALLOW_DEMO_SEED !== 'true') {
+  console.error('Refusing to seed demo data in production (set ALLOW_DEMO_SEED=true only for an intentional demo environment).');
+  process.exit(1);
+}
+
+const { default: db } = await import('./db.js');
+const { uniqueSlug } = await import('./slug.js');
 
 // Idempotent demo tenant for /simulate and local testing: remove the old demo
 // data first so re-seeding leaves no orphaned bookings/messages behind.

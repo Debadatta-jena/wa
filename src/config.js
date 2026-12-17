@@ -1,5 +1,6 @@
 // Central config + fail-fast secret checks.
 // Nothing here should contain side effects at import time (tests import this file).
+import { isValidEncryptionKey } from './secrets.js';
 
 const PLACEHOLDER = /^(change-me|change-me-too|changeme|changethis|test|password|secret|todo)$/i;
 
@@ -32,6 +33,17 @@ export function checkEnv(env = {}) {
 
   if (!env.WA_TOKEN) warnings.push('WA_TOKEN is not set - the bot will run in demo mode (replies are only logged)');
 
+  // Tenant WhatsApp tokens / app secrets are encrypted at rest with this key.
+  if (isProd) {
+    if (!env.DATA_ENCRYPTION_KEY) {
+      errors.push('DATA_ENCRYPTION_KEY is required in production to encrypt tenant WhatsApp secrets');
+    } else if (!isValidEncryptionKey(env.DATA_ENCRYPTION_KEY)) {
+      errors.push('DATA_ENCRYPTION_KEY must be 32 bytes (64 hex characters or base64)');
+    }
+  } else if (!env.DATA_ENCRYPTION_KEY) {
+    warnings.push('DATA_ENCRYPTION_KEY is not set - using the development fallback key (do not use in production)');
+  }
+
   return { errors, warnings };
 }
 
@@ -48,6 +60,8 @@ export const config = Object.freeze({
   stripeSecretKey: process.env.STRIPE_SECRET_KEY || '',
   stripeWebhookSecret: process.env.STRIPE_WEBHOOK_SECRET || '',
   stripePriceId: process.env.STRIPE_PRICE_ID || '',
+  stripeApiBase: (process.env.STRIPE_API_BASE || 'https://api.stripe.com').replace(/\/+$/, ''),
+  mfaIssuer: process.env.MFA_ISSUER || 'WhatsApp Booking Bot',
 });
 
 /** Call once from the server entrypoint. Throws in production on bad config. */
