@@ -12,14 +12,14 @@ export function slugify(value) {
   return base || 'business';
 }
 
-/** Return a slug that is not used by any other business row. */
-export function uniqueSlug(db, name, excludeId = null, extraSuffix = '') {
+/** Return a slug that is not used by any other business row (async data layer). */
+export async function uniqueSlug(db, name, excludeId = null, extraSuffix = '') {
   const root = slugify(`${name ?? ''}${extraSuffix ? ` ${extraSuffix}` : ''}`);
   const taken = db.prepare('select 1 from businesses where slug=? and id<>? limit 1');
-  if (!taken.get(root, excludeId ?? -1)) return root;
+  if (!(await taken.get(root, excludeId ?? -1))) return root;
   for (let i = 2; i < 500; i += 1) {
     const candidate = `${root}-${i}`;
-    if (!taken.get(candidate, excludeId ?? -1)) return candidate;
+    if (!(await taken.get(candidate, excludeId ?? -1))) return candidate;
   }
   return `${root}-${Date.now().toString(36)}`;
 }

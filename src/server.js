@@ -1,6 +1,8 @@
 import express from 'express';
 import crypto from 'node:crypto';
 import db from './db.js';
+// Ported modules use the async data layer (SQLite in dev/tests, Postgres in production).
+import adb from './db-async.js';
 import { answer, handle, svcs } from './bot.js';
 import { serial } from './queue.js';
 import { config, assertConfig } from './config.js';
@@ -713,6 +715,10 @@ app.post('/auth/signup', wrap(async (req, res) => {
 
   const passwordHash = await hashPassword(req.body.password);
   const now = Date.now();
+  // The slug lookup reads through the async data layer, so it happens before
+  // the synchronous insert transaction.
+  const businessName = (typeof req.body?.business_name === 'string' && req.body.business_name.trim()) || `${name || email.split('@')[0]}'s business`;
+  const slug = await uniqueSlug(adb, businessName);
   let businessId;
   try {
     const tx = db.transaction(() => {
@@ -720,8 +726,6 @@ app.post('/auth/signup', wrap(async (req, res) => {
         .prepare('insert into users(email, password_hash, name, created_at) values(?,?,?,?)')
         .run(email, passwordHash, name || null, now);
       const userId = Number(user.lastInsertRowid);
-      const businessName = (typeof req.body?.business_name === 'string' && req.body.business_name.trim()) || `${name || email.split('@')[0]}'s business`;
-      const slug = uniqueSlug(db, businessName);
       const biz = db
         .prepare(
           "insert into businesses(name, phone_number_id, info, services, open_hour, close_hour, slot_minutes, days, currency, slug, created_at, plan, trial_ends_at) values(?,?,?,?,?,?,?,?,?,?,?,'trial',?)",
@@ -1684,13 +1688,13 @@ app.get('/admin/businesses/:id/calendar', authenticate, businessAccess, (req, re
   });
 });
 
-app.post('/admin/businesses', authenticate, (req, res) => {
+app.post('/admin/businesses', authenticate, wrap(async (req, res) => {
   const { errors, value } = validateBusinessInput(req.body ?? {});
   if (errors.length) return res.status(400).json({ error: 'validation failed', details: errors });
 
   try {
     const now = Date.now();
-    const slug = uniqueSlug(db, value.name);
+    const slug = await uniqueSlug(adb, value.name);
     const waTokenEnc = encryptOrNull(value.wa_token);
     const appSecretEnc = encryptOrNull(value.app_secret);
     const verifyTokenEnc = encryptOrNull(value.webhook_verify_token);
@@ -1740,7 +1744,7 @@ app.post('/admin/businesses', authenticate, (req, res) => {
     if (err.code === 'SQLITE_CONSTRAINT_UNIQUE') return res.status(409).json({ error: 'phone_number_id already exists' });
     throw err;
   }
-});
+}));
 
 app.patch('/admin/businesses/:id', authenticate, businessAccess, requireOwner, (req, res) => {
   const id = parseId(req.params.id);

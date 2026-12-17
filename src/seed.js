@@ -65,7 +65,7 @@ const result = db
     'Asia/Kolkata',
     null,
     'USD',
-    uniqueSlug(db, 'Glow Studio'),
+    await uniqueSlug(db, 'Glow Studio'),
     Date.now(),
     'free',
     null,
