@@ -26,8 +26,6 @@ interface NavItem {
   label: string;
   icon: React.ComponentType<React.SVGProps<SVGSVGElement>>;
   ownerOnly?: boolean;
-  /** SaaS operator pages, gated by PLATFORM_ADMIN_EMAILS, not by tenant role. */
-  platformOnly?: boolean;
 }
 
 const NAV_ITEMS: NavItem[] = [
@@ -47,7 +45,6 @@ const NAV_ITEMS: NavItem[] = [
   { href: "/billing", label: "Billing", icon: MegaphoneIcon, ownerOnly: true },
   { href: "/audit", label: "Audit log", icon: OutboxIcon, ownerOnly: true },
   { href: "/settings", label: "Settings", icon: SettingsIcon },
-  { href: "/platform", label: "Platform", icon: OverviewIcon, platformOnly: true },
 ];
 
 function isActive(pathname: string, href: string): boolean {
@@ -55,22 +52,12 @@ function isActive(pathname: string, href: string): boolean {
   return pathname === href || pathname.startsWith(`${href}/`);
 }
 
-function NavLinks({
-  role,
-  platformAdmin,
-  onNavigate,
-}: {
-  role: string | null;
-  platformAdmin: boolean;
-  onNavigate?: () => void;
-}) {
+function NavLinks({ role, onNavigate }: { role: string | null; onNavigate?: () => void }) {
   const pathname = usePathname();
   const owner = role === "owner";
   return (
     <nav aria-label="Main" className="space-y-1">
-      {NAV_ITEMS.filter(
-        (item) => (!item.ownerOnly || owner) && (!item.platformOnly || platformAdmin),
-      ).map((item) => {
+      {NAV_ITEMS.filter((item) => !item.ownerOnly || owner).map((item) => {
         const active = isActive(pathname, item.href);
         const Icon = item.icon;
         return (
@@ -103,7 +90,6 @@ interface AppShellProps {
   businesses: Array<{ id: number; name: string }>;
   currentBusinessId: number | null;
   role: string | null;
-  platformAdmin: boolean;
   userEmail: string;
   chatPath: string;
   children: React.ReactNode;
@@ -116,7 +102,6 @@ export function AppShell({
   businesses,
   currentBusinessId,
   role,
-  platformAdmin,
   userEmail,
   chatPath,
   children,
@@ -167,7 +152,7 @@ export function AppShell({
           </div>
         </div>
         <div className="flex-1 overflow-y-auto p-3">
-          <NavLinks role={role} platformAdmin={platformAdmin} />
+          <NavLinks role={role} />
           <div className="mt-4 border-t border-sidebar-border/60 pt-3">
             <p className="px-3 pb-1.5 text-[10.5px] font-semibold uppercase tracking-[0.08em] text-muted-foreground/70">
               Customer facing
@@ -245,7 +230,7 @@ export function AppShell({
 
         {mobileOpen ? (
           <div id="mobile-nav" className="border-b bg-sidebar p-3 md:hidden">
-            <NavLinks role={role} platformAdmin={platformAdmin} onNavigate={() => setMobileOpen(false)} />
+            <NavLinks role={role} onNavigate={() => setMobileOpen(false)} />
             <form action="/logout" method="post" className="mt-3 border-t pt-3">
               <Button type="submit" variant="outline" size="sm" className="w-full">
                 Sign out

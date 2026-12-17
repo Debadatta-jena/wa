@@ -190,6 +190,16 @@ export function formatMoney(
   }
 }
 
+/**
+ * Format Meta cost micros (1 USD = 1,000,000 micros) as an estimated USD
+ * amount. Sub-cent values keep four decimals so they are not hidden as $0.00.
+ */
+export function formatUsdMicros(micros: number | null | undefined): string {
+  const value = (Number.isFinite(micros) ? (micros as number) : 0) / 1_000_000;
+  if (value === 0) return "$0.00";
+  return value < 0.01 ? `$${value.toFixed(4)}` : `$${value.toFixed(2)}`;
+}
+
 /** Compact money for chart axes/cards: `1.2k` style above 999. */
 export function formatMoneyCompact(
   cents: number | null | undefined,

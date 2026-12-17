@@ -454,7 +454,7 @@ export interface BroadcastRecipient {
 }
 
 // ---------------------------------------------------------------------------
-// SaaS operator (platform) overview
+// SaaS operator (platform) console
 // ---------------------------------------------------------------------------
 
 export interface PlatformBusiness {
@@ -464,13 +464,32 @@ export interface PlatformBusiness {
   phone_number_id?: string | null;
   plan?: string | null;
   subscription_status?: string | null;
+  trial_ends_at?: number | null;
   currency?: string | null;
+  timezone?: string | null;
   created_at: number;
   members: number;
+  owners: number;
   bookings: number;
+  bookings_confirmed: number;
+  bookings_cancelled: number;
+  bookings_upcoming: number;
   revenue_cents: number;
   contacts: number;
+  contacts_opted_out: number;
   messages: number;
+  messages_in: number;
+  messages_out: number;
+  messages_out_bot: number;
+  messages_out_human: number;
+  broadcasts: number;
+  outbox_pending: number;
+  outbox_dead: number;
+  conversations_open: number;
+  conversations_pending: number;
+  conversations_resolved: number;
+  cost_micros: number;
+  last_message_at: number | null;
 }
 
 export interface PlatformUserMembership {
@@ -484,6 +503,7 @@ export interface PlatformUser {
   email: string;
   name?: string | null;
   created_at: number;
+  disabled_at?: number | null;
   memberships: PlatformUserMembership[];
 }
 
@@ -496,10 +516,140 @@ export interface PlatformOverview {
     revenue_cents: number;
     contacts: number;
     messages: number;
+    messages_in: number;
+    messages_out: number;
+    cost_micros: number;
     outbox_pending: number;
     outbox_dead: number;
   };
   plan_counts: Array<{ plan: string; count: number }>;
   businesses: PlatformBusiness[];
   users: PlatformUser[];
+  service: { whatsapp_configured: boolean; webhook_signature_verified: boolean };
+}
+
+export interface PlatformAccount extends PlatformUser {
+  active_sessions: number;
+  last_seen_at: number | null;
+}
+
+export interface PlatformAccounts {
+  generated_at: number;
+  accounts: PlatformAccount[];
+}
+
+export interface PlatformEntitlement {
+  active: boolean;
+  reason: string;
+  trial_days_left?: number;
+}
+
+export interface PlatformBillingTenant {
+  id: number;
+  name: string;
+  slug?: string | null;
+  plan?: string | null;
+  subscription_status?: string | null;
+  trial_ends_at?: number | null;
+  currency?: string | null;
+  stripe_customer_linked: boolean;
+  stripe_subscription_linked: boolean;
+  entitlement: PlatformEntitlement;
+}
+
+export interface PlatformBillingEvent {
+  id?: number;
+  business_id?: number | null;
+  business_name?: string | null;
+  type: string;
+  object_id?: string | null;
+  amount_cents?: number | null;
+  currency?: string | null;
+  status?: string | null;
+  created_at: number;
+}
+
+export interface PlatformBilling {
+  generated_at: number;
+  stripe_configured: boolean;
+  plan_counts: Array<{ plan: string; count: number }>;
+  status_counts: Array<{ status: string; count: number }>;
+  trial_ending_soon: number;
+  invoice_totals: Array<{ currency: string; paid_cents: number; failed_cents: number; events: number }>;
+  tenants: PlatformBillingTenant[];
+  events: PlatformBillingEvent[];
+  note: string;
+}
+
+export interface PlatformUsageCategory {
+  category: string;
+  messages: number;
+  cost_micros: number;
+  rate_usd: number;
+}
+
+export interface PlatformTenantDetail {
+  generated_at: number;
+  window: { from: number; to: number };
+  business: {
+    id: number;
+    name: string;
+    slug?: string | null;
+    phone_number_id?: string | null;
+    plan?: string | null;
+    subscription_status?: string | null;
+    trial_ends_at?: number | null;
+    currency?: string | null;
+    timezone?: string | null;
+    created_at: number;
+  };
+  team: Array<{
+    user_id: number;
+    role: string;
+    email: string;
+    name?: string | null;
+    disabled_at?: number | null;
+  }>;
+  assets: { templates: number; knowledge_entries: number; flows: number; canned_responses: number };
+  activity: {
+    messages_in: number;
+    messages_out: number;
+    messages_out_bot: number;
+    messages_out_human: number;
+    daily: Array<{ day: string; inbound: number; outbound: number }>;
+    outbox_window: Record<string, number>;
+    outbox_backlog: Record<string, number>;
+    bookings_window: { total: number; confirmed: number; revenue_cents: number };
+    bookings_all_time: { total: number; confirmed: number; revenue_cents: number };
+    contacts: { total: number; opted_out: number };
+    broadcasts: {
+      total: number;
+      recipients_sent: number;
+      recipients_failed: number;
+      recipients_skipped: number;
+      recipients_queued: number;
+    };
+    conversations: { open: number; pending: number; resolved: number };
+  };
+  usage: {
+    from: number;
+    to: number;
+    currency: string;
+    rates: Record<string, number>;
+    rates_configured: boolean;
+    categories: PlatformUsageCategory[];
+    total_messages: number;
+    total_cost_micros: number;
+    total_cost_usd: number;
+    note: string;
+  };
+  billing: {
+    plan: string;
+    subscription_status: string | null;
+    trial_ends_at: number | null;
+    entitlement: PlatformEntitlement;
+    stripe_customer_linked: boolean;
+    stripe_subscription_linked: boolean;
+    events: PlatformBillingEvent[];
+  };
 }

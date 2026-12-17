@@ -1,6 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
 
-import { SESSION_COOKIE, verifySession } from "@/lib/session";
+import { OPS_COOKIE, SESSION_COOKIE, verifySession } from "@/lib/session";
 
 /**
  * Public paths: the customer chat, the auth pages and the endpoints they call.
@@ -20,6 +20,26 @@ const PUBLIC_PREFIXES = [
 
 export async function middleware(request: NextRequest) {
   const { pathname, search } = request.nextUrl;
+
+  // The operator console is a separate product with its own cookie and login;
+  // a tenant session must never satisfy it (and vice versa).
+  if (pathname === "/ops" || pathname.startsWith("/ops/")) {
+    if (pathname === "/ops/login" || pathname.startsWith("/ops/login/")) {
+      return NextResponse.next();
+    }
+    let opsSession = null;
+    try {
+      opsSession = await verifySession(request.cookies.get(OPS_COOKIE)?.value);
+    } catch {
+      opsSession = null;
+    }
+    if (!opsSession) {
+      const loginUrl = new URL("/ops/login", request.url);
+      loginUrl.searchParams.set("next", `${pathname}${search}`);
+      return NextResponse.redirect(loginUrl);
+    }
+    return NextResponse.next();
+  }
 
   if (PUBLIC_PREFIXES.some((prefix) => pathname.startsWith(prefix))) {
     return NextResponse.next();

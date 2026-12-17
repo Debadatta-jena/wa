@@ -64,6 +64,41 @@ export function entitlement(business, now = Date.now()) {
   return { active: false, reason: status || 'trial_expired' };
 }
 
+/** Stripe events we persist for the platform console's billing history. */
+const BILLING_EVENT_TYPES = new Set([
+  'checkout.session.completed',
+  'customer.subscription.created',
+  'customer.subscription.updated',
+  'customer.subscription.deleted',
+  'invoice.paid',
+  'invoice.payment_failed',
+]);
+
+/**
+ * Persist one handled Stripe event. Idempotent by Stripe event id, so a retried
+ * webhook cannot double count an invoice. Amounts come from Stripe itself; we
+ * never invent prices.
+ */
+function recordBillingEvent(db, event, businessId) {
+  const type = String(event?.type ?? '');
+  if (!BILLING_EVENT_TYPES.has(type)) return;
+  const object = event?.data?.object ?? {};
+  const amount = Number(object.amount_paid ?? object.amount_due ?? object.amount_total);
+  db.prepare(
+    `insert or ignore into billing_events(business_id,stripe_event_id,type,object_id,amount_cents,currency,status,created_at)
+     values(?,?,?,?,?,?,?,?)`,
+  ).run(
+    businessId ?? null,
+    event.id ? String(event.id) : null,
+    type,
+    object.id ? String(object.id) : object.subscription ? String(object.subscription) : null,
+    Number.isFinite(amount) ? Math.round(amount) : null,
+    typeof object.currency === 'string' ? object.currency.toUpperCase() : null,
+    typeof object.status === 'string' ? object.status : null,
+    Date.now(),
+  );
+}
+
 /**
  * Apply a Stripe event to the database. Unknown events are ignored (Stripe
  * retries on non-2xx, so only signature failures should ever 4xx).
@@ -71,7 +106,6 @@ export function entitlement(business, now = Date.now()) {
 export function applyStripeEvent(db, event) {
   const type = String(event?.type ?? '');
   const object = event?.data?.object ?? {};
-  const now = Date.now();
 
   const byBusiness = (id) => (id ? db.prepare('select id from businesses where id=?').get(Number(id)) : null);
   const bySubscription = (sub) =>
@@ -87,41 +121,52 @@ export function applyStripeEvent(db, event) {
       .run(...keys.map((k) => fields[k]), id).changes;
   };
 
+  let id = null;
+  let fields = {};
+
   switch (type) {
     case 'checkout.session.completed': {
-      const id = byBusiness(object.metadata?.business_id)?.id ?? byCustomer(object.customer)?.id;
-      const plan = PLANS.includes(object.metadata?.plan) ? object.metadata.plan : 'pro';
-      return update(id, {
-        plan,
+      id = byBusiness(object.metadata?.business_id)?.id ?? byCustomer(object.customer)?.id ?? null;
+      fields = {
+        plan: PLANS.includes(object.metadata?.plan) ? object.metadata.plan : 'pro',
         subscription_status: 'active',
         stripe_customer_id: object.customer ?? undefined,
         stripe_subscription_id: object.subscription ?? undefined,
-      });
+      };
+      break;
     }
     case 'customer.subscription.created':
     case 'customer.subscription.updated': {
-      const id = bySubscription(object.id)?.id ?? byCustomer(object.customer)?.id ?? byBusiness(object.metadata?.business_id)?.id;
+      id = bySubscription(object.id)?.id ?? byCustomer(object.customer)?.id ?? byBusiness(object.metadata?.business_id)?.id ?? null;
       const status = SUBSCRIPTION_STATUSES.includes(object.status) ? object.status : 'active';
-      return update(id, {
+      fields = {
         plan: status === 'trialing' ? 'trial' : 'pro',
         subscription_status: status,
         stripe_customer_id: object.customer ?? undefined,
         stripe_subscription_id: object.id ?? undefined,
-      });
+      };
+      break;
     }
     case 'customer.subscription.deleted': {
-      const id = bySubscription(object.id)?.id ?? byCustomer(object.customer)?.id;
-      return update(id, { subscription_status: 'canceled', plan: 'free' });
+      id = bySubscription(object.id)?.id ?? byCustomer(object.customer)?.id ?? null;
+      fields = { subscription_status: 'canceled', plan: 'free' };
+      break;
     }
     case 'invoice.payment_failed': {
-      const id = bySubscription(object.subscription)?.id ?? byCustomer(object.customer)?.id;
-      return update(id, { subscription_status: 'past_due' });
+      id = bySubscription(object.subscription)?.id ?? byCustomer(object.customer)?.id ?? null;
+      fields = { subscription_status: 'past_due' };
+      break;
     }
     case 'invoice.paid': {
-      const id = bySubscription(object.subscription)?.id ?? byCustomer(object.customer)?.id;
-      return update(id, { subscription_status: 'active' });
+      id = bySubscription(object.subscription)?.id ?? byCustomer(object.customer)?.id ?? null;
+      fields = { subscription_status: 'active' };
+      break;
     }
     default:
       return 0;
   }
+
+  const changes = update(id, fields);
+  recordBillingEvent(db, event, id);
+  return changes;
 }

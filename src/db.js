@@ -222,6 +222,18 @@ create table if not exists message_costs(
   rate_micros integer not null,
   cost_micros integer not null,
   created_at integer not null);
+-- Billing history: one row per handled Stripe event (idempotent by event id),
+-- so the platform console can show invoices/payments without calling Stripe.
+create table if not exists billing_events(
+  id integer primary key,
+  business_id integer,
+  stripe_event_id text unique,
+  type text not null,
+  object_id text,
+  amount_cents integer,
+  currency text,
+  status text,
+  created_at integer not null);
 -- RAG knowledge base: curated Q&A answered without an LLM, with confidence
 -- threshold and human handoff when nothing matches.
 create table if not exists knowledge_entries(
@@ -347,6 +359,7 @@ create index if not exists idx_templates_business on message_templates(business_
 create index if not exists idx_templates_meta on message_templates(meta_template_id);
 create unique index if not exists idx_message_costs_outbox on message_costs(outbox_id) where outbox_id is not null;
 create index if not exists idx_message_costs_business on message_costs(business_id, created_at);
+create index if not exists idx_billing_events_business on billing_events(business_id, created_at);
 create index if not exists idx_knowledge_business on knowledge_entries(business_id, id);
 create index if not exists idx_flows_business on bot_flows(business_id, active, id);
 `);

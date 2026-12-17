@@ -68,6 +68,7 @@ import {
 import { clientIp, logAudit } from './audit.js';
 import { uniqueSlug } from './slug.js';
 import { applyStripeEvent, entitlement, verifyStripeSignature } from './billing.js';
+import { platformAccounts, platformBilling, platformOverview, tenantDetail } from './platform.js';
 import { sendMail } from './mail.js';
 import { isSegment, segmentCounts, segmentPhones } from './segments.js';
 import { notifyWaitlist } from './waitlist.js';
@@ -1068,71 +1069,68 @@ app.get('/admin/businesses', authenticate, (req, res) => {
 });
 
 // ---------------------------------------------------------------------------
-// Platform operator overview: the SaaS owner's dashboard (admin key only).
-// Every tenant and user with aggregates, never WhatsApp credentials.
+// Platform operator API: the SaaS owner's console (admin key only). Every
+// tenant and account with aggregates, never WhatsApp credentials.
 // ---------------------------------------------------------------------------
+const requirePlatformAdmin = (req, res) => {
+  if (req.auth.kind !== 'admin') {
+    res.status(403).json({ error: 'platform admin key required' });
+    return false;
+  }
+  return true;
+};
+
+/** Optional ?from=&to= (epoch ms) or ?days= window, rejecting non-numeric input. */
+function windowQuery(req, res) {
+  const { from, to, days } = req.query;
+  for (const value of [from, to]) {
+    if (value !== undefined && value !== '' && !Number.isFinite(Number(value))) {
+      res.status(400).json({ error: 'from and to must be epoch milliseconds' });
+      return null;
+    }
+  }
+  if (days !== undefined && days !== '' && (!Number.isFinite(Number(days)) || Number(days) < 1 || Number(days) > 365)) {
+    res.status(400).json({ error: 'days must be a number between 1 and 365' });
+    return null;
+  }
+  return { from, to, days };
+}
+
 app.get('/admin/platform/overview', authenticate, (req, res) => {
-  if (req.auth.kind !== 'admin') return res.status(403).json({ error: 'platform admin key required' });
-
-  const businesses = db
-    .prepare(
-      `select b.id, b.name, b.slug, b.phone_number_id, b.plan, b.subscription_status,
-              b.currency, b.created_at,
-         (select count(*) from memberships m where m.business_id=b.id) as members,
-         (select count(*) from bookings k where k.business_id=b.id) as bookings,
-         (select coalesce(sum(k.price_cents),0) from bookings k
-           where k.business_id=b.id and k.status='confirmed') as revenue_cents,
-         (select count(*) from contacts c where c.business_id=b.id) as contacts,
-         (select count(*) from messages g where g.business_id=b.id) as messages
-       from businesses b order by b.id`,
-    )
-    .all();
-
-  const memberships = db
-    .prepare(
-      `select m.user_id, m.business_id, m.role, b.name as business_name
-       from memberships m join businesses b on b.id=m.business_id`,
-    )
-    .all();
-  const users = db
-    .prepare('select id, email, name, created_at from users order by id')
-    .all()
-    .map((user) => ({
-      ...user,
-      memberships: memberships
-        .filter((member) => member.user_id === user.id)
-        .map(({ business_id, business_name, role }) => ({ business_id, business_name, role })),
-    }));
-
-  const outbox = Object.fromEntries(
-    db
-      .prepare('select status, count(*) as c from outbox group by status')
-      .all()
-      .map((row) => [row.status, Number(row.c) || 0]),
+  if (!requirePlatformAdmin(req, res)) return;
+  return res.json(
+    platformOverview({
+      whatsappConfigured: Boolean(config.waToken),
+      webhookSignatureVerified: Boolean(config.appSecret),
+    }),
   );
-  const planCounts = db
-    .prepare(
-      "select coalesce(plan,'free') as plan, count(*) as count from businesses group by coalesce(plan,'free') order by count desc, plan",
-    )
-    .all();
-  const sum = (key) => businesses.reduce((total, row) => total + Number(row[key] || 0), 0);
+});
 
-  return res.json({
-    generated_at: Date.now(),
-    totals: {
-      businesses: businesses.length,
-      users: users.length,
-      bookings: sum('bookings'),
-      revenue_cents: sum('revenue_cents'),
-      contacts: sum('contacts'),
-      messages: sum('messages'),
-      outbox_pending: outbox.pending ?? 0,
-      outbox_dead: outbox.dead ?? 0,
-    },
-    plan_counts: planCounts,
-    businesses,
-    users,
-  });
+app.get('/admin/platform/accounts', authenticate, (req, res) => {
+  if (!requirePlatformAdmin(req, res)) return;
+  return res.json(platformAccounts());
+});
+
+app.get('/admin/platform/billing', authenticate, (req, res) => {
+  if (!requirePlatformAdmin(req, res)) return;
+  const limit = Number(req.query.limit);
+  return res.json(
+    platformBilling({
+      limit: Number.isFinite(limit) ? limit : 100,
+      stripeConfigured: Boolean(config.stripeSecretKey && config.stripePriceId),
+    }),
+  );
+});
+
+app.get('/admin/platform/tenants/:id', authenticate, (req, res) => {
+  if (!requirePlatformAdmin(req, res)) return;
+  const id = parseId(req.params.id);
+  if (!id) return res.status(400).json({ error: 'invalid business id' });
+  const window = windowQuery(req, res);
+  if (!window) return;
+  const detail = tenantDetail(id, window);
+  if (!detail) return res.status(404).json({ error: 'not found' });
+  return res.json(detail);
 });
 
 app.get('/admin/businesses/:id', authenticate, businessAccess, (req, res) => {

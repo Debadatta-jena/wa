@@ -83,23 +83,6 @@ export async function requireSession(): Promise<DashboardSession> {
   return session;
 }
 
-/**
- * SaaS operator access for the platform dashboard. Deliberately separate from
- * tenant roles: being an owner of one business grants nothing across tenants.
- * Configured with PLATFORM_ADMIN_EMAILS (comma separated) on the dashboard.
- */
-export function platformAdminEmails(): string[] {
-  return String(process.env.PLATFORM_ADMIN_EMAILS ?? "")
-    .split(",")
-    .map((email) => email.trim().toLowerCase())
-    .filter(Boolean);
-}
-
-export function isPlatformAdmin(session: DashboardSession | null): boolean {
-  if (!session?.user?.email) return false;
-  return platformAdminEmails().includes(session.user.email.toLowerCase());
-}
-
 export async function requireBusiness() {
   const session = await requireSession();
   const business = selectedBusiness(session, await readBusinessCookie());

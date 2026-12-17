@@ -114,6 +114,11 @@ Why this shape:
   `conversation_state.status='pending'` and adds an internal note. Usage is
   recorded per successful non-demo send in `message_costs` with rates from
   `META_RATE_*` environment variables. See ADR 0011.
+- The SaaS operator console is a separate surface, not a tenant role: `/ops` has its
+  own signed cookie scoped to `/ops`, an email allow-list (`PLATFORM_ADMIN_EMAILS`) and
+  read-only `/admin/platform/*` API endpoints that accept only the platform admin key.
+  `billing_events` stores deduplicated Stripe webhook events so invoice history is
+  visible without calling Stripe. See ADR 0012.
 
 ### Authorization matrix
 
@@ -233,3 +238,4 @@ Short ADRs live in [`docs/adr/`](adr/):
 - [0009](adr/0009-shared-team-inbox.md) - shared team inbox as workflow state beside message history
 - [0010](adr/0010-campaign-upgrades-and-template-studio.md) - CSV import, per-recipient variables, scheduling and template studio
 - [0011](adr/0011-deterministic-assistant-and-cost-tracking.md) - lexical RAG, keyword flows, handoff and configurable cost tracking
+- [0012](adr/0012-platform-operator-console.md) - standalone operator console, admin-key aggregation and stored billing events

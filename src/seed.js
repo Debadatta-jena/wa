@@ -24,6 +24,7 @@ if (existing) {
   db.prepare('delete from canned_responses where business_id=?').run(existing.id);
   db.prepare('delete from message_templates where business_id=?').run(existing.id);
   db.prepare('delete from message_costs where business_id=?').run(existing.id);
+db.prepare('delete from billing_events where business_id=?').run(existing.id);
   db.prepare('delete from knowledge_entries where business_id=?').run(existing.id);
   db.prepare('delete from bot_flows where business_id=?').run(existing.id);
   db.prepare('delete from contact_tags where business_id=?').run(existing.id);

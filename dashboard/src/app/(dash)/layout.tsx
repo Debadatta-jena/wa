@@ -1,7 +1,7 @@
 import type { Metadata } from "next";
 
 import { AppShell } from "@/components/shell/app-shell";
-import { isPlatformAdmin, requireSession } from "@/lib/auth";
+import { requireSession } from "@/lib/auth";
 import { businessTimezone, getPrimaryBusiness } from "@/lib/data";
 
 export const dynamic = "force-dynamic";
@@ -32,7 +32,6 @@ export default async function DashboardLayout({ children }: { children: React.Re
       businesses={session.businesses}
       currentBusinessId={business?.id ?? null}
       role={typeof business?.role === "string" ? business.role : null}
-      platformAdmin={isPlatformAdmin(session)}
       userEmail={session.user.email}
       chatPath={business?.slug ? `/chat/${business.slug}` : "/chat"}
     >
