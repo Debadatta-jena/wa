@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import Link from "next/link";
 
 import { LoginForm } from "@/components/login-form";
+import { ThemeToggle } from "@/components/theme-toggle";
 import { Alert } from "@/components/ui/alert";
 
 export const dynamic = "force-dynamic";
@@ -25,6 +26,7 @@ export default async function LoginPage({ searchParams }: PageProps) {
 
   return (
     <main className="flex min-h-screen items-center justify-center px-4 py-10">
+      <ThemeToggle className="fixed right-4 top-4" />
       <div className="w-full max-w-sm space-y-6">
         <div className="space-y-2 text-center">
           <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-xl bg-emerald-600 text-xl">

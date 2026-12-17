@@ -6,6 +6,7 @@ import * as React from "react";
 
 import { selectBusinessAction } from "@/actions/session";
 import { HealthDot } from "@/components/health-dot";
+import { ThemeToggle } from "@/components/theme-toggle";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/cn";
 import {
@@ -221,6 +222,8 @@ export function AppShell({
           ) : null}
 
           <HealthDot />
+
+          <ThemeToggle />
 
           <form action="/logout" method="post" className="hidden sm:block">
             <Button type="submit" variant="outline" size="sm">

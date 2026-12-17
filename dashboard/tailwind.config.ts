@@ -1,9 +1,9 @@
 import type { Config } from "tailwindcss";
 
 const config: Config = {
-  // Colours come from CSS variables that already follow the OS colour scheme
-  // (see globals.css), so `dark:` utilities must follow the same media query.
-  darkMode: "media",
+  // The `dark` class on <html> is set before paint by public/theme.js (saved
+  // choice, else the OS preference) and toggled by the ThemeToggle component.
+  darkMode: "class",
   content: [
     "./src/pages/**/*.{js,ts,jsx,tsx,mdx}",
     "./src/components/**/*.{js,ts,jsx,tsx,mdx}",

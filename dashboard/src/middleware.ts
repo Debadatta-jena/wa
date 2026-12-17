@@ -40,8 +40,10 @@ const PUBLIC_PREFIXES = [
  */
 function contentSecurityPolicy(nonce: string | null): string {
   const isDev = process.env.NODE_ENV !== "production";
+  // No 'strict-dynamic': the pre-paint theme script is an external /theme.js
+  // and must stay allowed by 'self' on every page.
   const script = nonce
-    ? `'self' 'nonce-${nonce}' 'strict-dynamic'${isDev ? " 'unsafe-eval'" : ""}`
+    ? `'self' 'nonce-${nonce}'${isDev ? " 'unsafe-eval'" : ""}`
     : `'self' 'unsafe-inline'${isDev ? " 'unsafe-eval'" : ""}`;
   return [
     "default-src 'self'",

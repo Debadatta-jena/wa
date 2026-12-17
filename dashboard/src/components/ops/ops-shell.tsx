@@ -5,6 +5,7 @@ import { usePathname } from "next/navigation";
 import * as React from "react";
 
 import { opsLogoutAction } from "@/app/ops/login/actions";
+import { ThemeToggle } from "@/components/theme-toggle";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/cn";
 import {
@@ -99,6 +100,7 @@ export function OpsShell({ email, children }: OpsShellProps) {
           <p className="truncate px-3 text-[11px] text-slate-500" title={email}>
             {email}
           </p>
+          <ThemeToggle className="w-full justify-start border-slate-800 text-slate-400 hover:bg-slate-900 hover:text-slate-100" />
           <form action={opsLogoutAction}>
             <Button
               type="submit"
@@ -120,11 +122,14 @@ export function OpsShell({ email, children }: OpsShellProps) {
             </span>
             <span className="text-sm font-semibold">Platform console</span>
           </div>
-          <form action={opsLogoutAction}>
-            <Button type="submit" variant="ghost" size="sm" className="text-slate-300 hover:text-white">
-              Sign out
-            </Button>
-          </form>
+          <div className="flex items-center gap-1">
+            <ThemeToggle className="border-slate-800 text-slate-400 hover:bg-slate-900 hover:text-slate-100" />
+            <form action={opsLogoutAction}>
+              <Button type="submit" variant="ghost" size="sm" className="text-slate-300 hover:text-white">
+                Sign out
+              </Button>
+            </form>
+          </div>
           <div className="w-full overflow-x-auto pb-1">
             <div className="flex min-w-max gap-1">
               <NavLinks />

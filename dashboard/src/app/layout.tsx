@@ -13,8 +13,12 @@ export const metadata: Metadata = {
 
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
   return (
-    <html lang="en">
-      <body className="min-h-screen bg-background font-sans text-foreground">{children}</body>
+    <html lang="en" suppressHydrationWarning>
+      <body className="min-h-screen bg-background font-sans text-foreground">
+        {/* Classic blocking script: applies the saved theme before first paint. */}
+        <script src="/theme.js" />
+        {children}
+      </body>
     </html>
   );
 }
