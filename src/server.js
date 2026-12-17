@@ -5,7 +5,7 @@ import { answer, handle, svcs } from './bot.js';
 import { serial } from './queue.js';
 import { config, assertConfig } from './config.js';
 import { validateBusinessInput } from './validate.js';
-import { buildAnalytics, normalizeDays } from './analytics.js';
+import { createAnalyticsCache, normalizeDays } from './analytics.js';
 import { logger } from './logger.js';
 import { metrics, renderMetrics } from './metrics.js';
 import { enqueue } from './outbox.js';
@@ -2080,13 +2080,17 @@ app.get('/admin/businesses/:id/bookings/counts', authenticate, businessAccess, (
 });
 
 /** Dashboard KPI/overview: one call returns every number the owner needs. */
+// Analytics is an expensive aggregate; a short cached window keeps a dashboard
+// refresh cheap. Bookings lists are never cached.
+const analyticsCache = createAnalyticsCache();
+
 app.get('/admin/businesses/:id/analytics', authenticate, businessAccess, (req, res) => {
   const id = parseId(req.params.id);
   if (!id) return res.status(400).json({ error: 'invalid business id' });
   const business = db.prepare('select * from businesses where id=?').get(id);
   if (!business) return res.status(404).json({ error: 'not found' });
   const days = req.query.days === undefined ? undefined : normalizeDays(req.query.days);
-  return res.json(buildAnalytics(business, { days }));
+  return res.json(analyticsCache.get(business, { days }));
 });
 
 app.get('/admin/businesses/:id/messages', authenticate, businessAccess, (req, res) => {

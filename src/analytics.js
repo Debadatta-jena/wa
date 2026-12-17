@@ -52,6 +52,45 @@ export function normalizeDays(value) {
   return Math.min(parsed, MAX_DAYS);
 }
 
+/**
+ * Short TTL cache for the dashboard analytics endpoint. Measured at ~19 rps
+ * per API process for a small demo tenant (aggregates over bookings and
+ * messages), while owners only need a near-real-time view. The window is
+ * configurable (ANALYTICS_CACHE_MS, 0 disables) and is a deliberate
+ * eventual-consistency trade-off: a new booking can take up to that long to
+ * appear in the summary, never in Bookings itself.
+ */
+export function createAnalyticsCache({
+  ttlMs = Number(process.env.ANALYTICS_CACHE_MS ?? 60_000),
+  max = 5000,
+} = {}) {
+  const entries = new Map();
+  return {
+    get(business, { days = DEFAULT_DAYS, now = Date.now() } = {}) {
+      if (!(ttlMs > 0)) return buildAnalytics(business, { days, now });
+      const key = `${business.id}:${normalizeDays(days)}`;
+      const hit = entries.get(key);
+      if (hit && now - hit.at < ttlMs) return hit.value;
+
+      const value = buildAnalytics(business, { days, now });
+      entries.set(key, { at: now, value });
+      if (entries.size > max) {
+        for (const [entryKey, entry] of entries) {
+          if (now - entry.at >= ttlMs) entries.delete(entryKey);
+        }
+        while (entries.size > max) entries.delete(entries.keys().next().value);
+      }
+      return value;
+    },
+    clear() {
+      entries.clear();
+    },
+    get size() {
+      return entries.size;
+    },
+  };
+}
+
 export function buildAnalytics(business, { days = DEFAULT_DAYS, now = Date.now() } = {}) {
   const span = normalizeDays(days);
   const tz = business.timezone || undefined;

@@ -243,3 +243,24 @@ test('businesses accept a currency and per-service price', async () => {
   });
   assert.equal(badCurrency.status, 400, badCurrency.text);
 });
+
+test('the analytics cache reuses a result inside the window and rebuilds after it', async () => {
+  const { createAnalyticsCache } = await import('../src/analytics.js');
+  const business = db.prepare('select * from businesses limit 1').get();
+  assert.ok(business, 'a business exists from earlier tests');
+  const cache = createAnalyticsCache({ ttlMs: 60_000 });
+  const t = Date.now();
+
+  const first = cache.get(business, { days: 30, now: t });
+  const again = cache.get(business, { days: 30, now: t + 1_000 });
+  assert.equal(again, first, 'the same result is served inside the window');
+
+  const later = cache.get(business, { days: 30, now: t + 61_000 });
+  assert.notEqual(later, first, 'the entry is rebuilt after the TTL');
+  assert.equal(cache.size, 1);
+
+  cache.get(business, { days: 7, now: t });
+  assert.equal(cache.size, 2, 'each window has its own key');
+  cache.clear();
+  assert.equal(cache.size, 0);
+});
