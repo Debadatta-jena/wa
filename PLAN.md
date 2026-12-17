@@ -22,7 +22,7 @@ source of truth, and `.env.example` lists every supported setting.
   overrides in `/ops` and trial reminder emails (ADR 0015), and a public interactive
   chat demo at `/demo` for client showcases (same chat window, sample business,
   no data written).
-- **Verified locally**: 307/307 tests, smoke checks, dashboard typecheck and production
+- **Verified locally**: 313/313 tests, smoke checks, dashboard typecheck and production
   build, and a production-mode boot check (valid config serves while `/simulate` is 404 and
   `/metrics` requires the admin key; missing secrets exit before listening).
   CI runs the same checks on GitHub.

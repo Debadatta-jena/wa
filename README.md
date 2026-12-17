@@ -66,6 +66,7 @@ curl -s localhost:3000/admin/outbox -H "x-api-key: $ADMIN_KEY"
 | `WA_TOKEN` | optional (demo mode) | required for real sends |
 | `DATA_ENCRYPTION_KEY` | dev fallback (warned) | **required** - 32-byte AES-256-GCM key that encrypts tenant WhatsApp credentials at rest |
 | `DASHBOARD_SECRET` | dev fallback (warned) | **required** in the dashboard - signs the session cookie |
+| AI provider | optional (defaults to local Ollama) | `LLM_PROVIDER=ollama` or `openai` + `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL` - one owner-level model shared by all tenants; the key is never exposed to tenants |
 
 With invalid production config the process **exits instead of starting**.
 `/admin/*` returns `503` when `ADMIN_KEY` is not configured - it never silently opens up.
@@ -81,6 +82,9 @@ are never shed), `SQLITE_SYNCHRONOUS` (default `FULL` in production, `NORMAL` in
 `RESEND_API_KEY` + `MAIL_FROM` (recommended email provider) or `MAIL_CMD` (email command),
 `PUBLIC_APP_URL` (origin used in emailed links),
 `STRIPE_SECRET_KEY`, `STRIPE_PRICE_ID`, `STRIPE_WEBHOOK_SECRET` (optional billing),
+`LLM_PROVIDER` (`ollama` default, or `openai` for any OpenAI-compatible cloud API),
+`LLM_API_KEY`, `LLM_BASE_URL` (default `https://api.openai.com/v1`), `LLM_MODEL`,
+`LLM_TIMEOUT_MS` (owner-level AI; tenants never see the key),
 `RETENTION_WEBHOOK_EVENTS_DAYS` (7), `RETENTION_OUTBOX_DAYS` (30),
 `RETENTION_MESSAGES_DAYS` (365), `RETENTION_AUDIT_DAYS` (730),
 `RETENTION_CONVERSATION_NOTES_DAYS` (730) (set any to `0` to keep forever),
@@ -402,7 +406,10 @@ Accounts, public chat and billing:
   history. `GET /analytics` aggregates revenue, bookings, average ticket, customers, messages and
   campaign delivery server-side in the business timezone.
 - **LLM calls** have a 30s timeout, one retry, explicit `num_ctx`, and hand the conversation to a
-  human on failure instead of leaving the customer without an answer.
+  human on failure instead of leaving the customer without an answer. The SaaS owner picks the
+  model once for the whole platform: `LLM_PROVIDER=ollama` (local) or `LLM_PROVIDER=openai` with
+  `LLM_API_KEY`, `LLM_BASE_URL` and `LLM_MODEL` (any OpenAI-compatible cloud API). Tenants
+  cannot see or change the key or the model.
 
 ## 8. Backups, deployment & operations
 

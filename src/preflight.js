@@ -64,6 +64,20 @@ export function preflight(env = process.env) {
     warnings.push('STRIPE_SECRET_KEY is not set - checkout, the customer portal and plan upgrades are disabled');
   }
 
+  // LLM shared by all tenants (owner-level).
+  const llmProvider = String(env.LLM_PROVIDER ?? 'ollama').toLowerCase();
+  if (llmProvider === 'openai') {
+    if (!present(env, 'LLM_API_KEY') && !present(env, 'OPENAI_API_KEY')) {
+      (isProd ? errors : warnings).push(
+        'LLM_PROVIDER=openai requires LLM_API_KEY (or OPENAI_API_KEY) - without it the bot cannot answer with AI',
+      );
+    }
+    if (!present(env, 'LLM_MODEL')) notes.push('LLM_MODEL is unset - the cloud provider defaults to gpt-4o-mini');
+    if (!present(env, 'LLM_BASE_URL')) notes.push('LLM_BASE_URL is unset - defaults to https://api.openai.com/v1');
+  } else {
+    notes.push(`LLM provider: Ollama at ${env.OLLAMA_HOST || 'http://localhost:11434'} (local model, no cloud key needed)`);
+  }
+
   // Informational.
   if (!present(env, 'SALES_EMAIL')) notes.push('SALES_EMAIL is optional; /pricing has no "Talk to us" link without it');
   if (!present(env, 'TZ')) notes.push('TZ is unset - the container will use UTC');

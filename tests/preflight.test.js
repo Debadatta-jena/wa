@@ -69,6 +69,15 @@ test('soft misconfigurations are warnings, not errors', () => {
   assert.ok(result.warnings.some((warning) => warning.includes('STRIPE_SECRET_KEY')));
 });
 
+test('the cloud LLM needs an API key in production', () => {
+  const missing = preflight({ ...productionEnv, LLM_PROVIDER: 'openai' });
+  assert.equal(missing.ok, false);
+  assert.ok(missing.errors.some((error) => error.includes('LLM_API_KEY')));
+
+  const configured = preflight({ ...productionEnv, LLM_PROVIDER: 'openai', LLM_API_KEY: 'sk_test_0123456789' });
+  assert.equal(configured.ok, true, configured.errors.join('\n'));
+});
+
 test('development mode reports the same gaps as warnings', () => {
   const result = preflight({ NODE_ENV: 'development' });
   assert.equal(result.ok, true);

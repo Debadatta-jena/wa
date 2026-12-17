@@ -57,6 +57,12 @@ export const config = Object.freeze({
   waBaseUrl: process.env.WA_BASE_URL || 'https://graph.facebook.com/v21.0',
   ollamaHost: process.env.OLLAMA_HOST || 'http://localhost:11434',
   ollamaModel: process.env.OLLAMA_MODEL || 'llama3.2:3b',
+  // One LLM shared by every tenant, configured by the SaaS owner. 'openai'
+  // means any OpenAI-compatible cloud API (OpenAI, Groq, Together, Azure...).
+  llmProvider: (process.env.LLM_PROVIDER || 'ollama').toLowerCase() === 'openai' ? 'openai' : 'ollama',
+  llmApiKey: process.env.LLM_API_KEY || process.env.OPENAI_API_KEY || '',
+  llmBaseUrl: (process.env.LLM_BASE_URL || 'https://api.openai.com/v1').replace(/\/+$/, ''),
+  llmModel: process.env.LLM_MODEL || 'gpt-4o-mini',
   stripeSecretKey: process.env.STRIPE_SECRET_KEY || '',
   stripeWebhookSecret: process.env.STRIPE_WEBHOOK_SECRET || '',
   stripePriceId: process.env.STRIPE_PRICE_ID || '',
