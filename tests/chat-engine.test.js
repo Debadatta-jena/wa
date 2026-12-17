@@ -301,6 +301,21 @@ test('shop and product questions use the configured details', () => {
   assert.match(text, /open/i);
 });
 
+test('contact, service details and "yes" mid-booking are understood', () => {
+  // "how do I reach you" is a contact/location question.
+  let reply = respond(profile, idle, 'how do i reach you', now);
+  assert.match(reply.messages.join('\n'), /12 Main Street/);
+
+  // Asking about one named service answers that service, not the shop blurb.
+  reply = respond(profile, idle, 'i want to know about the facial', now);
+  assert.match(reply.messages.join('\n'), /Facial takes 60 minutes and costs \$35/);
+
+  // Mid-booking, "yes" continues the booking instead of failing to parse a date.
+  reply = respond(profile, { step: 'date', service: 'Facial' }, 'yes', now);
+  assert.equal(reply.state.step, 'date');
+  assert.match(reply.messages.join('\n'), /what day works best/i);
+});
+
 test('a profile with no services degrades honestly instead of looping', () => {
   const empty = { ...profile, services: [], info: '' };
   assert.match(greeting(empty)[0], /opening hours/);

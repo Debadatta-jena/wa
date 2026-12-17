@@ -57,7 +57,8 @@ const RESET_RE = /\b(cancel|never ?mind|start over|restart|forget it|reset)\b/;
 const HUMAN_RE = /\b(human|person|someone|staff|agent|representative|manager|team member)\b/;
 const THANKS_RE = /\b(thanks|thank you|thx|cheers)\b/;
 const HOURS_RE = /\b(hours?|open|opening|close|closing|timings?)\b/;
-const LOCATION_RE = /\b(address|location|where|directions?|find you|parking)\b/;
+const LOCATION_RE =
+  /\b(address|location|where|directions?|find you|parking|reach|contact|phone|call|email|visit)\b/;
 const PRICE_RE = /\b(price|prices|pricing|cost|costs|how much|rate|rates|charge|charges|fee|fees)\b/;
 const BOOK_RE = /\b(book|booking|appointment|reserve|reservation|schedule|slot|slots|available|availability)\b/;
 // "what do you offer / products / services / menu" and "tell me about the shop".
@@ -646,19 +647,33 @@ export function respond(
   const servicesIntent = SERVICES_RE.test(value);
   const aboutIntent = ABOUT_RE.test(value);
   if ((servicesIntent || aboutIntent) && state.step !== "name" && state.step !== "phone") {
+    // A named service gets its own details, not the whole shop blurb.
+    const named = matchService(profile, value);
+    if (named) {
+      const price = formatMoney(named.price_cents, profile.currency);
+      const detail = `${named.name}${named.minutes ? ` takes ${named.minutes} minutes` : ""}${price ? ` and costs ${price}` : ""}.`;
+      return {
+        messages: [
+          state.step === "idle"
+            ? `${detail} Would you like to book it? Just say "book".`
+            : `${detail} Would you like to book a different service, day or time?`,
+        ],
+        state,
+      };
+    }
     if (servicesIntent && profile.services.length) {
       const next: ChatState = state.step === "idle" ? { ...state, step: "service" } : state;
       return { messages: [serviceList(profile)], state: next };
     }
     const lines = aboutAnswer(profile);
-    return {
-      messages: [
-        profile.services.length
-          ? `${lines}\n\nWould you like to book an appointment?`
-          : `${lines}\n\nA team member can help with anything else.`,
-      ],
-      state,
-    };
+    // Mid-booking the prompt must not invite a "yes" the flow cannot use.
+    const prompt =
+      state.step === "idle"
+        ? profile.services.length
+          ? "Would you like to book an appointment?"
+          : "What else can I help with?"
+        : "";
+    return { messages: [prompt ? `${lines}\n\n${prompt}` : lines], state };
   }
 
   switch (state.step) {
@@ -675,6 +690,14 @@ export function respond(
     }
 
     case "date": {
+      // "yes" here means "yes, I still want to book" - ask for the day instead
+      // of pretending it was an unreadable date.
+      if (!state.suggested && YES_RE.test(value)) {
+        return {
+          messages: ['Great - what day works best? You can say "tomorrow", "Friday" or "24 Dec".'],
+          state,
+        };
+      }
       if (state.suggested && YES_RE.test(value)) {
         const next: ChatState = { ...state, step: "time", date: state.suggested, suggested: undefined };
         return { messages: askTime(profile, next, now), state: next };
