@@ -400,12 +400,12 @@ export function reschedule(b, c) {
  */
 export async function answer(b, c, t, ctx = {}) {
   const canHandoff = ctx.allowHandoff !== false;
-  const handoff = (note) => {
-    if (canHandoff) handoffToHuman(b.id, c, note);
+  const handoff = async (note) => {
+    if (canHandoff) await handoffToHuman(b.id, c, note);
   };
 
   // 1. Deterministic keyword flow (owner-configured).
-  const flow = matchFlow(b.id, t);
+  const flow = await matchFlow(b.id, t);
   if (flow) {
     if (flow.buttons.length) {
       ctx.quickReplies = flow.buttons
@@ -417,7 +417,7 @@ export async function answer(b, c, t, ctx = {}) {
 
   // 2. Knowledge base with a confidence threshold: answer without an LLM when
   //    the match is confident, otherwise fall through to the LLM or a handoff.
-  const kb = retrieveKnowledge(b.id, t);
+  const kb = await retrieveKnowledge(b.id, t);
   if (kb.best && kb.confidence >= confidenceThreshold()) return kb.best.answer;
 
   const history = db
@@ -454,12 +454,12 @@ If it fits, invite the customer to book by saying "book" plus a service and time
     const reply = await chat(model(b), [{ role: 'system', content: system }, ...history]);
     // The LLM itself signalled uncertainty: queue the thread for a human.
     if (canHandoff && /\b(team member|a human|someone from (our|the) team|follow up|get back to you)\b/i.test(reply)) {
-      handoff(`Low-confidence answer for: "${t.slice(0, 140)}"`);
+      await handoff(`Low-confidence answer for: "${t.slice(0, 140)}"`);
     }
     return reply;
   } catch (err) {
     console.error('FAQ answer failed:', err.message);
-    handoff(`No confident answer (best match ${kb.confidence.toFixed(2)}) for: "${t.slice(0, 140)}"`);
+    await handoff(`No confident answer (best match ${kb.confidence.toFixed(2)}) for: "${t.slice(0, 140)}"`);
     return canHandoff
       ? "I don't have a confident answer for that, so I've passed your question to a team member who will get back to you shortly."
       : "I don't have a confident answer for that. For anything else, please contact the business directly.";

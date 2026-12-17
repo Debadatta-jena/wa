@@ -1567,16 +1567,16 @@ app.get('/admin/platform/billing', authenticate, (req, res) => {
   );
 });
 
-app.get('/admin/platform/tenants/:id', authenticate, (req, res) => {
+app.get('/admin/platform/tenants/:id', authenticate, wrap(async (req, res) => {
   if (!requirePlatformAdmin(req, res)) return;
   const id = parseId(req.params.id);
   if (!id) return res.status(400).json({ error: 'invalid business id' });
   const window = windowQuery(req, res);
   if (!window) return;
-  const detail = tenantDetail(id, window);
+  const detail = await tenantDetail(id, window);
   if (!detail) return res.status(404).json({ error: 'not found' });
   return res.json(detail);
-});
+}));
 
 // Operator plan control for assisted sales: set a plan/status, comp an account
 // or extend a trial. Audited with the previous values and an optional reason.
@@ -3430,18 +3430,18 @@ app.post('/admin/businesses/:id/templates/sync', authenticate, businessAccess, r
 // ---------------------------------------------------------------------------
 // RAG knowledge base: curated Q&A answered by the bot without an LLM.
 // ---------------------------------------------------------------------------
-app.get('/admin/businesses/:id/knowledge', authenticate, businessAccess, requireOwner, (req, res) => {
+app.get('/admin/businesses/:id/knowledge', authenticate, businessAccess, requireOwner, wrap(async (req, res) => {
   const business = businessOr404(req.params.id, res);
   if (!business) return;
-  return res.json(listKnowledge(business.id));
-});
+  return res.json(await listKnowledge(business.id));
+}));
 
-app.post('/admin/businesses/:id/knowledge', authenticate, businessAccess, requireOwner, (req, res) => {
+app.post('/admin/businesses/:id/knowledge', authenticate, businessAccess, requireOwner, wrap(async (req, res) => {
   const business = businessOr404(req.params.id, res);
   if (!business) return;
   const parsed = validateKnowledge(req.body ?? {});
   if (parsed.error) return res.status(400).json({ error: parsed.error });
-  const id = createKnowledge(business.id, parsed.value);
+  const id = await createKnowledge(business.id, parsed.value);
   logAudit(db, req, {
     businessId: business.id,
     action: 'knowledge_created',
@@ -3449,17 +3449,17 @@ app.post('/admin/businesses/:id/knowledge', authenticate, businessAccess, requir
     entityId: id,
     detail: { question: parsed.value.question },
   });
-  return res.status(201).json(getKnowledge(business.id, id));
-});
+  return res.status(201).json(await getKnowledge(business.id, id));
+}));
 
-app.patch('/admin/businesses/:id/knowledge/:entryId', authenticate, businessAccess, requireOwner, (req, res) => {
+app.patch('/admin/businesses/:id/knowledge/:entryId', authenticate, businessAccess, requireOwner, wrap(async (req, res) => {
   const business = businessOr404(req.params.id, res);
   if (!business) return;
   const id = parseId(req.params.entryId);
   if (!id) return res.status(400).json({ error: 'invalid entry id' });
   const parsed = validateKnowledge(req.body ?? {}, { partial: true });
   if (parsed.error) return res.status(400).json({ error: parsed.error });
-  const result = updateKnowledge(business.id, id, parsed.value);
+  const result = await updateKnowledge(business.id, id, parsed.value);
   if (result.notFound) return res.status(404).json({ error: 'not found' });
   logAudit(db, req, {
     businessId: business.id,
@@ -3467,15 +3467,15 @@ app.patch('/admin/businesses/:id/knowledge/:entryId', authenticate, businessAcce
     entity: 'knowledge',
     entityId: id,
   });
-  return res.json(getKnowledge(business.id, id));
-});
+  return res.json(await getKnowledge(business.id, id));
+}));
 
-app.delete('/admin/businesses/:id/knowledge/:entryId', authenticate, businessAccess, requireOwner, (req, res) => {
+app.delete('/admin/businesses/:id/knowledge/:entryId', authenticate, businessAccess, requireOwner, wrap(async (req, res) => {
   const business = businessOr404(req.params.id, res);
   if (!business) return;
   const id = parseId(req.params.entryId);
   if (!id) return res.status(400).json({ error: 'invalid entry id' });
-  if (!deleteKnowledge(business.id, id)) return res.status(404).json({ error: 'not found' });
+  if (!(await deleteKnowledge(business.id, id))) return res.status(404).json({ error: 'not found' });
   logAudit(db, req, {
     businessId: business.id,
     action: 'knowledge_deleted',
@@ -3483,23 +3483,23 @@ app.delete('/admin/businesses/:id/knowledge/:entryId', authenticate, businessAcc
     entityId: id,
   });
   return res.json({ deleted: id });
-});
+}));
 
 // ---------------------------------------------------------------------------
 // Keyword flows: deterministic auto-replies with optional quick-reply buttons.
 // ---------------------------------------------------------------------------
-app.get('/admin/businesses/:id/flows', authenticate, businessAccess, requireOwner, (req, res) => {
+app.get('/admin/businesses/:id/flows', authenticate, businessAccess, requireOwner, wrap(async (req, res) => {
   const business = businessOr404(req.params.id, res);
   if (!business) return;
-  return res.json(listFlows(business.id));
-});
+  return res.json(await listFlows(business.id));
+}));
 
-app.post('/admin/businesses/:id/flows', authenticate, businessAccess, requireOwner, (req, res) => {
+app.post('/admin/businesses/:id/flows', authenticate, businessAccess, requireOwner, wrap(async (req, res) => {
   const business = businessOr404(req.params.id, res);
   if (!business) return;
   const parsed = validateFlow(req.body ?? {});
   if (parsed.error) return res.status(400).json({ error: parsed.error });
-  const id = createFlow(business.id, parsed.value);
+  const id = await createFlow(business.id, parsed.value);
   logAudit(db, req, {
     businessId: business.id,
     action: 'flow_created',
@@ -3507,17 +3507,17 @@ app.post('/admin/businesses/:id/flows', authenticate, businessAccess, requireOwn
     entityId: id,
     detail: { name: parsed.value.name },
   });
-  return res.status(201).json(getFlow(business.id, id));
-});
+  return res.status(201).json(await getFlow(business.id, id));
+}));
 
-app.patch('/admin/businesses/:id/flows/:flowId', authenticate, businessAccess, requireOwner, (req, res) => {
+app.patch('/admin/businesses/:id/flows/:flowId', authenticate, businessAccess, requireOwner, wrap(async (req, res) => {
   const business = businessOr404(req.params.id, res);
   if (!business) return;
   const id = parseId(req.params.flowId);
   if (!id) return res.status(400).json({ error: 'invalid flow id' });
   const parsed = validateFlow(req.body ?? {}, { partial: true });
   if (parsed.error) return res.status(400).json({ error: parsed.error });
-  const result = updateFlow(business.id, id, parsed.value);
+  const result = await updateFlow(business.id, id, parsed.value);
   if (result.notFound) return res.status(404).json({ error: 'not found' });
   logAudit(db, req, {
     businessId: business.id,
@@ -3525,15 +3525,15 @@ app.patch('/admin/businesses/:id/flows/:flowId', authenticate, businessAccess, r
     entity: 'flow',
     entityId: id,
   });
-  return res.json(getFlow(business.id, id));
-});
+  return res.json(await getFlow(business.id, id));
+}));
 
-app.delete('/admin/businesses/:id/flows/:flowId', authenticate, businessAccess, requireOwner, (req, res) => {
+app.delete('/admin/businesses/:id/flows/:flowId', authenticate, businessAccess, requireOwner, wrap(async (req, res) => {
   const business = businessOr404(req.params.id, res);
   if (!business) return;
   const id = parseId(req.params.flowId);
   if (!id) return res.status(400).json({ error: 'invalid flow id' });
-  if (!deleteFlow(business.id, id)) return res.status(404).json({ error: 'not found' });
+  if (!(await deleteFlow(business.id, id))) return res.status(404).json({ error: 'not found' });
   logAudit(db, req, {
     businessId: business.id,
     action: 'flow_deleted',
@@ -3541,10 +3541,10 @@ app.delete('/admin/businesses/:id/flows/:flowId', authenticate, businessAccess, 
     entityId: id,
   });
   return res.json({ deleted: id });
-});
+}));
 
 // Meta usage and estimated cost report (rates configured via META_RATE_* env).
-app.get('/admin/businesses/:id/usage', authenticate, businessAccess, requireOwner, (req, res) => {
+app.get('/admin/businesses/:id/usage', authenticate, businessAccess, requireOwner, wrap(async (req, res) => {
   const business = businessOr404(req.params.id, res);
   if (!business) return;
   const from = req.query.from !== undefined ? Number(req.query.from) : undefined;
@@ -3552,8 +3552,8 @@ app.get('/admin/businesses/:id/usage', authenticate, businessAccess, requireOwne
   if ((from !== undefined && !Number.isFinite(from)) || (to !== undefined && !Number.isFinite(to))) {
     return res.status(400).json({ error: 'from and to must be epoch milliseconds' });
   }
-  return res.json(usageSummary(business.id, { from, to }));
-});
+  return res.json(await usageSummary(business.id, { from, to }));
+}));
 
 // outbox observability + manual retry for dead jobs (scoped to the caller's businesses)
 app.get('/admin/outbox', authenticate, (req, res) => {

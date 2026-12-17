@@ -2,7 +2,7 @@
 // benchmarks: Meta's rate card depends on country, category and date, so the
 // operator supplies per-message USD rates via environment variables. Unset
 // rates are 0 and the dashboard says so explicitly.
-import db from './db.js';
+import db from './db-async.js';
 
 export const COST_CATEGORIES = ['marketing', 'utility', 'authentication', 'service'];
 const ENV_NAMES = {
@@ -28,7 +28,7 @@ export function rateMicros(category, env = process.env) {
 }
 
 /** Map a successful outbox job to a Meta pricing category. */
-export function categoryForJob(job, business) {
+export async function categoryForJob(job, business) {
   if (job.kind === 'reminder') return 'utility';
   if (job.kind === 'template') {
     const meta = (() => {
@@ -39,7 +39,7 @@ export function categoryForJob(job, business) {
       }
     })();
     if (meta.broadcastId) {
-      const row = db
+      const row = await db
         .prepare(
           `select t.category from broadcasts b
            left join message_templates t
@@ -59,9 +59,9 @@ export function categoryForJob(job, business) {
  * Record the cost of one successfully sent message. Idempotent per outbox job
  * via the unique index on outbox_id, so a retried completion cannot double count.
  */
-export function recordMessageCost({ businessId, outboxId = null, category, phone = null, env = process.env }) {
+export async function recordMessageCost({ businessId, outboxId = null, category, phone = null, env = process.env }) {
   const rate = rateMicros(category, env);
-  const result = db
+  const result = await db
     .prepare(
       `insert or ignore into message_costs(business_id,outbox_id,category,phone,rate_micros,cost_micros,created_at)
        values(?,?,?,?,?,?,?)`,
@@ -71,7 +71,7 @@ export function recordMessageCost({ businessId, outboxId = null, category, phone
 }
 
 /** Usage + cost summary for a time window (defaults to the last 30 days). */
-export function usageSummary(businessId, { from, to, env = process.env } = {}) {
+export async function usageSummary(businessId, { from, to, env = process.env } = {}) {
   const now = Date.now();
   const start = Number.isFinite(Number(from)) && from !== undefined && from !== null && from !== ''
     ? Number(from)
@@ -79,7 +79,7 @@ export function usageSummary(businessId, { from, to, env = process.env } = {}) {
   const end = Number.isFinite(Number(to)) && to !== undefined && to !== null && to !== ''
     ? Number(to)
     : now + 60_000;
-  const rows = db
+  const rows = await db
     .prepare(
       `select category, count(*) as messages, coalesce(sum(cost_micros),0) as cost_micros
        from message_costs

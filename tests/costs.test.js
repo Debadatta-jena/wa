@@ -123,8 +123,8 @@ test('successful sends record usage by category; demo sends do not', async () =>
   assert.equal(bad.status, 400);
 });
 
-test('recordMessageCost is idempotent per outbox job and utility uses its own rate', () => {
-  const first = recordMessageCost({
+test('recordMessageCost is idempotent per outbox job and utility uses its own rate', async () => {
+  const first = await recordMessageCost({
     businessId,
     outboxId: 999001,
     category: 'utility',
@@ -133,7 +133,7 @@ test('recordMessageCost is idempotent per outbox job and utility uses its own ra
   });
   assert.equal(first.recorded, true);
   assert.equal(first.rate_micros, 20_000);
-  const again = recordMessageCost({
+  const again = await recordMessageCost({
     businessId,
     outboxId: 999001,
     category: 'utility',
@@ -141,7 +141,7 @@ test('recordMessageCost is idempotent per outbox job and utility uses its own ra
     env: { META_RATE_UTILITY_USD: '0.02' },
   });
   assert.equal(again.recorded, false);
-  const summary = usageSummary(businessId, { env: { META_RATE_UTILITY_USD: '0.02' } });
+  const summary = await usageSummary(businessId, { env: { META_RATE_UTILITY_USD: '0.02' } });
   const utility = summary.categories.find((c) => c.category === 'utility');
   assert.equal(utility.messages, 1);
   assert.equal(utility.cost_micros, 20_000);

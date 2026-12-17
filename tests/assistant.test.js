@@ -93,10 +93,10 @@ test('knowledge CRUD validates input', async () => {
   assert.equal(patched.json.answer, 'Open Mon-Sat, 9 to 6.');
   assert.deepEqual(patched.json.keywords, ['hours', 'open', 'timing']);
 
-  const { best, confidence } = retrieveKnowledge(businessId, 'what are your opening hours?');
+  const { best, confidence } = await retrieveKnowledge(businessId, 'what are your opening hours?');
   assert.equal(best.id, created.json.id);
   assert.equal(confidence, 1);
-  const unrelated = retrieveKnowledge(businessId, 'do you sell unicorns');
+  const unrelated = await retrieveKnowledge(businessId, 'do you sell unicorns');
   assert.equal(unrelated.confidence, 0);
 });
 

@@ -1,6 +1,6 @@
 // Knowledge base (retrieval-augmented answers without an LLM) and automatic
 // handoff to the team inbox when confidence is too low.
-import db from './db.js';
+import db from './db-async.js';
 import { metrics } from './metrics.js';
 
 export const DEFAULT_CONFIDENCE = 0.45;
@@ -82,49 +82,53 @@ export function validateKnowledge(input, { partial = false } = {}) {
   return { value: out };
 }
 
-export function listKnowledge(businessId) {
-  return db
+export async function listKnowledge(businessId) {
+  const rows = await db
     .prepare('select * from knowledge_entries where business_id=? order by id desc')
-    .all(businessId)
-    .map(presentKnowledge);
+    .all(businessId);
+  return rows.map(presentKnowledge);
 }
 
-export function getKnowledge(businessId, id) {
+export async function getKnowledge(businessId, id) {
   return presentKnowledge(
-    db.prepare('select * from knowledge_entries where id=? and business_id=?').get(id, businessId),
+    await db.prepare('select * from knowledge_entries where id=? and business_id=?').get(id, businessId),
   );
 }
 
-export function createKnowledge(businessId, value) {
+export async function createKnowledge(businessId, value) {
   const now = Date.now();
-  const result = db
+  const result = await db
     .prepare(
-      'insert into knowledge_entries(business_id,question,answer,keywords,created_at,updated_at) values(?,?,?,?,?,?)',
+      'insert into knowledge_entries(business_id,question,answer,keywords,created_at,updated_at) values(?,?,?,?,?,?) returning id',
     )
     .run(businessId, value.question, value.answer, value.keywords ?? '[]', now, now);
   return Number(result.lastInsertRowid);
 }
 
-export function updateKnowledge(businessId, id, value) {
-  const existing = db.prepare('select * from knowledge_entries where id=? and business_id=?').get(id, businessId);
+export async function updateKnowledge(businessId, id, value) {
+  const existing = await db
+    .prepare('select * from knowledge_entries where id=? and business_id=?')
+    .get(id, businessId);
   if (!existing) return { notFound: true };
-  db.prepare(
-    'update knowledge_entries set question=?, answer=?, keywords=?, updated_at=? where id=? and business_id=?',
-  ).run(
-    value.question ?? existing.question,
-    value.answer ?? existing.answer,
-    value.keywords ?? existing.keywords ?? '[]',
-    Date.now(),
-    id,
-    businessId,
-  );
+  await db
+    .prepare(
+      'update knowledge_entries set question=?, answer=?, keywords=?, updated_at=? where id=? and business_id=?',
+    )
+    .run(
+      value.question ?? existing.question,
+      value.answer ?? existing.answer,
+      value.keywords ?? existing.keywords ?? '[]',
+      Date.now(),
+      id,
+      businessId,
+    );
   return { ok: true };
 }
 
-export function deleteKnowledge(businessId, id) {
-  const changed = db
-    .prepare('delete from knowledge_entries where id=? and business_id=?')
-    .run(id, businessId).changes;
+export async function deleteKnowledge(businessId, id) {
+  const changed = (
+    await db.prepare('delete from knowledge_entries where id=? and business_id=?').run(id, businessId)
+  ).changes;
   return changed > 0;
 }
 
@@ -133,10 +137,10 @@ export function deleteKnowledge(businessId, id) {
  * keyword hit, 2 for a question hit, 1 for an answer hit; confidence is the
  * score divided by 3 * token count (so it is 0..1 and comparable across queries).
  */
-export function retrieveKnowledge(businessId, query, { limit = 3 } = {}) {
+export async function retrieveKnowledge(businessId, query, { limit = 3 } = {}) {
   const queryTokens = [...new Set(tokenize(query))];
   if (!queryTokens.length) return { matches: [], best: null, confidence: 0, tokens: [] };
-  const entries = db.prepare('select * from knowledge_entries where business_id=?').all(businessId);
+  const entries = await db.prepare('select * from knowledge_entries where business_id=?').all(businessId);
   const scored = entries
     .map((row) => {
       const keywords = new Set(tokenize(parseKeywords(row.keywords).join(' ')));
@@ -165,15 +169,19 @@ export function retrieveKnowledge(businessId, query, { limit = 3 } = {}) {
  * Queue a conversation for a human: status becomes pending, the assignee is
  * kept, and an internal note records why. Never messages the customer.
  */
-export function handoffToHuman(businessId, customer, reason) {
+export async function handoffToHuman(businessId, customer, reason) {
   const now = Date.now();
-  db.prepare(
-    `insert into conversation_state(business_id,customer,status,created_at,updated_at)
-     values(?,?,'pending',?,?)
-     on conflict(business_id,customer) do update set status='pending', updated_at=excluded.updated_at`,
-  ).run(businessId, customer, now, now);
-  db.prepare(
-    'insert into conversation_notes(business_id,customer,user_id,body,created_at) values(?,?,null,?,?)',
-  ).run(businessId, customer, `Bot handoff: ${String(reason).slice(0, 300)}`, now);
+  await db
+    .prepare(
+      `insert into conversation_state(business_id,customer,status,created_at,updated_at)
+       values(?,?,'pending',?,?)
+       on conflict(business_id,customer) do update set status='pending', updated_at=excluded.updated_at`,
+    )
+    .run(businessId, customer, now, now);
+  await db
+    .prepare(
+      'insert into conversation_notes(business_id,customer,user_id,body,created_at) values(?,?,null,?,?)',
+    )
+    .run(businessId, customer, `Bot handoff: ${String(reason).slice(0, 300)}`, now);
   metrics.inc('bot_handoffs');
 }

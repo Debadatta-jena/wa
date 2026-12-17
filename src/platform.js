@@ -366,7 +366,7 @@ function dailySeries(businessId, start, end) {
  * activity in the window, Meta usage/cost estimate and billing history.
  * Returns null for an unknown business id.
  */
-export function tenantDetail(businessId, { from, to, days = 30 } = {}) {
+export async function tenantDetail(businessId, { from, to, days = 30 } = {}) {
   const business = db
     .prepare(`select ${BUSINESS_COLUMNS} from businesses where id=?`)
     .get(Number(businessId));
@@ -499,7 +499,7 @@ export function tenantDetail(businessId, { from, to, days = 30 } = {}) {
         resolved: num(conversations.resolved),
       },
     },
-    usage: usageSummary(id, { from: start, to: end }),
+    usage: await usageSummary(id, { from: start, to: end }),
     billing,
   };
 }

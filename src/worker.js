@@ -158,10 +158,10 @@ export async function processJob(job) {
     // Demo-mode sends never reach Meta, so they carry no cost.
     if (!result.demo) {
       try {
-        recordMessageCost({
+        await recordMessageCost({
           businessId: business.id,
           outboxId: job.id,
-          category: categoryForJob(job, business),
+          category: await categoryForJob(job, business),
           phone: job.to_phone,
         });
       } catch (err) {
