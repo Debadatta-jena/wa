@@ -65,7 +65,9 @@ export async function opsLoginAction(_prev: OpsLoginState, formData: FormData): 
   if (!result.ok) return { error: result.error };
 
   // Authenticated, but only allow-listed operator emails get a console cookie.
-  if (!isPlatformOperator(result.data.user?.email ?? email)) {
+  // Always trust the account the API authenticated, never the typed email.
+  const authenticatedEmail = result.data.user?.email;
+  if (!authenticatedEmail || !isPlatformOperator(authenticatedEmail)) {
     return { error: "This account is not a platform operator." };
   }
 
