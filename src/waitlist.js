@@ -45,7 +45,7 @@ export async function notifyWaitlist(
       `${service ? ` for ${service}` : ''}${when ? ` on ${when}` : ''}. ` +
       `Reply here to book it - it is first come, first served.`;
 
-    enqueue({
+    await enqueue({
       businessId: business.id,
       to: row.customer,
       kind: 'waitlist',

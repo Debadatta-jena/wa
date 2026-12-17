@@ -338,14 +338,14 @@ const page = (query) => ({
 // ---------------------------------------------------------------------------
 const worker = String(process.env.ROLE || 'all').toLowerCase() === 'api' ? null : startWorker();
 
-function queueReply(business, to, reply, ctx = {}) {
+async function queueReply(business, to, reply, ctx = {}) {
   const quick = Array.isArray(ctx.quickReplies) ? ctx.quickReplies.filter((r) => r?.title) : [];
   if (!quick.length) {
     // WhatsApp rejects text over 4096 characters; split instead of losing the reply.
     const parts = chunkText(reply);
     let jobId = null;
     for (const part of parts) {
-      jobId = enqueue({
+      jobId = await enqueue({
         businessId: business.id,
         to,
         kind: 'reply',
@@ -358,7 +358,7 @@ function queueReply(business, to, reply, ctx = {}) {
     return jobId;
   }
   const payload = interactivePayload(to, { body: reply, quickReplies: quick });
-  const jobId = enqueue({
+  const jobId = await enqueue({
     businessId: business.id,
     to,
     kind: 'reply',
@@ -478,7 +478,7 @@ async function processMessage(business, message, profileName) {
   if (opt === 'out') {
     await setOptOut(business.id, from, true);
     metrics.inc('opt_outs');
-    queueReply(
+    await queueReply(
       business,
       from,
       'You have been unsubscribed and will not receive further messages. Reply START to opt back in.',
@@ -488,7 +488,7 @@ async function processMessage(business, message, profileName) {
   if (opt === 'in') {
     await setOptOut(business.id, from, false);
     metrics.inc('opt_ins');
-    queueReply(business, from, "You're subscribed again. How can I help?");
+    await queueReply(business, from, "You're subscribed again. How can I help?");
     return;
   }
 
@@ -525,14 +525,14 @@ async function processMessage(business, message, profileName) {
     const stored = db
       .prepare('insert into messages(business_id,customer,role,body,ts,author) values(?,?,?,?,?,?)')
       .run(business.id, from, 'assistant', notice, Date.now(), 'bot');
-    queueReply(business, from, notice, { replyMessageId: Number(stored.lastInsertRowid) });
+    await queueReply(business, from, notice, { replyMessageId: Number(stored.lastInsertRowid) });
     return;
   }
 
   metrics.inc('messages_in');
   const ctx = {};
   const reply = await handle(business, from, text, ctx);
-  queueReply(business, from, reply, ctx);
+  await queueReply(business, from, reply, ctx);
 }
 
 app.get('/webhook', (req, res) => handleChallenge(req, res));
@@ -3034,7 +3034,7 @@ app.post('/admin/businesses/:id/messages', authenticate, businessAccess, wrap(as
   const replyingUserId = req.auth?.kind === 'user' ? req.auth.user.id : null;
   markStaffReply(business.id, to, replyingUserId);
 
-  const jobId = enqueue({
+  const jobId = await enqueue({
     businessId: business.id,
     to,
     kind,
@@ -3242,10 +3242,12 @@ app.post('/admin/businesses/:id/broadcasts', authenticate, businessAccess, requi
   }
 
   let broadcastId;
-  const tx = db.transaction(() => {
-    const inserted = db
+  // Fan-out writes and outbox rows must commit together, so this runs on the
+  // async data layer (one PostgreSQL transaction / one SQLite transaction).
+  const tx = adb.transaction(async () => {
+    const inserted = await adb
       .prepare(
-        'insert into broadcasts(business_id,name,template_name,template_lang,params,audience,status,total,created_at,started_at,scheduled_at) values(?,?,?,?,?,?,?,?,?,?,?)',
+        'insert into broadcasts(business_id,name,template_name,template_lang,params,audience,status,total,created_at,started_at,scheduled_at) values(?,?,?,?,?,?,?,?,?,?,?) returning id',
       )
       .run(
         business.id,
@@ -3262,26 +3264,25 @@ app.post('/admin/businesses/:id/broadcasts', authenticate, businessAccess, requi
       );
     broadcastId = Number(inserted.lastInsertRowid);
 
-    const insertRecipient = db.prepare(
-      "insert into broadcast_recipients(broadcast_id,business_id,phone,status,created_at,vars) values(?,?,?,'queued',?,?)",
+    const insertRecipient = adb.prepare(
+      "insert into broadcast_recipients(broadcast_id,business_id,phone,status,created_at,vars) values(?,?,?,'queued',?,?) returning id",
     );
-    const setOutbox = db.prepare('update broadcast_recipients set outbox_id=? where id=?');
+    const setOutbox = adb.prepare('update broadcast_recipients set outbox_id=? where id=?');
 
     const baseDelay = scheduledAt ? scheduledAt - now : 0;
-    recipients.forEach((phone, index) => {
+    for (const [index, phone] of recipients.entries()) {
       // Per-recipient variables: {{name}}, {{phone}} and imported CSV columns.
       const vars = personalized ? varsByPhone.get(phone) : null;
       const params = personalized ? resolveTemplateParams(parsed.params, vars) : parsed.params;
-      const recipientId = Number(
-        insertRecipient.run(
-          broadcastId,
-          business.id,
-          phone,
-          now,
-          vars ? JSON.stringify(vars) : null,
-        ).lastInsertRowid,
+      const recipient = await insertRecipient.run(
+        broadcastId,
+        business.id,
+        phone,
+        now,
+        vars ? JSON.stringify(vars) : null,
       );
-      const jobId = enqueue({
+      const recipientId = Number(recipient.lastInsertRowid);
+      const jobId = await enqueue({
         businessId: business.id,
         to: phone,
         kind: 'template',
@@ -3290,10 +3291,10 @@ app.post('/admin/businesses/:id/broadcasts', authenticate, businessAccess, requi
         // Stagger sends so a large list does not burst the Graph API.
         delayMs: baseDelay + index * BROADCAST_STAGGER_MS,
       });
-      setOutbox.run(jobId, recipientId);
-    });
+      await setOutbox.run(jobId, recipientId);
+    }
   });
-  tx();
+  await tx();
 
   metrics.inc('broadcasts_created');
   metrics.inc('broadcast_recipients_queued', recipients.length);

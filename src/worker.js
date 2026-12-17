@@ -58,7 +58,7 @@ export async function processJob(job) {
   const business = db.prepare('select * from businesses where id=?').get(job.business_id);
 
   if (!business) {
-    complete(job.id);
+    await complete(job.id);
     setRecipient(meta.broadcastId, meta.recipientId, 'failed', 'business no longer exists');
     logger.warn('outbox job dropped: business no longer exists', { jobId: job.id });
     metrics.inc('outbox_dropped');
@@ -79,7 +79,7 @@ export async function processJob(job) {
       Number(booking.start_ts) <= Date.now();
 
     if (stale) {
-      complete(job.id);
+      await complete(job.id);
       metrics.inc('reminders_stale_dropped');
       logger.info('reminder dropped: booking cancelled, moved or already started', {
         jobId: job.id,
@@ -93,7 +93,7 @@ export async function processJob(job) {
   if (job.kind === 'reminder') {
     const contact = await getContact(business.id, job.to_phone);
     if (contact?.opted_out) {
-      complete(job.id);
+      await complete(job.id);
       if (meta.bookingId) db.prepare('update bookings set remind_attempts=? where id=?').run(MAX_REMINDER_ATTEMPTS, meta.bookingId);
       metrics.inc('outbox_skipped_optout');
       logger.info('reminder skipped: contact opted out', { jobId: job.id });
@@ -106,7 +106,7 @@ export async function processJob(job) {
   if (meta.broadcastId) {
     const contact = await getContact(business.id, job.to_phone);
     if (contact?.opted_out) {
-      complete(job.id);
+      await complete(job.id);
       setRecipient(meta.broadcastId, meta.recipientId, 'skipped', 'contact opted out');
       metrics.inc('outbox_skipped_optout');
       logger.info('broadcast recipient skipped: contact opted out', { jobId: job.id });
@@ -133,7 +133,7 @@ export async function processJob(job) {
   });
 
   if (result.ok) {
-    complete(job.id, { wamid: result.wamid });
+    await complete(job.id, { wamid: result.wamid });
 
     if (meta.messageId) {
       if (result.wamid) {
@@ -195,7 +195,7 @@ export async function processJob(job) {
 
 /** Process up to `limit` due jobs. Returns how many were claimed. */
 export async function runOnce({ limit = 10, now = Date.now() } = {}) {
-  const jobs = claimDue(limit, now);
+  const jobs = await claimDue(limit, now);
   for (const job of jobs) {
     try {
       await processJob(job);
@@ -204,7 +204,7 @@ export async function runOnce({ limit = 10, now = Date.now() } = {}) {
       // Record the failure and keep the queue moving.
       logger.error('outbox job crashed', err, { jobId: job.id });
       try {
-        fail(job.id, {
+        await fail(job.id, {
           dead: job.attempts >= MAX_ATTEMPTS,
           error: err?.message || String(err),
           nextAttemptAt: Date.now() + backoffMs(job.attempts),
@@ -279,7 +279,7 @@ export async function runReminders(now = Date.now()) {
     }
 
     db.prepare('update bookings set reminder_queued_at=? where id=?').run(now, row.id);
-    enqueue({
+    await enqueue({
       businessId: business.id,
       to: row.customer,
       kind: 'reminder',
@@ -293,9 +293,9 @@ export async function runReminders(now = Date.now()) {
   return { candidates: rows.length, queued, skipped };
 }
 
-function housekeeping(now) {
+async function housekeeping(now) {
   pruneWebhookEvents();
-  pruneOutbox();
+  await pruneOutbox();
   db.prepare('delete from sessions where updated < ?').run(now - 7 * 24 * 3600 * 1000);
   // Never delete contacts automatically: imported/opted-in contacts may never
   // have messaged the bot (last_inbound_at is null) and are still valid audience.
@@ -321,7 +321,7 @@ async function tick() {
     await runOnce({ limit: 10 });
     const now = Date.now();
     if (now - lastHousekeeping > 3600_000) {
-      housekeeping(now);
+      await housekeeping(now);
       lastHousekeeping = now;
     }
     await runReminders(now);
@@ -335,8 +335,11 @@ async function tick() {
 export function startWorker({ intervalMs = Number(process.env.WORKER_INTERVAL_MS) || 1000 } = {}) {
   if (timer) return { kick: () => {}, stop: () => {} };
 
-  const recovered = recoverStuck();
-  if (recovered) logger.warn('recovered stuck outbox jobs', { count: recovered });
+  recoverStuck()
+    .then((recovered) => {
+      if (recovered) logger.warn('recovered stuck outbox jobs', { count: recovered });
+    })
+    .catch((err) => logger.error('could not recover stuck outbox jobs', err));
 
   timer = setInterval(tick, intervalMs);
   timer.unref?.();
