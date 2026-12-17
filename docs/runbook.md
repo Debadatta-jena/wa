@@ -111,7 +111,8 @@ group by 1,2,3 having c>1;
 | Password-reset or invite email never arrives | no email provider configured or provider rejected the request | check `docker compose logs app` for "could not be emailed" / the provider error; verify `RESEND_API_KEY` + verified `MAIL_FROM` (or `MAIL_CMD`); logs redact tokens. Reset via the owner CLI as fallback |
 | Webhook verify handshake returns 403 | token mismatch between Meta and server | use the platform `VERIFY_TOKEN` or the tenant token set in WhatsApp channel; tenant callback URL is `/webhook/<business_id>` |
 | Webhook POST returns 401 | app secret mismatch | in WhatsApp channel enter the Meta app secret of the app that owns that WABA; a tenant with its own app secret rejects payloads signed only with the platform `APP_SECRET` |
-| WhatsApp channel shows "Token unreadable" | `DATA_ENCRYPTION_KEY` changed/lost after credentials were saved | restore the original key from the secret manager, or clear and re-enter the tenant access token in WhatsApp channel |
+| WhatsApp channel shows "Token unreadable" | `DATA_ENCRYPTION_KEY` changed/lost after credentials were saved | restore the original key from the secret manager, or clear and re-enter the tenant access token in WhatsApp channel. If you still have the old key: `npm run reencrypt-secrets -- --from-key <old key>` re-encrypts everything under the new one |
+| Switching from the dev fallback to a real key | local secrets were encrypted with the development fallback key | set `DATA_ENCRYPTION_KEY` in `.env`, then `npm run reencrypt-secrets -- --from-fallback` (counts only, no secret values printed) and restart |
 | "plan limit reached" (402) | owner hit staff/contacts/monthly broadcast limit on the current plan | upgrade in Billing (or let the operator change the plan); existing data stays readable and exportable; no data is deleted |
 | Tenant cannot open the Stripe portal | no Stripe customer yet | complete a checkout once; afterwards Billing shows "Manage billing in Stripe" |
 | Client wants a plan without Stripe (invoice, pilot) | assisted sale | `/ops/tenants/<id>` -> Plan controls: set the plan and (optionally) subscription status, add a reason. The change is audited. Extend a trial there too |
@@ -136,10 +137,11 @@ group by 1,2,3 having c>1;
 - `VERIFY_TOKEN` / `APP_SECRET` / `WA_TOKEN`: rotate in Meta Business Manager first,
   then in `.env`, then `docker compose up -d app`. Never commit `.env`.
 - `DATA_ENCRYPTION_KEY`: encrypts tenant WhatsApp tokens, app secrets and verify tokens at rest.
-  Rotating it does NOT re-encrypt existing rows automatically: back up first, then either keep
-  the previous key for a transition or accept that tenant credentials become unreadable and
-  must be re-entered in Dashboard ? WhatsApp channel. Restoring a backup requires the same key
-  that was active when the snapshot was taken. Never change it without updating the secret store.
+  Rotating it does NOT re-encrypt existing rows automatically: back up first, then run
+  `npm run reencrypt-secrets -- --from-key <old key>` (with the new key in `.env`) to migrate
+  them, or accept that tenant credentials become unreadable and must be re-entered in
+  Dashboard ? WhatsApp channel. Restoring a backup requires the same key that was active when
+  the snapshot was taken. Never change it without updating the secret store.
   The same key encrypts user TOTP secrets at rest; if it is lost, existing 2FA users need
   `npm run reset-2fa -- --email ...` and must re-enroll their authenticator.
 - Retention: `RETENTION_*_DAYS` controls pruning (`0` keeps forever). Changes apply on the next

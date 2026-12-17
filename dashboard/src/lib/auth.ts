@@ -6,6 +6,7 @@ import { cache } from "react";
 
 import { apiGetWithToken } from "@/lib/api";
 import {
+  REFRESH_COOKIE,
   SESSION_COOKIE,
   SESSION_TTL_SECONDS,
   signSession,
@@ -103,29 +104,42 @@ export async function secureCookies(): Promise<boolean> {
   return proto === "https";
 }
 
-export async function createSessionCookie(token: string, expiresAt?: number): Promise<void> {
+export async function createSessionCookie(
+  token: string,
+  expiresAt?: number,
+  refreshToken?: string,
+  refreshExpiresAt?: number,
+): Promise<void> {
   const store = await cookies();
+  const secure = await secureCookies();
   const expiry = expiresAt && expiresAt > Date.now() ? expiresAt : Date.now() + SESSION_TTL_SECONDS * 1000;
   store.set(SESSION_COOKIE, await signSession(token, expiry), {
     httpOnly: true,
     sameSite: "lax",
-    secure: await secureCookies(),
+    secure,
     path: "/",
     maxAge: Math.max(1, Math.floor((expiry - Date.now()) / 1000)),
   });
+  // Kept in its own cookie: the middleware can silently rotate it when the
+  // bearer token expires, without ever exposing it to page JavaScript.
+  if (refreshToken && refreshExpiresAt && refreshExpiresAt > Date.now()) {
+    store.set(REFRESH_COOKIE, await signSession(refreshToken, refreshExpiresAt), {
+      httpOnly: true,
+      sameSite: "lax",
+      secure,
+      path: "/",
+      maxAge: Math.max(1, Math.floor((refreshExpiresAt - Date.now()) / 1000)),
+    });
+  }
   // The business selection belongs to the previous session; drop it.
   store.delete("bid");
 }
 
 export async function destroySessionCookie(): Promise<void> {
   const store = await cookies();
-  store.set(SESSION_COOKIE, "", {
-    httpOnly: true,
-    sameSite: "lax",
-    secure: await secureCookies(),
-    path: "/",
-    maxAge: 0,
-  });
+  const secure = await secureCookies();
+  store.set(SESSION_COOKIE, "", { httpOnly: true, sameSite: "lax", secure, path: "/", maxAge: 0 });
+  store.set(REFRESH_COOKIE, "", { httpOnly: true, sameSite: "lax", secure, path: "/", maxAge: 0 });
   store.delete("bid");
 }
 

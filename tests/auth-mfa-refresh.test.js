@@ -239,7 +239,13 @@ test('refresh tokens rotate, revoke old bearer tokens and detect reuse', async (
   const newBearer = await api('GET', '/auth/me', undefined, rotated.json.token);
   assert.equal(newBearer.status, 200);
 
-  // Replaying the used refresh token kills the entire family.
+  // A concurrent replay within the grace window is a retry, not theft: two
+  // tabs can share one cookie and race the rotation.
+  const racing = await api('POST', '/auth/refresh', { refresh_token: first.refresh_token });
+  assert.equal(racing.status, 409);
+
+  // Replaying the used refresh token after the grace window kills the family.
+  db.prepare('update refresh_tokens set used_at = used_at - 60000 where used_at is not null').run();
   const replay = await api('POST', '/auth/refresh', { refresh_token: first.refresh_token });
   assert.equal(replay.status, 401);
   assert.match(replay.json.error, /reuse/i);

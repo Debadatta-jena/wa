@@ -1,6 +1,12 @@
 import { NextResponse, type NextRequest } from "next/server";
 
-import { OPS_COOKIE, SESSION_COOKIE, verifySession } from "@/lib/session";
+import {
+  OPS_COOKIE,
+  OPS_REFRESH_COOKIE,
+  REFRESH_COOKIE,
+  SESSION_COOKIE,
+  verifySession,
+} from "@/lib/session";
 
 /**
  * Public paths: the customer chat, the auth pages and the endpoints they call.
@@ -18,16 +24,77 @@ const PUBLIC_PREFIXES = [
   "/pricing",
   "/login",
   "/signup",
+  // Rotates the session itself; must stay reachable with an expired bearer.
+  "/session/refresh",
 ];
+
+/**
+ * Per-request CSP. Next injects a nonce into its own script tags when the
+ * request carries this header, so inline bootstrap scripts run without a
+ * blanket 'unsafe-inline'; `strict-dynamic` lets the framework load its chunks.
+ * Styles still need 'unsafe-inline' (Tailwind/React inline styles).
+ *
+ * Cached public pages (ISR/static HTML) cannot carry a per-request nonce - the
+ * cached markup would keep an old one - so they get the weaker inline policy.
+ * They are public pages with no authenticated data.
+ */
+function contentSecurityPolicy(nonce: string | null): string {
+  const isDev = process.env.NODE_ENV !== "production";
+  const script = nonce
+    ? `'self' 'nonce-${nonce}' 'strict-dynamic'${isDev ? " 'unsafe-eval'" : ""}`
+    : `'self' 'unsafe-inline'${isDev ? " 'unsafe-eval'" : ""}`;
+  return [
+    "default-src 'self'",
+    `script-src ${script}`,
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data: blob:",
+    "font-src 'self' data:",
+    "connect-src 'self'",
+    "frame-ancestors 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
+    "object-src 'none'",
+  ].join("; ");
+}
+
+/** Public pages that are statically generated or ISR-cached (see build manifest). */
+function isCachedPublic(pathname: string): boolean {
+  return ["/pricing", "/demo", "/chat", "/_not-found"].some(
+    (prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`),
+  );
+}
 
 export async function middleware(request: NextRequest) {
   const { pathname, search } = request.nextUrl;
+  const nonce = isCachedPublic(pathname) ? null : btoa(crypto.randomUUID());
+  const csp = contentSecurityPolicy(nonce);
+
+  const requestHeaders = new Headers(request.headers);
+  if (nonce) {
+    requestHeaders.set("x-nonce", nonce);
+    requestHeaders.set("Content-Security-Policy", csp);
+  }
+
+  const proceed = () => {
+    const response = NextResponse.next({ request: { headers: requestHeaders } });
+    response.headers.set("Content-Security-Policy", csp);
+    return response;
+  };
+  const redirect = (url: URL) => {
+    const response = NextResponse.redirect(url);
+    response.headers.set("Content-Security-Policy", csp);
+    return response;
+  };
 
   // The operator console is a separate product with its own cookie and login;
   // a tenant session must never satisfy it (and vice versa).
   if (pathname === "/ops" || pathname.startsWith("/ops/")) {
-    if (pathname === "/ops/login" || pathname.startsWith("/ops/login/")) {
-      return NextResponse.next();
+    if (
+      pathname === "/ops/login" ||
+      pathname.startsWith("/ops/login/") ||
+      pathname === "/ops/session/refresh"
+    ) {
+      return proceed();
     }
     let opsSession = null;
     try {
@@ -36,15 +103,21 @@ export async function middleware(request: NextRequest) {
       opsSession = null;
     }
     if (!opsSession) {
+      // The bearer expired but a refresh token survives: rotate silently.
+      if (request.cookies.get(OPS_REFRESH_COOKIE)?.value) {
+        const refreshUrl = new URL("/ops/session/refresh", request.url);
+        refreshUrl.searchParams.set("next", `${pathname}${search}`);
+        return redirect(refreshUrl);
+      }
       const loginUrl = new URL("/ops/login", request.url);
       loginUrl.searchParams.set("next", `${pathname}${search}`);
-      return NextResponse.redirect(loginUrl);
+      return redirect(loginUrl);
     }
-    return NextResponse.next();
+    return proceed();
   }
 
   if (PUBLIC_PREFIXES.some((prefix) => pathname.startsWith(prefix))) {
-    return NextResponse.next();
+    return proceed();
   }
 
   const token = request.cookies.get(SESSION_COOKIE)?.value;
@@ -59,12 +132,18 @@ export async function middleware(request: NextRequest) {
   }
 
   if (!session) {
+    // Same idea for tenant sessions: rotate with the refresh token if present.
+    if (request.cookies.get(REFRESH_COOKIE)?.value) {
+      const refreshUrl = new URL("/session/refresh", request.url);
+      refreshUrl.searchParams.set("next", `${pathname}${search}`);
+      return redirect(refreshUrl);
+    }
     const loginUrl = new URL("/login", request.url);
     loginUrl.searchParams.set("next", `${pathname}${search}`);
-    return NextResponse.redirect(loginUrl);
+    return redirect(loginUrl);
   }
 
-  return NextResponse.next();
+  return proceed();
 }
 
 export const config = {

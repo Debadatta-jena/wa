@@ -84,6 +84,64 @@ test('subscription updates resolve by subscription id, then deletion cancels', (
   assert.equal(after.plan, 'free');
 });
 
+test('past_due keeps access for a grace week, then stops', () => {
+  const now = Date.now();
+  const fresh = entitlement({ subscription_status: 'past_due', past_due_since: now - 86400000 }, now);
+  assert.equal(fresh.active, true);
+  assert.equal(fresh.reason, 'past_due');
+  assert.ok(fresh.grace_days_left <= 7 && fresh.grace_days_left >= 5);
+
+  const expired = entitlement({ subscription_status: 'past_due', past_due_since: now - 8 * 86400000 }, now);
+  assert.equal(expired.active, false);
+  assert.equal(expired.reason, 'past_due_expired');
+});
+
+test('invoice failure starts the past_due clock once and payment clears it', () => {
+  const row = db.prepare("select * from businesses where phone_number_id='bill_pn_1'").get();
+  applyStripeEvent(db, {
+    type: 'invoice.payment_failed',
+    data: { object: { id: 'in_1', subscription: 'sub_123', customer: 'cus_123', amount_due: 4900, currency: 'usd' } },
+  });
+  const due = db
+    .prepare('select subscription_status as s, past_due_since as since from businesses where id=?')
+    .get(row.id);
+  assert.equal(due.s, 'past_due');
+  assert.ok(due.since > 0);
+
+  // A repeated webhook must not extend the grace window.
+  applyStripeEvent(db, {
+    type: 'customer.subscription.updated',
+    data: { object: { id: 'sub_123', customer: 'cus_123', status: 'past_due' } },
+  });
+  assert.equal(db.prepare('select past_due_since as since from businesses where id=?').get(row.id).since, due.since);
+
+  applyStripeEvent(db, {
+    type: 'invoice.paid',
+    data: { object: { id: 'in_2', subscription: 'sub_123', customer: 'cus_123', amount_paid: 4900, currency: 'usd' } },
+  });
+  const paid = db
+    .prepare('select subscription_status as s, past_due_since as since from businesses where id=?')
+    .get(row.id);
+  assert.equal(paid.s, 'active');
+  assert.equal(paid.since, null);
+});
+
+test('checkout without a plan in metadata keeps the existing plan', () => {
+  const inserted = db
+    .prepare(
+      "insert into businesses(name, phone_number_id, slug, created_at, plan) values('Meta-less Salon','bill_pn_2','meta-less',?, 'starter')",
+    )
+    .run(Date.now());
+  const id = Number(inserted.lastInsertRowid);
+  applyStripeEvent(db, {
+    type: 'checkout.session.completed',
+    data: { object: { customer: 'cus_2', subscription: 'sub_2', metadata: { business_id: String(id) } } },
+  });
+  const row = db.prepare('select plan, subscription_status from businesses where id=?').get(id);
+  assert.equal(row.plan, 'starter');
+  assert.equal(row.subscription_status, 'active');
+});
+
 test('unknown events are ignored and never throw', () => {
   assert.equal(applyStripeEvent(db, { type: 'customer.created', data: { object: {} } }), 0);
   assert.equal(applyStripeEvent(db, {}), 0);

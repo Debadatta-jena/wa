@@ -53,7 +53,12 @@ export async function opsLoginAction(_prev: OpsLoginState, formData: FormData): 
     if (!isPlatformOperator(verified.data.user?.email ?? "")) {
       return { error: "This account is not a platform operator." };
     }
-    await createOpsSessionCookie(verified.data.token, verified.data.expires_at);
+    await createOpsSessionCookie(
+      verified.data.token,
+      verified.data.expires_at,
+      verified.data.refresh_token,
+      verified.data.refresh_expires_at,
+    );
     redirect(next);
   }
 
@@ -77,7 +82,12 @@ export async function opsLoginAction(_prev: OpsLoginState, formData: FormData): 
   }
   if (!result.data.token) return { error: "Unexpected response from the API. Try signing in again." };
 
-  await createOpsSessionCookie(result.data.token, result.data.expires_at);
+  await createOpsSessionCookie(
+    result.data.token,
+    result.data.expires_at,
+    result.data.refresh_token,
+    result.data.refresh_expires_at,
+  );
   redirect(next);
 }
 

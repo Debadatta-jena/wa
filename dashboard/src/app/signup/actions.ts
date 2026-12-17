@@ -32,6 +32,11 @@ export async function signupAction(_prev: SignupState, formData: FormData): Prom
   if (!result.ok) return { error: result.error };
   if (!result.data.token) return { error: "Unexpected response from the API. Try signing up again." };
 
-  await createSessionCookie(result.data.token, result.data.expires_at);
+  await createSessionCookie(
+    result.data.token,
+    result.data.expires_at,
+    result.data.refresh_token,
+    result.data.refresh_expires_at,
+  );
   redirect("/");
 }

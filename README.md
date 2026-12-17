@@ -409,12 +409,15 @@ Accounts, public chat and billing:
   human on failure instead of leaving the customer without an answer. The SaaS owner picks the
   model once for the whole platform: `LLM_PROVIDER=ollama` (local) or `LLM_PROVIDER=openai` with
   `LLM_API_KEY`, `LLM_BASE_URL` and `LLM_MODEL` (any OpenAI-compatible cloud API). Tenants
-  cannot see or change the key or the model.
+  cannot see or change the key or the model. Note that a cloud provider receives the customer
+  messages and business context needed to answer - review its data-retention terms and cover
+  it in your tenant agreement before enabling it; Ollama keeps everything on the box.
 
 ## 8. Backups, deployment & operations
 
 ```bash
 npm run backup        # VACUUM INTO backups/, re-opens + integrity-checks the snapshot, keeps BACKUP_KEEP
+npm run reencrypt-secrets -- --from-fallback   # re-encrypt tenant secrets when you start using a real DATA_ENCRYPTION_KEY
 ```
 
 Set `BACKUP_UPLOAD_CMD` (for example `rclone copy {file} remote:wa-bot-backups/`) to copy

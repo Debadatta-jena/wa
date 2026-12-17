@@ -55,8 +55,15 @@ refresh/rotation mechanism. Both are expected of a production multi-tenant SaaS.
 - Revoking a session (logout, session revoke, revoke-others, password change, 2FA
   toggles, operator reset) also deletes its refresh tokens. Maintenance prunes expired
   refresh tokens and MFA challenges/codes.
-- Bearer cookies in the dashboard remain 7-day sessions (validated against the API on
-  every request) with device management; refresh tokens are available to API clients.
+- The dashboard stores the bearer in the `sid` cookie and the refresh token in a
+  separate httpOnly `rid` cookie (the `/ops` console uses `ops_sid`/`ops_rid` scoped to
+  `/ops`). When the bearer expires, middleware redirects through `/session/refresh`
+  (`/ops/session/refresh`), a route handler that rotates once with `POST /auth/refresh`
+  and sets both cookies again. Device management stays available on the bearer.
+- Rotation races (two tabs sharing one cookie) are handled explicitly: a replay within
+  30 seconds answers `409` instead of revoking the family, and the dashboard retries once
+  before falling back to the login page. Replays after the window still revoke the
+  family.
 
 ## Consequences
 - Users can protect accounts with standard authenticator apps without any new
@@ -64,7 +71,8 @@ refresh/rotation mechanism. Both are expected of a production multi-tenant SaaS.
   reset and re-enrollment is documented in the runbook.
 - Existing databases migrate additively via `create table if not exists` and
   `addColumn` in `src/db.js`.
-- Refresh token reuse detection is intentionally strict (whole family revoked); clients
-  must persist the newest refresh token from each response.
+- Refresh token reuse detection is intentionally strict (whole family revoked after the
+  30-second race window); clients must persist the newest refresh token from each
+  response.
 - Tests cover TOTP/recovery flows, challenge lockout, refresh rotation/reuse, pruning
   and migrate cleanly alongside existing auth tests.

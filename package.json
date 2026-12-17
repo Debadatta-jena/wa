@@ -17,7 +17,8 @@
     "reset-2fa": "node --env-file=.env scripts/reset-2fa.js",
     "preflight": "node scripts/preflight.js",
     "smoke": "node --env-file=.env scripts/smoke.js",
-    "test": "node --test \"tests/*.test.js\""
+    "test": "node --test \"tests/*.test.js\"",
+    "reencrypt-secrets": "node --env-file=.env scripts/reencrypt-secrets.js"
   },
   "dependencies": {
     "better-sqlite3": "^12.11.1",

@@ -6,7 +6,13 @@ import { cache } from "react";
 
 import { apiGetWithToken } from "@/lib/api";
 import { secureCookies } from "@/lib/auth";
-import { OPS_COOKIE, SESSION_TTL_SECONDS, signSession, verifySession } from "@/lib/session";
+import {
+  OPS_COOKIE,
+  OPS_REFRESH_COOKIE,
+  SESSION_TTL_SECONDS,
+  signSession,
+  verifySession,
+} from "@/lib/session";
 
 export const OPS_HOME = "/ops";
 export const OPS_LOGIN_PATH = "/ops/login";
@@ -66,26 +72,37 @@ export async function requireOpsSession(): Promise<OpsSession> {
   return session;
 }
 
-export async function createOpsSessionCookie(token: string, expiresAt?: number): Promise<void> {
+export async function createOpsSessionCookie(
+  token: string,
+  expiresAt?: number,
+  refreshToken?: string,
+  refreshExpiresAt?: number,
+): Promise<void> {
   const store = await cookies();
+  const secure = await secureCookies();
   const expiry = expiresAt && expiresAt > Date.now() ? expiresAt : Date.now() + SESSION_TTL_SECONDS * 1000;
   store.set(OPS_COOKIE, await signSession(token, expiry), {
     httpOnly: true,
     sameSite: "lax",
-    secure: await secureCookies(),
+    secure,
     // Scoped to the operator console: the tenant dashboard never receives it.
     path: "/ops",
     maxAge: Math.max(1, Math.floor((expiry - Date.now()) / 1000)),
   });
+  if (refreshToken && refreshExpiresAt && refreshExpiresAt > Date.now()) {
+    store.set(OPS_REFRESH_COOKIE, await signSession(refreshToken, refreshExpiresAt), {
+      httpOnly: true,
+      sameSite: "lax",
+      secure,
+      path: "/ops",
+      maxAge: Math.max(1, Math.floor((refreshExpiresAt - Date.now()) / 1000)),
+    });
+  }
 }
 
 export async function destroyOpsSessionCookie(): Promise<void> {
   const store = await cookies();
-  store.set(OPS_COOKIE, "", {
-    httpOnly: true,
-    sameSite: "lax",
-    secure: await secureCookies(),
-    path: "/ops",
-    maxAge: 0,
-  });
+  const secure = await secureCookies();
+  store.set(OPS_COOKIE, "", { httpOnly: true, sameSite: "lax", secure, path: "/ops", maxAge: 0 });
+  store.set(OPS_REFRESH_COOKIE, "", { httpOnly: true, sameSite: "lax", secure, path: "/ops", maxAge: 0 });
 }

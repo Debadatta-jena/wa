@@ -841,6 +841,9 @@ app.post('/auth/refresh', wrap(async (req, res) => {
 }));
 
 app.post('/auth/logout', wrap(async (req, res) => {
+  if (!loginLimiter(`logout:ip:${authIp(req)}`)) {
+    return res.status(429).json({ error: 'too many requests, try again later' });
+  }
   const token = parseBearer(req);
   if (token) revokeSession(db, token);
   return res.json({ ok: true });

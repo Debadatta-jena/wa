@@ -328,6 +328,7 @@ addColumn('businesses', 'subscription_status', 'text');
 addColumn('businesses', 'stripe_customer_id', 'text');
 addColumn('businesses', 'stripe_subscription_id', 'text');
 addColumn('businesses', 'trial_ends_at', 'integer');
+addColumn('businesses', 'past_due_since', 'integer');
 addColumn('contacts', 'attributes', 'text');
 addColumn('broadcast_recipients', 'vars', 'text');
 addColumn('broadcasts', 'scheduled_at', 'integer');

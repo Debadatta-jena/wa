@@ -101,13 +101,29 @@ export function limitExceeded(business, field, currentCount) {
   };
 }
 
+/**
+ * How long a `past_due` subscription keeps access while Stripe retries the
+ * payment. After this the account is no longer entitled (data stays readable).
+ */
+export const PAST_DUE_GRACE_MS = 7 * 24 * 3600 * 1000;
+
 /** True while the business may use paid features. */
 export function entitlement(business, now = Date.now()) {
   const status = business?.subscription_status;
   if (status === 'active' || status === 'trialing') return { active: true, reason: status };
   const trialEnds = Number(business?.trial_ends_at) || 0;
   if (!status && trialEnds > now) return { active: true, reason: 'trial', trial_days_left: Math.ceil((trialEnds - now) / 86400000) };
-  if (status === 'past_due') return { active: true, reason: 'past_due' };
+  if (status === 'past_due') {
+    const since = Number(business?.past_due_since) || 0;
+    if (since && now - since > PAST_DUE_GRACE_MS) {
+      return { active: false, reason: 'past_due_expired', grace_ended_at: since + PAST_DUE_GRACE_MS };
+    }
+    return {
+      active: true,
+      reason: 'past_due',
+      grace_days_left: since ? Math.max(0, Math.ceil((since + PAST_DUE_GRACE_MS - now) / 86400000)) : null,
+    };
+  }
   return { active: false, reason: status || 'trial_expired' };
 }
 
@@ -174,8 +190,11 @@ export function applyStripeEvent(db, event) {
   switch (type) {
     case 'checkout.session.completed': {
       id = byBusiness(object.metadata?.business_id)?.id ?? byCustomer(object.customer)?.id ?? null;
+      // Never grant a plan we cannot prove was purchased: without metadata the
+      // existing plan is kept (the subscription events carry the real state).
+      const purchased = PLANS.includes(object.metadata?.plan) ? object.metadata.plan : null;
       fields = {
-        plan: PLANS.includes(object.metadata?.plan) ? object.metadata.plan : 'pro',
+        ...(purchased ? { plan: purchased } : {}),
         subscription_status: 'active',
         stripe_customer_id: object.customer ?? undefined,
         stripe_subscription_id: object.subscription ?? undefined,
@@ -219,6 +238,15 @@ export function applyStripeEvent(db, event) {
   }
 
   const changes = update(id, fields);
+  // Track when the account first became past due: the grace window must not be
+  // extended by every retried Stripe webhook, and it clears on recovery.
+  if (id && fields.subscription_status === 'past_due') {
+    db.prepare(
+      "update businesses set past_due_since=? where id=? and subscription_status='past_due' and past_due_since is null",
+    ).run(Date.now(), id);
+  } else if (id && fields.subscription_status) {
+    db.prepare('update businesses set past_due_since=null where id=?').run(id);
+  }
   recordBillingEvent(db, event, id);
   return changes;
 }

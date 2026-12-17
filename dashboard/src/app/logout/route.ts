@@ -1,7 +1,7 @@
 import { NextResponse, type NextRequest } from "next/server";
 
 import { secureCookies } from "@/lib/auth";
-import { SESSION_COOKIE, verifySession } from "@/lib/session";
+import { REFRESH_COOKIE, SESSION_COOKIE, verifySession } from "@/lib/session";
 
 /**
  * Clear the local cookie and (when possible) revoke the session token at the
@@ -26,6 +26,13 @@ export async function POST(request: NextRequest) {
 
   const response = NextResponse.redirect(new URL("/login", request.url), { status: 303 });
   response.cookies.set(SESSION_COOKIE, "", {
+    httpOnly: true,
+    sameSite: "lax",
+    secure: await secureCookies(),
+    path: "/",
+    maxAge: 0,
+  });
+  response.cookies.set(REFRESH_COOKIE, "", {
     httpOnly: true,
     sameSite: "lax",
     secure: await secureCookies(),

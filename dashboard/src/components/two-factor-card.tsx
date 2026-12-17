@@ -38,7 +38,9 @@ export function TwoFactorCard({ status }: { status: TwoFactorStatus }) {
           <div className="space-y-2 rounded-md border bg-muted/40 p-4">
             <p className="font-medium">Recovery codes (shown once)</p>
             <p className="text-xs text-muted-foreground">
-              Each code can be used once instead of an authenticator code. Store them offline.
+              Each code can be used once instead of an authenticator code. Store them offline. The
+              code you just used is consumed - wait for your app&apos;s next 30-second code before
+              signing in again.
             </p>
             <ul className="grid grid-cols-2 gap-1 font-mono text-xs sm:grid-cols-2">
               {codes.map((code) => (

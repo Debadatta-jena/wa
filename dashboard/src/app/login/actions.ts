@@ -41,7 +41,12 @@ export async function loginAction(_prev: LoginState, formData: FormData): Promis
       return { error: verified.error };
     }
     if (!verified.data.token) return { error: "Unexpected response from the API. Try signing in again." };
-    await createSessionCookie(verified.data.token, verified.data.expires_at);
+    await createSessionCookie(
+      verified.data.token,
+      verified.data.expires_at,
+      verified.data.refresh_token,
+      verified.data.refresh_expires_at,
+    );
     redirect(next);
   }
 
@@ -58,6 +63,11 @@ export async function loginAction(_prev: LoginState, formData: FormData): Promis
   }
   if (!result.data.token) return { error: "Unexpected response from the API. Try signing in again." };
 
-  await createSessionCookie(result.data.token, result.data.expires_at);
+  await createSessionCookie(
+    result.data.token,
+    result.data.expires_at,
+    result.data.refresh_token,
+    result.data.refresh_expires_at,
+  );
   redirect(next);
 }

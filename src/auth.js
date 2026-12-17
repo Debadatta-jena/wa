@@ -15,6 +15,12 @@ export const MIN_PASSWORD_LENGTH = 8;
 export const MAX_PASSWORD_LENGTH = 200;
 export const SESSION_TTL_MS = 7 * 24 * 3600 * 1000;
 export const REFRESH_TTL_MS = 30 * 24 * 3600 * 1000;
+/**
+ * Two tabs (or a page plus its prefetch) can race with the same refresh token.
+ * Within this window a replay answers "retry" instead of assuming theft and
+ * revoking the family; after it, reuse still revokes everything.
+ */
+export const REFRESH_RACE_GRACE_MS = 30_000;
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -131,7 +137,13 @@ export function rotateRefreshToken(db, rawToken, { ip = null, userAgent = null, 
   const row = db.prepare('select * from refresh_tokens where token_hash=?').get(hash);
   if (!row) return { error: 'invalid refresh token', status: 401 };
   if (row.used_at != null) {
-    // Token reuse: assume theft and kill the family.
+    // A concurrent request (second tab, prefetch) can replay the token moments
+    // after a successful rotation. Ask the caller to retry with the new cookie
+    // instead of revoking a legitimate family.
+    if (now - Number(row.used_at) <= REFRESH_RACE_GRACE_MS) {
+      return { error: 'refresh already in progress; retry with the new token', status: 409, retry: true };
+    }
+    // Token reuse after the grace window: assume theft and kill the family.
     db.prepare(
       'delete from user_sessions where token_hash in (select session_token_hash from refresh_tokens where family_id=?)',
     ).run(row.family_id);

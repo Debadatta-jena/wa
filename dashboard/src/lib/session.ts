@@ -11,12 +11,15 @@
  */
 
 export const SESSION_COOKIE = "sid";
+/** Rotating refresh token for the tenant dashboard (separate httpOnly cookie). */
+export const REFRESH_COOKIE = "rid";
 /**
  * The platform operator console has its own cookie (scoped to /ops) so a
  * tenant dashboard session never grants operator access and signing out of one
  * does not sign out of the other.
  */
 export const OPS_COOKIE = "ops_sid";
+export const OPS_REFRESH_COOKIE = "ops_rid";
 /** Mirrors the API session lifetime (7 days). */
 export const SESSION_TTL_SECONDS = 7 * 24 * 60 * 60;
 
