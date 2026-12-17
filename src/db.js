@@ -169,6 +169,28 @@ create table if not exists audit_log(
   detail text,
   ip text,
   ts integer not null);
+-- team inbox: per-conversation ownership/status, internal notes and reusable replies
+create table if not exists conversation_state(
+  business_id integer not null,
+  customer text not null,
+  assigned_user_id integer,
+  status text not null default 'open',
+  created_at integer not null,
+  updated_at integer not null,
+  primary key(business_id, customer));
+create table if not exists conversation_notes(
+  id integer primary key,
+  business_id integer not null,
+  customer text not null,
+  user_id integer,
+  body text not null,
+  created_at integer not null);
+create table if not exists canned_responses(
+  id integer primary key,
+  business_id integer not null,
+  title text not null,
+  body text not null,
+  created_at integer not null);
 `);
 
 // --- schema migrations (additive, safe to run on an existing data.db) ---
@@ -262,6 +284,10 @@ create index if not exists idx_user_sessions_user on user_sessions(user_id);
 create index if not exists idx_user_sessions_expires on user_sessions(expires_at);
 create index if not exists idx_memberships_business on memberships(business_id);
 create index if not exists idx_audit_business_ts on audit_log(business_id, ts);
+create index if not exists idx_conv_state_status on conversation_state(business_id, status, updated_at);
+create index if not exists idx_conv_state_assigned on conversation_state(business_id, assigned_user_id);
+create index if not exists idx_conv_notes on conversation_notes(business_id, customer, id);
+create index if not exists idx_canned_business on canned_responses(business_id, id);
 `);
 
 /** Drop dedupe rows older than the retention window. */

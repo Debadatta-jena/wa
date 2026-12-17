@@ -9,6 +9,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
+import type { CannedResponse } from "@/lib/types";
 
 const initialState: ActionState = {};
 
@@ -20,6 +21,8 @@ interface ReplyComposerProps {
   /** Meta's 24h customer service window. Text/media need it; templates do not. */
   windowOpen: boolean;
   optedOut: boolean;
+  /** Reusable team replies; picking one fills the textarea. */
+  cannedResponses?: CannedResponse[];
 }
 
 const MODES: Array<{ value: Mode; label: string }> = [
@@ -60,7 +63,13 @@ function Tab({
   );
 }
 
-export function ReplyComposer({ businessId, phone, windowOpen, optedOut }: ReplyComposerProps) {
+export function ReplyComposer({
+  businessId,
+  phone,
+  windowOpen,
+  optedOut,
+  cannedResponses = [],
+}: ReplyComposerProps) {
   const [state, formAction, pending] = useActionState(sendReplyAction, initialState);
   const [mode, setMode] = React.useState<Mode>(windowOpen ? "text" : "template");
   const [mediaType, setMediaType] = React.useState("image");
@@ -122,9 +131,40 @@ export function ReplyComposer({ businessId, phone, windowOpen, optedOut }: Reply
 
       {mode === "text" ? (
         <div className="space-y-2">
-          <Label htmlFor="reply-body" className="text-xs">
-            Reply as staff
-          </Label>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <Label htmlFor="reply-body" className="text-xs">
+              Reply as staff
+            </Label>
+            {windowOpen && cannedResponses.length > 0 ? (
+              <div className="flex items-center gap-1.5">
+                <label htmlFor="reply-canned" className="sr-only">
+                  Insert a canned reply
+                </label>
+                <select
+                  id="reply-canned"
+                  defaultValue=""
+                  onChange={(event) => {
+                    const picked = cannedResponses.find(
+                      (item) => String(item.id) === event.target.value,
+                    );
+                    if (picked && bodyRef.current) {
+                      bodyRef.current.value = picked.body;
+                      bodyRef.current.focus();
+                    }
+                    event.target.value = "";
+                  }}
+                  className="h-8 max-w-[13rem] rounded-md border border-input bg-background px-2 text-xs shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  <option value="">Canned reply…</option>
+                  {cannedResponses.map((item) => (
+                    <option key={item.id} value={item.id}>
+                      {item.title}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            ) : null}
+          </div>
           <Textarea
             id="reply-body"
             name="body"

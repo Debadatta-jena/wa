@@ -1,6 +1,9 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 
+import { ConversationControls } from "@/components/conversation-controls";
+import { ConversationNotes } from "@/components/conversation-notes";
+import { CswCountdown } from "@/components/csw-countdown";
 import { PageHeader } from "@/components/page-header";
 import { Pagination } from "@/components/pagination";
 import { ReplyComposer } from "@/components/reply-composer";
@@ -12,10 +15,25 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { EmptyState } from "@/components/ui/empty-state";
 import { apiGet } from "@/lib/api";
 import { isWithin24hWindow } from "@/lib/conversations";
-import { businessTimezone, getContact, getConversations, getPrimaryBusiness } from "@/lib/data";
+import {
+  businessTimezone,
+  getCannedResponses,
+  getContact,
+  getConversationDetail,
+  getConversations,
+  getPrimaryBusiness,
+  getTeam,
+} from "@/lib/data";
 import { formatDate, formatDateTime, formatTime, relativeTime } from "@/lib/format";
 import { PAGE_SIZE, pageFrom, pageOffset, paginationHref } from "@/lib/pagination";
-import type { Contact, Conversation, Message } from "@/lib/types";
+import type {
+  CannedResponse,
+  Contact,
+  Conversation,
+  ConversationNote,
+  Message,
+  TeamMember,
+} from "@/lib/types";
 
 export const dynamic = "force-dynamic";
 
@@ -26,6 +44,19 @@ export const metadata: Metadata = {
 interface PageProps {
   searchParams: Promise<Record<string, string | string[] | undefined>>;
 }
+
+const STATUS_FILTERS = [
+  { value: "", label: "All" },
+  { value: "open", label: "Open" },
+  { value: "pending", label: "Pending" },
+  { value: "resolved", label: "Resolved" },
+] as const;
+
+const ASSIGNED_FILTERS = [
+  { value: "", label: "Everyone" },
+  { value: "me", label: "Assigned to me" },
+  { value: "unassigned", label: "Unassigned" },
+] as const;
 
 function first(value: string | string[] | undefined): string | undefined {
   if (Array.isArray(value)) return value[0];
@@ -50,6 +81,28 @@ function statusBadge(status?: string | null, errorCode?: number | null) {
   }
 }
 
+function conversationStatusBadge(status?: string | null) {
+  switch (status) {
+    case "resolved":
+      return <Badge variant="secondary">resolved</Badge>;
+    case "pending":
+      return <Badge variant="warning">pending</Badge>;
+    default:
+      return <Badge variant="outline">open</Badge>;
+  }
+}
+
+function initialsOf(name?: string | null, fallback?: string): string {
+  const words = String(name ?? "").trim().split(/\s+/).filter(Boolean);
+  if (words.length) {
+    return words
+      .slice(0, 2)
+      .map((word) => word[0]?.toUpperCase() ?? "")
+      .join("");
+  }
+  return (fallback ?? "?").slice(0, 2).toUpperCase();
+}
+
 function newestInboundTs(messages: Message[]): number | null {
   let newest: number | null = null;
   for (const message of messages) {
@@ -59,10 +112,49 @@ function newestInboundTs(messages: Message[]): number | null {
   return newest;
 }
 
+function FilterPills({
+  items,
+  active,
+  hrefFor,
+}: {
+  items: ReadonlyArray<{ value: string; label: string }>;
+  active: string;
+  hrefFor: (value: string) => string;
+}) {
+  return (
+    <div className="flex flex-wrap gap-1">
+      {items.map((item) => {
+        const isActive = item.value === active;
+        return (
+          <Link
+            key={item.value || "all"}
+            href={hrefFor(item.value)}
+            aria-current={isActive ? "true" : undefined}
+            className={`rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors ${
+              isActive
+                ? "bg-foreground text-background"
+                : "text-muted-foreground hover:bg-muted hover:text-foreground"
+            }`}
+          >
+            {item.label}
+          </Link>
+        );
+      })}
+    </div>
+  );
+}
+
 export default async function ConversationsPage({ searchParams }: PageProps) {
   const params = await searchParams;
   const selectedCustomer = first(params.customer);
   const page = pageFrom(params.page);
+  const rawStatus = first(params.status);
+  const statusFilter =
+    rawStatus && STATUS_FILTERS.some((item) => item.value === rawStatus) ? rawStatus : "";
+  const rawAssigned = first(params.assigned);
+  const assignedFilter =
+    rawAssigned && ASSIGNED_FILTERS.some((item) => item.value === rawAssigned) ? rawAssigned : "";
+
   const { business, reachable, error } = await getPrimaryBusiness();
 
   if (!business) {
@@ -83,6 +175,8 @@ export default async function ConversationsPage({ searchParams }: PageProps) {
   const listRes = await getConversations(businessId, {
     limit: PAGE_SIZE + 1,
     offset: pageOffset(page),
+    status: statusFilter || null,
+    assigned: assignedFilter || null,
   });
   const hasMore = listRes.items.length > PAGE_SIZE;
   const conversations = hasMore ? listRes.items.slice(0, PAGE_SIZE) : listRes.items;
@@ -91,13 +185,23 @@ export default async function ConversationsPage({ searchParams }: PageProps) {
   let selectedContact: Contact | null = null;
   let threadError: string | null = null;
   let contactError: string | null = null;
+  let inboxError: string | null = null;
+  let notes: ConversationNote[] = [];
+  let conversationStatus = "open";
+  let assignedUserId: number | null = null;
+  let cswExpiresAt: number | null = null;
+  let team: TeamMember[] = [];
+  let canned: CannedResponse[] = [];
 
   if (selectedCustomer) {
-    const [threadRes, contactRes] = await Promise.all([
+    const [threadRes, contactRes, detailRes, teamLoad, cannedLoad] = await Promise.all([
       apiGet<Message[]>(
         `/admin/businesses/${businessId}/messages?customer=${encodeURIComponent(selectedCustomer)}&limit=200`,
       ),
       getContact(businessId, selectedCustomer),
+      getConversationDetail(businessId, selectedCustomer),
+      getTeam(businessId),
+      getCannedResponses(businessId),
     ]);
 
     if (threadRes.ok) {
@@ -125,6 +229,18 @@ export default async function ConversationsPage({ searchParams }: PageProps) {
     } else {
       contactError = contactRes.error;
     }
+
+    if (detailRes.ok && detailRes.detail) {
+      notes = detailRes.detail.notes;
+      conversationStatus = String(detailRes.detail.state.status || "open");
+      assignedUserId = detailRes.detail.state.assigned_user_id ?? null;
+      cswExpiresAt = detailRes.detail.csw_expires_at ?? null;
+    } else if (!detailRes.notFound) {
+      inboxError = detailRes.error;
+    }
+
+    team = teamLoad;
+    canned = cannedLoad.items;
   }
 
   const optedOut = Boolean(selectedContact?.opted_out);
@@ -135,6 +251,8 @@ export default async function ConversationsPage({ searchParams }: PageProps) {
   // what the API enforces. Fall back to the newest logged user message.
   const selectedWindowTs = selectedContact?.last_inbound_at ?? selected?.lastInboundTs ?? null;
   const windowOpen = isWithin24hWindow(selectedWindowTs, now);
+  const effectiveCsw =
+    cswExpiresAt ?? (selectedWindowTs ? Number(selectedWindowTs) + 24 * 60 * 60 * 1000 : null);
 
   return (
     <>
@@ -166,6 +284,11 @@ export default async function ConversationsPage({ searchParams }: PageProps) {
           {contactError}
         </Alert>
       ) : null}
+      {inboxError ? (
+        <Alert variant="warning" title="Conversation controls unavailable" className="mb-5">
+          {inboxError}
+        </Alert>
+      ) : null}
 
       <div className="grid gap-5 lg:grid-cols-[20rem_minmax(0,1fr)]">
         <Card className={selected ? "hidden lg:block" : undefined}>
@@ -175,19 +298,53 @@ export default async function ConversationsPage({ searchParams }: PageProps) {
             </CardTitle>
           </CardHeader>
           <CardContent className="p-0">
+            <div className="space-y-2 border-b p-3">
+              <FilterPills
+                items={STATUS_FILTERS}
+                active={statusFilter}
+                hrefFor={(value) =>
+                  paginationHref(
+                    "/conversations",
+                    {
+                      ...params,
+                      status: value || undefined,
+                      page: undefined,
+                    },
+                    1,
+                  )
+                }
+              />
+              <FilterPills
+                items={ASSIGNED_FILTERS}
+                active={assignedFilter}
+                hrefFor={(value) =>
+                  paginationHref(
+                    "/conversations",
+                    {
+                      ...params,
+                      assigned: value || undefined,
+                      page: undefined,
+                    },
+                    1,
+                  )
+                }
+              />
+            </div>
             {conversations.length === 0 ? (
               <EmptyState
                 className="m-3 border-0 bg-transparent"
-                title="No conversations yet"
+                title={statusFilter || assignedFilter ? "No matching conversations" : "No conversations yet"}
                 description={
                   listRes.ok
-                    ? "Messages will appear here once customers start chatting with the bot."
+                    ? statusFilter || assignedFilter
+                      ? "Try a different filter, or clear the filters to see every conversation."
+                      : "Messages will appear here once customers start chatting with the bot."
                     : "Messages could not be loaded."
                 }
               />
             ) : (
               <>
-                <ul className="max-h-[65vh] divide-y overflow-y-auto scrollbar-thin">
+                <ul className="max-h-[60vh] divide-y overflow-y-auto scrollbar-thin">
                   {conversations.map((conversation) => {
                     const active = conversation.customer === selectedCustomer;
                     const windowOpenForRow = isWithin24hWindow(conversation.last_inbound_at ?? null, now);
@@ -196,6 +353,7 @@ export default async function ConversationsPage({ searchParams }: PageProps) {
                       { ...params, customer: conversation.customer },
                       page,
                     );
+                    const convStatus = String(conversation.status || "open");
                     return (
                       <li key={conversation.customer}>
                         <Link
@@ -222,11 +380,33 @@ export default async function ConversationsPage({ searchParams }: PageProps) {
                                 : ""}
                               {conversation.last_body}
                             </span>
-                            <span
-                              className={`h-2 w-2 shrink-0 rounded-full ${windowOpenForRow ? "bg-emerald-500" : "bg-zinc-400"}`}
-                              title={windowOpenForRow ? "24h window open" : "24h window closed"}
-                              aria-hidden
-                            />
+                            <span className="flex shrink-0 items-center gap-1.5">
+                              {conversation.notes_count ? (
+                                <span
+                                  title={`${conversation.notes_count} internal note${conversation.notes_count === 1 ? "" : "s"}`}
+                                  className="text-[10px] text-muted-foreground"
+                                >
+                                  📝{conversation.notes_count}
+                                </span>
+                              ) : null}
+                              {conversation.assignee_name ? (
+                                <span
+                                  title={`Assigned to ${conversation.assignee_name}`}
+                                  className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-sky-100 text-[9px] font-semibold text-sky-800 dark:bg-sky-900/50 dark:text-sky-200"
+                                >
+                                  {initialsOf(conversation.assignee_name, conversation.assignee_email ?? undefined)}
+                                </span>
+                              ) : null}
+                              <span
+                                className={`h-2 w-2 rounded-full ${windowOpenForRow ? "bg-emerald-500" : "bg-zinc-400"}`}
+                                title={windowOpenForRow ? "24h window open" : "24h window closed"}
+                                aria-hidden
+                              />
+                              <span className="sr-only">{convStatus}</span>
+                              {convStatus === "pending" ? (
+                                <span className="h-1.5 w-1.5 rounded-full bg-amber-500" title="Pending" aria-hidden />
+                              ) : null}
+                            </span>
                           </span>
                         </Link>
                       </li>
@@ -261,7 +441,10 @@ export default async function ConversationsPage({ searchParams }: PageProps) {
               <CardHeader className="border-b">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="min-w-0">
-                    <CardTitle className="truncate">{selected.name || selected.customer}</CardTitle>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <CardTitle className="truncate">{selected.name || selected.customer}</CardTitle>
+                      {conversationStatusBadge(conversationStatus)}
+                    </div>
                     <p className="text-xs text-muted-foreground">
                       {selected.name ? `${selected.customer} · ` : ""}
                       {selected.messages.length} message{selected.messages.length === 1 ? "" : "s"}
@@ -281,13 +464,27 @@ export default async function ConversationsPage({ searchParams }: PageProps) {
                     {botPaused ? <ResumeBotButton businessId={businessId} phone={selected.customer} /> : null}
                   </div>
                 </div>
-                <p className="text-xs text-muted-foreground">
-                  Last inbound:{` `}
-                  {selectedWindowTs ? formatDateTime(selectedWindowTs, tz) : "none recorded"}
-                </p>
+
+                <div className="mt-2">
+                  <ConversationControls
+                    businessId={businessId}
+                    phone={selected.customer}
+                    status={conversationStatus}
+                    assignedUserId={assignedUserId}
+                    team={team}
+                  />
+                </div>
+
+                <div className="mt-1 flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+                  <span>
+                    Last inbound:{` `}
+                    {selectedWindowTs ? formatDateTime(selectedWindowTs, tz) : "none recorded"}
+                  </span>
+                  <CswCountdown expiresAt={effectiveCsw} />
+                </div>
               </CardHeader>
               <CardContent className="p-4">
-                <div className="max-h-[60vh] space-y-3 overflow-y-auto scrollbar-thin">
+                <div className="max-h-[55vh] space-y-3 overflow-y-auto scrollbar-thin">
                   {selected.messages.map((message, index) => {
                     const previous = selected.messages[index - 1];
                     const showDate = !previous || formatDate(previous.ts, tz) !== formatDate(message.ts, tz);
@@ -335,12 +532,21 @@ export default async function ConversationsPage({ searchParams }: PageProps) {
                   })}
                 </div>
               </CardContent>
+              <div className="border-t bg-amber-50/40 p-4 dark:bg-amber-950/10">
+                <ConversationNotes
+                  businessId={businessId}
+                  phone={selected.customer}
+                  notes={notes}
+                  timezone={tz}
+                />
+              </div>
               <div className="border-t bg-muted/20 p-4">
                 <ReplyComposer
                   businessId={businessId}
                   phone={selected.customer}
                   windowOpen={windowOpen}
                   optedOut={optedOut}
+                  cannedResponses={canned}
                 />
               </div>
             </>

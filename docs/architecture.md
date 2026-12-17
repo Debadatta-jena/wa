@@ -95,13 +95,23 @@ Why this shape:
   `memberships(user_id, business_id, role)`, `invitations` (hashed one-time
   tokens) and `audit_log`. `businesses.slug` is the public chat identifier and is
   backfilled for old rows. See ADR 0007.
+- Team inbox state lives beside the history, not inside it: `conversation_state`
+  (`business_id`, `customer`, `assigned_user_id`, `status`) is created lazily, so
+  existing threads need no migration. An inbound message reopens the thread; a
+  staff reply claims it when unassigned and marks it `pending`. Internal notes
+  (`conversation_notes`) and canned replies (`canned_responses`) are business-scoped
+  and never enter the WhatsApp outbox. CSW expiry is derived from
+  `contacts.last_inbound_at`, so it cannot drift from what the API enforces. See
+  ADR 0009.
 
 ### Authorization matrix
 
 | Capability | Owner | Staff | Platform key |
 |---|---|---|---|
 | Bookings, conversations, contacts, outbox retry | yes | yes | yes |
-| Business settings, schedule, broadcasts | yes | no | yes |
+| Assign conversations, internal notes, canned replies | yes | yes | yes |
+| Schedule (hours, resources, holidays) | yes | yes | yes |
+| Business settings, broadcasts | yes | no | yes |
 | Staff, billing, audit log | yes | no | yes |
 | `wa_token` visible | yes | no (redacted) | yes |
 | Other tenants' data | no | no | yes (operator) |
@@ -121,6 +131,12 @@ Why this shape:
 4. **Sign-in:** `/login` → server action → `POST /auth/login` (scrypt verify,
    per-email/per-IP limits) → opaque token → signed `httpOnly` cookie. The API stores
    only the token's SHA-256; `/auth/me` re-validates it on every dashboard request.
+5. **Inbox action:** Browser → server action → `PATCH /admin/businesses/:id/conversations/:customer`
+   or `POST .../notes` with the user's Bearer session (membership-checked) → one row
+   upsert in `conversation_state` / insert in `conversation_notes` → revalidate
+   `/conversations`. Assignment never touches the outbox, so an internal action can
+   never message a customer. Pages are server-rendered on demand; live push is not
+   required until several agents work the same queue (see ADR 0009).
 
 ## 4. Capacity (measured on the development laptop, loopback, no TLS)
 

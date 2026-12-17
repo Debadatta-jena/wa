@@ -9,13 +9,16 @@ import type {
   Analytics,
   BookingCounts,
   Business,
+  CannedResponse,
   Contact,
+  ConversationDetail,
   ConversationPage,
   Holiday,
   HourWindow,
   Resource,
   Service,
   TagSummary,
+  TeamMember,
   WaitlistEntry,
 } from "@/lib/types";
 
@@ -198,10 +201,23 @@ export interface ConversationLoad {
 /** Paginated inbox: the API groups by customer so pages are always correct. */
 export async function getConversations(
   businessId: number,
-  { limit = 21, offset = 0 }: { limit?: number; offset?: number } = {},
+  {
+    limit = 21,
+    offset = 0,
+    status,
+    assigned,
+  }: {
+    limit?: number;
+    offset?: number;
+    status?: string | null;
+    assigned?: string | null;
+  } = {},
 ): Promise<ConversationLoad> {
+  const query = new URLSearchParams({ limit: String(limit), offset: String(offset) });
+  if (status) query.set("status", status);
+  if (assigned) query.set("assigned", assigned);
   const result = await apiGet<ConversationPage>(
-    `/admin/businesses/${businessId}/conversations?limit=${limit}&offset=${offset}`,
+    `/admin/businesses/${businessId}/conversations?${query.toString()}`,
   );
   if (!result.ok) {
     return { ok: false, items: [], total: 0, error: result.error, notFound: result.notFound };
@@ -214,6 +230,58 @@ export async function getConversations(
     error: null,
     notFound: false,
   };
+}
+
+export interface ConversationDetailLoad {
+  ok: boolean;
+  detail: ConversationDetail | null;
+  error: string | null;
+  notFound: boolean;
+}
+
+/** Assignment, status, CSW expiry and internal notes for one conversation. */
+export async function getConversationDetail(
+  businessId: number,
+  customer: string,
+): Promise<ConversationDetailLoad> {
+  const result = await apiGet<ConversationDetail>(
+    `/admin/businesses/${businessId}/conversations/${encodeURIComponent(customer)}`,
+  );
+  if (!result.ok) {
+    return { ok: false, detail: null, error: result.error, notFound: result.notFound };
+  }
+  const data = result.data;
+  return {
+    ok: true,
+    detail: {
+      customer: data.customer ?? customer,
+      name: data.name ?? null,
+      state: data.state ?? {},
+      assignee: data.assignee ?? null,
+      notes: Array.isArray(data.notes) ? data.notes : [],
+      message_count: Number(data.message_count) || 0,
+      csw_expires_at: data.csw_expires_at ?? null,
+    },
+    error: null,
+    notFound: false,
+  };
+}
+
+/** Team members for the assignment picker. */
+export async function getTeam(businessId: number): Promise<TeamMember[]> {
+  const result = await apiGet<TeamMember[]>(`/admin/businesses/${businessId}/team`);
+  return result.ok && Array.isArray(result.data) ? result.data : [];
+}
+
+/** Reusable replies inserted into the composer. */
+export async function getCannedResponses(
+  businessId: number,
+): Promise<{ ok: boolean; items: CannedResponse[]; error: string | null }> {
+  const result = await apiGet<CannedResponse[]>(
+    `/admin/businesses/${businessId}/canned-responses`,
+  );
+  if (!result.ok) return { ok: false, items: [], error: result.error };
+  return { ok: true, items: Array.isArray(result.data) ? result.data : [], error: null };
 }
 
 /** Tab counts so pagination never hides how many bookings exist. */

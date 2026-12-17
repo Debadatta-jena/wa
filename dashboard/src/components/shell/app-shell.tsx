@@ -31,6 +31,7 @@ interface NavItem {
 const NAV_ITEMS: NavItem[] = [
   { href: "/", label: "Overview", icon: OverviewIcon },
   { href: "/conversations", label: "Conversations", icon: ChatIcon },
+  { href: "/canned", label: "Canned replies", icon: ChatIcon },
   { href: "/bookings", label: "Bookings", icon: CalendarIcon },
   { href: "/schedule", label: "Schedule", icon: ClockIcon },
   { href: "/contacts", label: "Contacts", icon: ContactsIcon },

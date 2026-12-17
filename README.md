@@ -145,7 +145,16 @@ Business routes accept either `x-api-key: $ADMIN_KEY` (platform operator) or
 | `GET` | `/admin/businesses/:id/bookings.csv` | CSV export of the filtered list (`?status=&upcoming=1`), includes price, currency, reference + source |
 | `GET` | `/admin/businesses/:id/analytics` | `?days=7\|30\|90` (default 30, max 365): KPIs, daily series, revenue by service, campaigns, outbox |
 | `GET` | `/admin/businesses/:id/messages` | `?customer=&limit=&offset=` |
-| `GET` | `/admin/businesses/:id/conversations` | paginated inbox: `{ items, total, limit, offset }`, one row per customer |
+| `GET` | `/admin/businesses/:id/conversations` | paginated inbox: `{ items, total, limit, offset }`, one row per customer; filters `?status=open\|pending\|resolved&assigned=me\|unassigned\|<user id>`; rows include assignment, note count and CSW expiry |
+| `GET` | `/admin/businesses/:id/conversations/:customer` | one thread's inbox state, assignee, CSW expiry and internal notes |
+| `PATCH` | `/admin/businesses/:id/conversations/:customer` | `{ status?, assigned_user_id? }`; assignee must be a member, `null` unassigns |
+| `GET` | `/admin/businesses/:id/conversations/:customer/notes` | internal notes, newest first |
+| `POST` | `/admin/businesses/:id/conversations/:customer/notes` | `{ body }` - private team note, never sent on WhatsApp |
+| `GET` | `/admin/businesses/:id/team` | members for the assignment picker (no secrets) |
+| `GET` | `/admin/businesses/:id/canned-responses` | reusable team replies |
+| `POST` | `/admin/businesses/:id/canned-responses` | `{ title, body }` |
+| `PATCH` | `/admin/businesses/:id/canned-responses/:cannedId` | partial update |
+| `DELETE` | `/admin/businesses/:id/canned-responses/:cannedId` | |
 | `GET` | `/admin/businesses/:id/contacts` | `?tag=&limit=&offset=`, newest activity first; each row includes `tags[]` |
 | `GET` | `/admin/businesses/:id/contacts.csv` | CSV export (`?tag=`), one row per contact incl. tags |
 | `GET` | `/admin/businesses/:id/calendar` | `{ business_id, token, path }` - signed, read-only feed link |

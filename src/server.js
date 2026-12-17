@@ -20,6 +20,7 @@ import {
 } from './whatsapp.js';
 import { extractInboundText, statusUpdate, describeUnsupported } from './inbound.js';
 import {
+  WINDOW_MS,
   automationPaused,
   classifyOptOut,
   getContact,
@@ -309,6 +310,7 @@ async function processMessage(business, message, profileName) {
   // outbox always agree on one phone format (no "+", spaces or dashes).
   const from = normalizePhone(message.from) || String(message.from);
   const contact = touchContact(business.id, from, profileName);
+  markInboundConversation(business.id, from);
   const text = extractInboundText(message, business.timezone);
 
   // opt-out / opt-in keywords are handled before the bot ever sees the message
@@ -432,6 +434,7 @@ app.post(
     if (!business) return res.status(404).json({ error: 'unknown business' });
 
     touchContact(business.id, from);
+    markInboundConversation(business.id, from);
     const opt = classifyOptOut(text);
     if (opt === 'out') {
       setOptOut(business.id, from, true);
@@ -1287,18 +1290,161 @@ app.get('/admin/businesses/:id/messages', authenticate, businessAccess, (req, re
     : res.json(db.prepare('select * from messages where business_id=? order by id desc limit ? offset ?').all(id, limit, offset));
 });
 
+// ---------------------------------------------------------------------------
+// Shared team inbox: conversation ownership, status, internal notes and canned
+// replies. A conversation is identified by (business, customer phone); state
+// rows are created lazily so existing message history needs no migration.
+// ---------------------------------------------------------------------------
+const CONVERSATION_STATUSES = ['open', 'pending', 'resolved'];
+const MAX_NOTE_LENGTH = 4000;
+const MAX_CANNED_TITLE = 80;
+const MAX_CANNED_BODY = 4096;
+
+function conversationState(businessId, customer) {
+  return (
+    db
+      .prepare('select * from conversation_state where business_id=? and customer=?')
+      .get(businessId, String(customer)) || null
+  );
+}
+
+function ensureConversationState(businessId, customer) {
+  const now = Date.now();
+  db.prepare(
+    `insert into conversation_state(business_id,customer,status,created_at,updated_at) values(?,?,'open',?,?)
+     on conflict(business_id, customer) do nothing`,
+  ).run(businessId, String(customer), now, now);
+  return conversationState(businessId, customer);
+}
+
+/** Inbound messages (re)open a conversation so it surfaces in the team queue. */
+function markInboundConversation(businessId, customer) {
+  ensureConversationState(businessId, customer);
+  db.prepare(
+    "update conversation_state set status='open', updated_at=? where business_id=? and customer=?",
+  ).run(Date.now(), businessId, String(customer));
+}
+
+/** A staff reply moves the thread to 'pending' and claims it when unassigned. */
+function markStaffReply(businessId, customer, userId) {
+  ensureConversationState(businessId, customer);
+  db.prepare(
+    `update conversation_state set
+       status='pending',
+       assigned_user_id=coalesce(assigned_user_id, ?),
+       updated_at=?
+     where business_id=? and customer=?`,
+  ).run(userId ?? null, Date.now(), businessId, String(customer));
+}
+
+/** Business members who can be assigned a conversation. Never includes secrets. */
+function teamMembers(businessId) {
+  return db
+    .prepare(
+      `select u.id, u.name, u.email, m.role
+       from memberships m join users u on u.id = m.user_id
+       where m.business_id=?
+       order by case when m.role='owner' then 0 else 1 end,
+                u.name is null, u.name, u.email`,
+    )
+    .all(businessId);
+}
+
+function assigneeFor(businessId, userId) {
+  if (!userId) return null;
+  return (
+    db
+      .prepare(
+        `select u.id, u.name, u.email, m.role
+         from users u join memberships m on m.user_id = u.id
+         where u.id=? and m.business_id=?`,
+      )
+      .get(userId, businessId) || null
+  );
+}
+
+/** Resolve a conversation URL param to a customer that actually has history. */
+function conversationOr404(req, res) {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return null;
+  const customer = normalizePhone(req.params.customer);
+  if (!/^\d{6,32}$/.test(customer)) {
+    res.status(400).json({ error: 'invalid customer phone' });
+    return null;
+  }
+  const exists = db
+    .prepare('select 1 from messages where business_id=? and customer=? limit 1')
+    .get(business.id, customer);
+  if (!exists) {
+    res.status(404).json({ error: 'not found' });
+    return null;
+  }
+  return { business, customer };
+}
+
 /**
- * Paginated inbox: one row per customer with their latest message and the
- * contact flags the dashboard needs. Grouping on the server keeps pagination
+ * Paginated inbox: one row per customer with their latest message, contact
+ * flags, assignment and CSW expiry. Grouping on the server keeps pagination
  * correct no matter how many messages a customer has written.
+ *
+ * Filters: `status=open|pending|resolved`, `assigned=me|unassigned|<user id>`.
  */
 app.get('/admin/businesses/:id/conversations', authenticate, businessAccess, (req, res) => {
   const business = businessOr404(req.params.id, res);
   if (!business) return;
   const { limit, offset } = page(req.query);
-  const total = Number(
-    db.prepare('select count(distinct customer) as c from messages where business_id=?').get(business.id)?.c,
-  ) || 0;
+
+  const status = req.query.status === undefined ? null : String(req.query.status);
+  if (status !== null && !CONVERSATION_STATUSES.includes(status)) {
+    return res.status(400).json({ error: `status must be one of ${CONVERSATION_STATUSES.join(', ')}` });
+  }
+
+  const rawAssigned = req.query.assigned === undefined ? null : String(req.query.assigned);
+  let assigned = null;
+  if (rawAssigned !== null && rawAssigned !== '' && rawAssigned !== 'all') {
+    if (rawAssigned === 'me') {
+      if (req.auth?.kind !== 'user') {
+        return res.status(400).json({ error: 'assigned=me needs a signed-in user' });
+      }
+      assigned = { kind: 'user', userId: req.auth.user.id };
+    } else if (rawAssigned === 'unassigned') {
+      assigned = { kind: 'unassigned' };
+    } else {
+      const userId = parseId(rawAssigned);
+      if (!userId) {
+        return res.status(400).json({ error: 'assigned must be me, unassigned or a member id' });
+      }
+      assigned = { kind: 'user', userId };
+    }
+  }
+
+  const where = ['m.business_id = ?'];
+  const args = [business.id];
+  if (status) {
+    where.push("coalesce(s.status, 'open') = ?");
+    args.push(status);
+  }
+  if (assigned?.kind === 'user') {
+    where.push('s.assigned_user_id = ?');
+    args.push(assigned.userId);
+  } else if (assigned?.kind === 'unassigned') {
+    where.push('s.assigned_user_id is null');
+  }
+  const whereSql = where.join(' and ');
+
+  const total =
+    Number(
+      db
+        .prepare(
+          `select count(distinct m.customer) as c
+           from messages m
+           left join conversation_state s
+             on s.business_id = m.business_id and s.customer = m.customer
+           where ${whereSql}`,
+        )
+        .get(...args)?.c,
+    ) || 0;
+
   const items = db
     .prepare(
       `select m.customer,
@@ -1313,16 +1459,244 @@ app.get('/admin/businesses/:id/conversations', authenticate, businessAccess, (re
               m.ts as last_ts,
               m.status as last_status,
               m.error_code as last_error_code,
-              (select count(*) from messages x where x.business_id=m.business_id and x.customer=m.customer) as message_count
+              (select count(*) from messages x where x.business_id=m.business_id and x.customer=m.customer) as message_count,
+              coalesce(s.status, 'open') as status,
+              s.assigned_user_id,
+              u.name as assignee_name,
+              u.email as assignee_email,
+              (select count(*) from conversation_notes n
+                where n.business_id=m.business_id and n.customer=m.customer) as notes_count,
+              case when c.last_inbound_at is not null then c.last_inbound_at + ? else null end as csw_expires_at
        from messages m
        join (select customer, max(id) as id from messages where business_id=? group by customer) latest
          on latest.id = m.id
        left join contacts c on c.business_id = m.business_id and c.phone = m.customer
+       left join conversation_state s
+         on s.business_id = m.business_id and s.customer = m.customer
+       left join users u on u.id = s.assigned_user_id
+       where ${whereSql}
        order by m.ts desc, m.id desc
        limit ? offset ?`,
     )
-    .all(business.id, limit, offset);
+    .all(WINDOW_MS, business.id, ...args, limit, offset);
+
   return res.json({ items, total, limit, offset });
+});
+
+/** Members available in the assignment picker (no passwords, no WhatsApp tokens). */
+app.get('/admin/businesses/:id/team', authenticate, businessAccess, (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+  const me = req.auth?.kind === 'user' ? req.auth.user.id : null;
+  return res.json(teamMembers(business.id).map((member) => ({ ...member, is_me: member.id === me })));
+});
+
+/** One conversation's inbox state plus its internal notes. */
+app.get('/admin/businesses/:id/conversations/:customer', authenticate, businessAccess, (req, res) => {
+  const ctx = conversationOr404(req, res);
+  if (!ctx) return;
+  const { business, customer } = ctx;
+  const state = ensureConversationState(business.id, customer);
+  const contact = getContact(business.id, customer);
+  const assignee = assigneeFor(business.id, state.assigned_user_id);
+  const notes = db
+    .prepare(
+      `select n.*, u.name as user_name, u.email as user_email
+       from conversation_notes n left join users u on u.id = n.user_id
+       where n.business_id=? and n.customer=?
+       order by n.id desc limit 50`,
+    )
+    .all(business.id, customer);
+  const messageCount =
+    Number(
+      db
+        .prepare('select count(*) as c from messages where business_id=? and customer=?')
+        .get(business.id, customer)?.c,
+    ) || 0;
+
+  return res.json({
+    customer,
+    name: contact?.name ?? null,
+    state: {
+      ...state,
+      assignee_name: assignee?.name || assignee?.email || null,
+    },
+    assignee,
+    notes,
+    message_count: messageCount,
+    csw_expires_at: contact?.last_inbound_at ? Number(contact.last_inbound_at) + WINDOW_MS : null,
+  });
+});
+
+/** Assign a conversation and/or move it between open, pending and resolved. */
+app.patch('/admin/businesses/:id/conversations/:customer', authenticate, businessAccess, (req, res) => {
+  const ctx = conversationOr404(req, res);
+  if (!ctx) return;
+  const { business, customer } = ctx;
+  ensureConversationState(business.id, customer);
+
+  const updates = {};
+  if (req.body?.status !== undefined) {
+    const status = String(req.body.status);
+    if (!CONVERSATION_STATUSES.includes(status)) {
+      return res.status(400).json({ error: `status must be one of ${CONVERSATION_STATUSES.join(', ')}` });
+    }
+    updates.status = status;
+  }
+  if (req.body?.assigned_user_id !== undefined) {
+    const raw = req.body.assigned_user_id;
+    if (raw === null || raw === '' || raw === 0) {
+      updates.assigned_user_id = null;
+    } else {
+      const userId = parseId(raw);
+      if (!userId) return res.status(400).json({ error: 'assigned_user_id must be a member id or null' });
+      if (!assigneeFor(business.id, userId)) {
+        return res.status(400).json({ error: 'assignee is not a member of this business' });
+      }
+      updates.assigned_user_id = userId;
+    }
+  }
+  const keys = Object.keys(updates);
+  if (!keys.length) return res.status(400).json({ error: 'nothing to update' });
+
+  updates.updated_at = Date.now();
+  const columns = Object.keys(updates);
+  db.prepare(
+    `update conversation_state set ${columns.map((column) => `${column}=?`).join(', ')}
+     where business_id=? and customer=?`,
+  ).run(...columns.map((column) => updates[column]), business.id, customer);
+
+  logAudit(db, req, {
+    businessId: business.id,
+    action: 'conversation_updated',
+    entity: 'conversation',
+    entityId: customer,
+    detail: updates,
+  });
+
+  const state = conversationState(business.id, customer);
+  const assignee = assigneeFor(business.id, state.assigned_user_id);
+  return res.json({ customer, state: { ...state, assignee_name: assignee?.name || assignee?.email || null }, assignee });
+});
+
+/** Internal notes: visible to the team, never sent to the customer. */
+app.get('/admin/businesses/:id/conversations/:customer/notes', authenticate, businessAccess, (req, res) => {
+  const ctx = conversationOr404(req, res);
+  if (!ctx) return;
+  return res.json(
+    db
+      .prepare(
+        `select n.*, u.name as user_name, u.email as user_email
+         from conversation_notes n left join users u on u.id = n.user_id
+         where n.business_id=? and n.customer=? order by n.id desc limit 200`,
+      )
+      .all(ctx.business.id, ctx.customer),
+  );
+});
+
+app.post('/admin/businesses/:id/conversations/:customer/notes', authenticate, businessAccess, (req, res) => {
+  const ctx = conversationOr404(req, res);
+  if (!ctx) return;
+  const body = typeof req.body?.body === 'string' ? req.body.body.trim() : '';
+  if (!body) return res.status(400).json({ error: 'note body is required' });
+  if (body.length > MAX_NOTE_LENGTH) {
+    return res.status(400).json({ error: `note body must be ${MAX_NOTE_LENGTH} characters or fewer` });
+  }
+
+  const userId = req.auth?.kind === 'user' ? req.auth.user.id : null;
+  const result = db
+    .prepare('insert into conversation_notes(business_id,customer,user_id,body,created_at) values(?,?,?,?,?)')
+    .run(ctx.business.id, ctx.customer, userId, body, Date.now());
+  const note = db
+    .prepare(
+      `select n.*, u.name as user_name, u.email as user_email
+       from conversation_notes n left join users u on u.id = n.user_id
+       where n.id=?`,
+    )
+    .get(result.lastInsertRowid);
+  return res.status(201).json(note);
+});
+
+// Reusable replies, managed by any team member and inserted into the composer.
+const cannedSelect = `
+  select id, business_id, title, body, created_at
+  from canned_responses
+`;
+
+app.get('/admin/businesses/:id/canned-responses', authenticate, businessAccess, (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+  return res.json(db.prepare(`${cannedSelect} where business_id=? order by title`).all(business.id));
+});
+
+function parseCannedInput(body, res, { partial = false } = {}) {
+  const updates = {};
+  if (body?.title !== undefined) {
+    const title = String(body.title).trim();
+    if (!title || title.length > MAX_CANNED_TITLE) {
+      res.status(400).json({ error: `title must be 1-${MAX_CANNED_TITLE} characters` });
+      return null;
+    }
+    updates.title = title;
+  }
+  if (body?.body !== undefined) {
+    const text = String(body.body).trim();
+    if (!text || text.length > MAX_CANNED_BODY) {
+      res.status(400).json({ error: `body must be 1-${MAX_CANNED_BODY} characters` });
+      return null;
+    }
+    updates.body = text;
+  }
+  if (!partial && (!updates.title || !updates.body)) {
+    res.status(400).json({ error: 'title and body are required' });
+    return null;
+  }
+  if (partial && !Object.keys(updates).length) {
+    res.status(400).json({ error: 'nothing to update' });
+    return null;
+  }
+  return updates;
+}
+
+app.post('/admin/businesses/:id/canned-responses', authenticate, businessAccess, (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+  const input = parseCannedInput(req.body, res);
+  if (!input) return;
+  const result = db
+    .prepare('insert into canned_responses(business_id,title,body,created_at) values(?,?,?,?)')
+    .run(business.id, input.title, input.body, Date.now());
+  return res.status(201).json(db.prepare('select * from canned_responses where id=?').get(result.lastInsertRowid));
+});
+
+app.patch('/admin/businesses/:id/canned-responses/:cannedId', authenticate, businessAccess, (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+  const cannedId = parseId(req.params.cannedId);
+  if (!cannedId) return res.status(400).json({ error: 'invalid canned response id' });
+  const row = db
+    .prepare('select * from canned_responses where id=? and business_id=?')
+    .get(cannedId, business.id);
+  if (!row) return res.status(404).json({ error: 'not found' });
+  const input = parseCannedInput(req.body, res, { partial: true });
+  if (!input) return;
+  const columns = Object.keys(input);
+  db.prepare(
+    `update canned_responses set ${columns.map((column) => `${column}=?`).join(', ')} where id=?`,
+  ).run(...columns.map((column) => input[column]), cannedId);
+  return res.json(db.prepare('select * from canned_responses where id=?').get(cannedId));
+});
+
+app.delete('/admin/businesses/:id/canned-responses/:cannedId', authenticate, businessAccess, (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+  const cannedId = parseId(req.params.cannedId);
+  if (!cannedId) return res.status(400).json({ error: 'invalid canned response id' });
+  const result = db
+    .prepare('delete from canned_responses where id=? and business_id=?')
+    .run(cannedId, business.id);
+  if (result.changes === 0) return res.status(404).json({ error: 'not found' });
+  return res.status(204).end();
 });
 
 // ---------------------------------------------------------------------------
@@ -1795,6 +2169,10 @@ app.post('/admin/businesses/:id/messages', authenticate, businessAccess, (req, r
     .prepare("insert into messages(business_id,customer,role,body,ts,author) values(?,?,?,?,?,?)")
     .run(business.id, to, 'assistant', logBody, ts, 'human');
   const messageId = Number(inserted.lastInsertRowid);
+  // Inbox bookkeeping: replying claims the conversation if unowned and marks it
+  // pending (waiting on the customer). Only a signed-in user can be assigned.
+  const replyingUserId = req.auth?.kind === 'user' ? req.auth.user.id : null;
+  markStaffReply(business.id, to, replyingUserId);
 
   const jobId = enqueue({
     businessId: business.id,
@@ -1807,6 +2185,13 @@ app.post('/admin/businesses/:id/messages', authenticate, businessAccess, (req, r
   metrics.inc(`human_${kind}_queued`);
   const pausedUntil = pauseAutomation(business.id, to)?.automation_paused_until ?? null;
   worker?.kick();
+  logAudit(db, req, {
+    businessId: business.id,
+    action: 'staff_reply',
+    entity: 'conversation',
+    entityId: to,
+    detail: { kind, message_id: messageId },
+  });
 
   return res.status(202).json({ id: messageId, jobId, status: 'queued', kind, ts, pausedUntil });
 });

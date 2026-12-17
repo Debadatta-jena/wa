@@ -153,6 +153,63 @@ export interface ConversationRow {
   last_status?: string | null;
   last_error_code?: number | null;
   message_count: number;
+  /** Inbox workflow state; defaults to "open" when never touched. */
+  status?: ConversationStatus | string | null;
+  assigned_user_id?: number | null;
+  assignee_name?: string | null;
+  assignee_email?: string | null;
+  notes_count?: number | null;
+  /** Epoch ms when Meta's 24h customer service window closes (last inbound + 24h). */
+  csw_expires_at?: number | null;
+}
+
+export type ConversationStatus = "open" | "pending" | "resolved";
+
+export interface ConversationState {
+  business_id?: number;
+  customer?: string;
+  assigned_user_id?: number | null;
+  status?: ConversationStatus | string | null;
+  created_at?: number | null;
+  updated_at?: number | null;
+  assignee_name?: string | null;
+}
+
+export interface ConversationNote {
+  id: number;
+  business_id?: number;
+  customer?: string;
+  user_id?: number | null;
+  body: string;
+  created_at: number;
+  user_name?: string | null;
+  user_email?: string | null;
+}
+
+export interface TeamMember {
+  id: number;
+  name?: string | null;
+  email: string;
+  role: string;
+  is_me?: boolean;
+}
+
+export interface ConversationDetail {
+  customer: string;
+  name?: string | null;
+  state: ConversationState;
+  assignee?: TeamMember | null;
+  notes: ConversationNote[];
+  message_count: number;
+  csw_expires_at?: number | null;
+}
+
+export interface CannedResponse {
+  id: number;
+  business_id?: number;
+  title: string;
+  body: string;
+  created_at?: number;
 }
 
 export interface ConversationPage {

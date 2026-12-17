@@ -14,6 +14,9 @@ if (existing) {
   ).run(existing.id);
   db.prepare('delete from broadcasts where business_id=?').run(existing.id);
   db.prepare('delete from contacts where business_id=?').run(existing.id);
+  db.prepare('delete from conversation_state where business_id=?').run(existing.id);
+  db.prepare('delete from conversation_notes where business_id=?').run(existing.id);
+  db.prepare('delete from canned_responses where business_id=?').run(existing.id);
   db.prepare('delete from contact_tags where business_id=?').run(existing.id);
   db.prepare('delete from waitlist where business_id=?').run(existing.id);
   db.prepare('delete from holidays where business_id=?').run(existing.id);
@@ -235,5 +238,16 @@ for (const [index, phone] of ['919800000001', '919800000002', '919800000003', '9
     slot(-5, 18),
   );
 }
+
+// Reusable replies for the shared team inbox.
+const canned = [
+  ['Opening hours', 'We are open Monday to Saturday, 9:00-18:00. Reply "book" with a service and time to reserve a slot.'],
+  ['Directions', 'We are at 12 Main Street, first floor. Free parking is available behind the building.'],
+  ['Cancellation policy', 'You can cancel or reschedule any time up to 2 hours before your appointment - just reply "cancel".'],
+];
+const insertCanned = db.prepare(
+  'insert into canned_responses(business_id,title,body,created_at) values(?,?,?,?)',
+);
+for (const [title, body] of canned) insertCanned.run(businessId, title, body, slot(-10, 9));
 
 console.log(`Demo business created (id=${businessId}, phone_number_id=demo)`);
