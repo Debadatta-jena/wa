@@ -212,6 +212,34 @@ test('public chat profile and booking work without a key and stay scoped', async
   assert.ok(list.json.some((row) => row.reference === booking.json.reference));
 });
 
+test('the public chat assistant answers without writing to the tenant inbox', async () => {
+  const before = await api('GET', `/admin/businesses/${owner.businessId}/conversations`, undefined, { token: owner.token });
+  assert.equal(before.status, 200, before.text);
+
+  const kb = await api('POST', `/admin/businesses/${owner.businessId}/knowledge`, {
+    question: 'Do you have parking?',
+    answer: 'Yes, free parking behind the building.',
+    keywords: ['parking'],
+  }, { token: owner.token });
+  assert.equal(kb.status, 201, kb.text);
+
+  const known = await api('POST', `/public/businesses/${owner.slug}/chat`, { text: 'is there parking?' });
+  assert.equal(known.status, 200, known.text);
+  assert.match(known.json.reply, /free parking/i);
+
+  // No LLM is reachable in tests: the answer degrades politely, and because
+  // this is an anonymous visitor no handoff lands in the tenant inbox.
+  const unknown = await api('POST', `/public/businesses/${owner.slug}/chat`, { text: 'do you groom alpacas?' });
+  assert.equal(unknown.status, 200, unknown.text);
+  assert.ok(unknown.json.reply.length > 0);
+
+  const after = await api('GET', `/admin/businesses/${owner.businessId}/conversations`, undefined, { token: owner.token });
+  assert.equal(after.json.total, before.json.total);
+
+  assert.equal((await api('POST', `/public/businesses/${owner.slug}/chat`, { text: '' })).status, 400);
+  assert.equal((await api('POST', '/public/businesses/does-not-exist/chat', { text: 'hi' })).status, 404);
+});
+
 test('password reset is single use and revokes old sessions', async () => {
   const request = await api('POST', '/auth/password/reset-request', { email: 'owner@example.com' });
   assert.equal(request.status, 200);

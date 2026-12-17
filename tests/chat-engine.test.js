@@ -42,11 +42,12 @@ const now = Date.UTC(2026, 11, 14, 4, 30);
 const wall = wallClock(now, profile.timezone);
 const idle = { step: 'idle' };
 
-test('greeting names the business and offers the three jobs', () => {
+test('greeting names the business and offers what it can do', () => {
   const [message] = greeting(profile);
   assert.match(message, /Glow Studio/);
-  assert.match(message, /book an appointment/);
+  assert.match(message, /bookings/);
   assert.match(message, /opening hours/);
+  assert.match(message, /prices/);
 });
 
 test('money and clock labels are customer friendly', () => {
@@ -270,7 +271,7 @@ test('prices, hours, location and hand-off are answered without leaving idle', (
   assert.match(reply.messages.join('\n'), /12 Main Street/);
 
   reply = respond(profile, idle, 'can I speak to a person?', now);
-  assert.match(reply.messages.join('\n'), /team member/);
+  assert.match(reply.messages.join('\n'), /can't transfer this chat to a person/);
 });
 
 test('reset and thanks are handled gracefully', () => {
@@ -284,5 +285,32 @@ test('reset and thanks are handled gracefully', () => {
 test('unknown input falls back to an offer instead of a dead end', () => {
   const reply = respond(profile, idle, 'asdfgh', now);
   assert.equal(reply.state.step, 'idle');
-  assert.match(reply.messages.join('\n'), /bookings, prices and opening hours/);
+  assert.equal(reply.fallback, true);
+  assert.match(reply.messages.join('\n'), /bookings, opening hours, prices and shop details/);
+});
+
+test('shop and product questions use the configured details', () => {
+  let reply = respond(profile, idle, 'what is your product?', now);
+  assert.match(reply.messages.join('\n'), /Haircut/);
+  assert.equal(reply.state.step, 'service');
+
+  reply = respond(profile, idle, 'tell me details about your shop', now);
+  const text = reply.messages.join('\n');
+  assert.match(text, /12 Main Street/);
+  assert.match(text, /Haircut/);
+  assert.match(text, /open/i);
+});
+
+test('a profile with no services degrades honestly instead of looping', () => {
+  const empty = { ...profile, services: [], info: '' };
+  assert.match(greeting(empty)[0], /opening hours/);
+  assert.doesNotMatch(greeting(empty)[0], /book an appointment/);
+
+  let reply = respond(empty, idle, 'what is your product?', now);
+  assert.match(reply.messages.join('\n'), /hasn't listed services/);
+  assert.match(reply.messages.join('\n'), /Mon–Sat/);
+
+  reply = respond(empty, idle, 'book', now);
+  assert.match(reply.messages.join('\n'), /can't take appointments/);
+  assert.equal(reply.state.step, 'idle');
 });

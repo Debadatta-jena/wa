@@ -38,8 +38,10 @@ example `http://localhost:3100/demo` in the Docker stack, or
 `https://<your-domain>/demo` in production). It is the real
 customer chat window rendered with a sample business ("Glow Studio") entirely in
 the browser: booking, prices, hours and location all work, but a confirmed booking
-is never sent to the API. Use it when showing a client how the product feels without
-touching their data. Real customer chats live at `/chat/<business-slug>`.
+is never sent to the API. Free-text questions the scripted engine cannot answer are
+answered by the local AI model through the read-only public chat endpoint. Use it
+when showing a client how the product feels without touching their data. Real
+customer chats live at `/chat/<business-slug>` and get the same AI fallback.
 
 Run the full pipeline (webhook -> bot -> outbox -> sender) against the demo number:
 
@@ -326,6 +328,7 @@ Accounts, public chat and billing:
 | `POST` | `/webhooks/stripe` | signature-verified Stripe events (plan entitlements) |
 | `GET` | `/public/businesses/:slug` | public chat profile (no credentials, cacheable) |
 | `POST` | `/public/businesses/:slug/bookings` | public booking from `{ service, date, minutes, name, phone }`; rate-limited |
+| `POST` | `/public/businesses/:slug/chat` | stateless assistant answer `{ text }` for the public web chat: same flows/KB/LLM as WhatsApp, no messages or handoffs written; rate-limited |
 
 ## 6. Scheduling model
 

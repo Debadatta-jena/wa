@@ -1,7 +1,7 @@
 import express from 'express';
 import crypto from 'node:crypto';
 import db from './db.js';
-import { handle, svcs } from './bot.js';
+import { answer, handle, svcs } from './bot.js';
 import { serial } from './queue.js';
 import { config, assertConfig } from './config.js';
 import { validateBusinessInput } from './validate.js';
@@ -1375,6 +1375,8 @@ app.post('/auth/password/reset', wrap(async (req, res) => {
 // ---------------------------------------------------------------------------
 const publicBookingIpLimiter = createLimiter({ windowMs: 10 * 60 * 1000, max: 20 });
 const publicBookingBusinessLimiter = createLimiter({ windowMs: 60 * 60 * 1000, max: 300, maxKeys: 1000 });
+// AI answers cost a model call, so the public chat preview is limited harder.
+const publicChatIpLimiter = createLimiter({ windowMs: 10 * 60 * 1000, max: 30 });
 
 // Public plan catalogue for the pricing page. Limits and checkout availability
 // only - never secrets, Stripe price ids or account data.
@@ -1454,6 +1456,26 @@ app.post('/public/businesses/:slug/bookings', (req, res) => {
   });
   return res.status(result.created ? 201 : 200).json(result.booking);
 });
+
+// Stateless assistant preview for the public web chat: the same keyword flows,
+// knowledge base and LLM as WhatsApp, but a visitor can never write messages,
+// notes or handoffs into the tenant's inbox (allowHandoff: false).
+app.post('/public/businesses/:slug/chat', wrap(async (req, res) => {
+  const slug = String(req.params.slug ?? '').trim().slice(0, 80);
+  const business = db.prepare('select * from businesses where slug=?').get(slug);
+  if (!business) return res.status(404).json({ error: 'not found' });
+  if (!publicChatIpLimiter(`${authIp(req)}:${slug}`)) {
+    res.setHeader('Retry-After', '60');
+    return res.status(429).json({ error: 'too many messages, please try again later' });
+  }
+  const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+  if (!text) return res.status(400).json({ error: 'text is required' });
+  if (text.length > 1000) return res.status(400).json({ error: 'text must be 1000 characters or fewer' });
+
+  const ctx = { allowHandoff: false };
+  const reply = await answer(business, `web:${authIp(req)}`, text, ctx);
+  return res.json({ reply, quick_replies: ctx.quickReplies ?? [] });
+}));
 
 // Housekeeping: expired sessions are deleted on every backup run too.
 setInterval(() => {

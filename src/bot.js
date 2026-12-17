@@ -389,7 +389,17 @@ export function reschedule(b, c) {
   return `Sure — moving your ${row.service} (currently ${fmt(b, row.start_ts)}). Which day and time would you prefer?`;
 }
 
-async function answer(b, c, t, ctx = {}) {
+/**
+ * FAQ pipeline: owner flows -> knowledge base -> LLM (Ollama or cloud).
+ * `ctx.allowHandoff === false` keeps a stateless caller (the public web chat)
+ * from writing into a tenant's inbox.
+ */
+export async function answer(b, c, t, ctx = {}) {
+  const canHandoff = ctx.allowHandoff !== false;
+  const handoff = (note) => {
+    if (canHandoff) handoffToHuman(b.id, c, note);
+  };
+
   // 1. Deterministic keyword flow (owner-configured).
   const flow = matchFlow(b.id, t);
   if (flow) {
@@ -428,27 +438,27 @@ async function answer(b, c, t, ctx = {}) {
     : '';
 
   const system = `You are the WhatsApp assistant for "${b.name}". Be friendly and brief (max 3 sentences). Reply in the customer's language.
-Only use the facts below. If you don't know, say a team member will follow up. Never invent prices or times.
+Only use the facts below. If you don't know, ${canHandoff ? 'say a team member will follow up' : 'say so and suggest contacting the business directly'}. Never invent prices or times.
 Business info: ${String(b.info ?? '').slice(0, 2000)}
 Services: ${svcs(b).map((x) => `${x.name} (${x.minutes} min${x.price_cents != null ? `, ${(x.price_cents / 100).toFixed(2)} ${b.currency || 'USD'}` : ''})`).join(', ') || 'none listed'}
 Hours: ${hoursText}. Timezone: ${b.timezone || process.env.TZ || 'local'}.${kbContext}
-If it fits, invite the customer to book by saying "book" plus a service and time.`;
+If it fits, invite the customer to book by saying "book" plus a service and time.${
+    canHandoff ? '' : '\nThis is a web chat preview: you cannot transfer to a person, so never promise that a human will join or follow up.'
+  }`;
 
   try {
     const reply = await chat(model(b), [{ role: 'system', content: system }, ...history]);
     // The LLM itself signalled uncertainty: queue the thread for a human.
-    if (/\b(team member|a human|someone from (our|the) team|follow up|get back to you)\b/i.test(reply)) {
-      handoffToHuman(b.id, c, `Low-confidence answer for: "${t.slice(0, 140)}"`);
+    if (canHandoff && /\b(team member|a human|someone from (our|the) team|follow up|get back to you)\b/i.test(reply)) {
+      handoff(`Low-confidence answer for: "${t.slice(0, 140)}"`);
     }
     return reply;
   } catch (err) {
     console.error('FAQ answer failed:', err.message);
-    handoffToHuman(
-      b.id,
-      c,
-      `No confident answer (best match ${kb.confidence.toFixed(2)}) for: "${t.slice(0, 140)}"`,
-    );
-    return "I don't have a confident answer for that, so I've passed your question to a team member who will get back to you shortly.";
+    handoff(`No confident answer (best match ${kb.confidence.toFixed(2)}) for: "${t.slice(0, 140)}"`);
+    return canHandoff
+      ? "I don't have a confident answer for that, so I've passed your question to a team member who will get back to you shortly."
+      : "I don't have a confident answer for that. For anything else, please contact the business directly.";
   }
 }
 

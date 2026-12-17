@@ -143,11 +143,37 @@ export function ChatWindow({
 
     if (reply.state.step === "booked") {
       void persist(reply.state);
+    } else if (reply.fallback && slug) {
+      // The scripted engine did not understand it: ask the business assistant,
+      // which uses the same flows/knowledge base/LLM as WhatsApp.
+      void askAi(text, reply.messages);
     } else {
       botSay(reply.messages);
     }
 
     if (window.matchMedia("(pointer: fine)").matches) inputRef.current?.focus();
+  }
+
+  /** Free-text fallback answered by the API assistant; the scripted reply wins on error. */
+  async function askAi(text: string, fallbackMessages: string[]) {
+    setTyping(true);
+    try {
+      const res = await fetch("/api/chat/ask", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ slug, text }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { reply?: string };
+      setTyping(false);
+      if (res.ok && typeof data.reply === "string" && data.reply.trim()) {
+        botSay([data.reply.trim()]);
+        return;
+      }
+    } catch {
+      // fall through to the scripted reply
+    }
+    setTyping(false);
+    botSay(fallbackMessages);
   }
 
   /** Save the confirmed booking for real, then show the confirmation. */

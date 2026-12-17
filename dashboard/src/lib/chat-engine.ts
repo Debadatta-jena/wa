@@ -43,6 +43,8 @@ export interface ChatState {
 export interface ChatReply {
   messages: string[];
   state: ChatState;
+  /** The engine did not understand the message; the AI assistant can answer. */
+  fallback?: boolean;
 }
 
 const DAY_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
@@ -902,5 +904,6 @@ export function respond(
       }`,
     ],
     state: { step: "idle" },
+    fallback: true,
   };
 }
