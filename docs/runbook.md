@@ -12,6 +12,7 @@ run from the repository root on the server unless stated otherwise.
 | Logs | `docker compose logs -f --tail=200 app dashboard` |
 | Health | `curl -fsS http://127.0.0.1:3000/healthz` |
 | Smoke test | `npm run smoke` or `SMOKE_URL=https://DOMAIN npm run smoke` |
+| Go-live config check | `NODE_ENV=production npm run preflight` (or `docker compose exec app npm run preflight`) |
 | Metrics | `curl -fsS -H "x-api-key: $ADMIN_KEY" http://127.0.0.1:3000/metrics` |
 | Backup now | `docker compose exec app npm run backup` |
 | Restore | see §3 |

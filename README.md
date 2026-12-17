@@ -419,6 +419,18 @@ docker compose up -d --build                          # app on 127.0.0.1:3000, d
 DOMAIN=bot.example.com docker compose --profile proxy up -d   # Caddy + TLS for both
 ```
 
+Before the first deploy (and after changing secrets), check the environment:
+
+```bash
+NODE_ENV=production npm run preflight   # Windows: $env:NODE_ENV='production'; npm run preflight
+```
+
+It exits non-zero when a production deployment would start badly or half-work: missing or
+placeholder `ADMIN_KEY`/`VERIFY_TOKEN`/`APP_SECRET`, an invalid `DATA_ENCRYPTION_KEY`,
+a missing `DASHBOARD_SECRET`, or `DASHBOARD_KEY` not matching `ADMIN_KEY` (the `/ops`
+console uses it as the platform admin key). Warnings cover non-fatal gaps such as no
+email provider, no Stripe prices, or an empty `PLATFORM_ADMIN_EMAILS` (which locks `/ops`).
+
 The compose file builds two images: the API/worker (`Dockerfile`) and the Next.js dashboard
 (`dashboard/Dockerfile`, standalone output). Both services define healthchecks. Set `DOMAIN`,
 `ADMIN_KEY`, `DASHBOARD_SECRET` and the WhatsApp/AI variables in `.env`. Caddy serves the

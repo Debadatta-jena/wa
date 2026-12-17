@@ -22,8 +22,10 @@ source of truth, and `.env.example` lists every supported setting.
   overrides in `/ops` and trial reminder emails (ADR 0015), and a public interactive
   chat demo at `/demo` for client showcases (same chat window, sample business,
   no data written).
-- **Verified locally**: 302/302 tests, smoke checks, dashboard typecheck and production
-  build. CI runs the same checks on GitHub.
+- **Verified locally**: 307/307 tests, smoke checks, dashboard typecheck and production
+  build, and a production-mode boot check (valid config serves while `/simulate` is 404 and
+  `/metrics` requires the admin key; missing secrets exit before listening).
+  CI runs the same checks on GitHub.
 - **Docs**: `README.md`, `docs/architecture.md`, ADRs `0001`-`0015`, `docs/risks.md`,
   `docs/runbook.md`.
 - **Branch**: `main` tracks `origin/main`; the production-hardening work is committed
