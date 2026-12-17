@@ -342,7 +342,7 @@ export function book(b, c, t, state = {}, ctx = {}) {
 }
 
 // ---------- other intents ----------
-export function cancel(b, c) {
+export async function cancel(b, c) {
   const row = db
     .prepare(
       "select * from bookings where business_id=? and customer=? and status='confirmed' and start_ts>? order by start_ts limit 1",
@@ -352,7 +352,7 @@ export function cancel(b, c) {
   if (!row) return "You don't have any upcoming bookings.";
   db.prepare("update bookings set status='cancelled' where id=?").run(row.id);
   // The freed slot is offered to waiting customers (consent + 24h window checked).
-  notifyWaitlist(b, { service: row.service, freedTs: row.start_ts, excludePhone: c });
+  await notifyWaitlist(b, { service: row.service, freedTs: row.start_ts, excludePhone: c });
   return `Cancelled your ${row.service} on ${fmt(b, row.start_ts)}. Want to book another time?`;
 }
 

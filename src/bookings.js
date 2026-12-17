@@ -4,7 +4,7 @@
 // public web chat obeys exactly the same rules as one made in WhatsApp: the
 // service must exist, the slot must be inside opening hours, the resource must
 // be free, and the price is snapshotted onto the row.
-import db from './db.js';
+import db from './db-async.js';
 import { svcs } from './bot.js';
 import { findSlot, slotEpoch } from './schedule.js';
 import { touchContact } from './contacts.js';
@@ -55,7 +55,7 @@ export function openMinutes(business, service, date, limit = 12) {
  * Create a confirmed booking from untrusted input.
  * @returns {{ok: true, created: boolean, booking: object} | {ok: false, status: number, error: string, slots?: number[]}}
  */
-export function createBooking(business, input = {}) {
+export async function createBooking(business, input = {}) {
   const serviceName = typeof input.service === 'string' ? input.service.trim() : '';
   const service = svcs(business).find(
     (item) => item.name.toLowerCase() === serviceName.toLowerCase(),
@@ -82,7 +82,7 @@ export function createBooking(business, input = {}) {
   const end = start + service.minutes * MIN;
 
   // Double-tap / retry: the same customer for the same slot is the same booking.
-  const existing = db
+  const existing = await db
     .prepare(
       "select * from bookings where business_id=? and customer=? and start_ts=? and status='confirmed'",
     )
@@ -103,8 +103,8 @@ export function createBooking(business, input = {}) {
   const reference = newBookingReference(business);
   const source = input.source === 'whatsapp' ? 'whatsapp' : 'chat';
 
-  const insert = db.transaction(() => {
-    const info = db
+  const insert = db.transaction(async () => {
+    const info = await db
       .prepare(
         `insert into bookings(business_id,customer,service,start_ts,end_ts,resource_id,buffer_minutes,price_cents,reference,source)
          values(?,?,?,?,?,?,?,?,?,?)`,
@@ -121,17 +121,17 @@ export function createBooking(business, input = {}) {
         reference,
         source,
       );
-    touchContact(business.id, phone, name);
+    await touchContact(business.id, phone, name);
     return db.prepare('select * from bookings where id=?').get(info.lastInsertRowid);
   });
 
   try {
-    return { ok: true, created: true, booking: serialize(insert()) };
+    return { ok: true, created: true, booking: serialize(await insert()) };
   } catch (err) {
     // A concurrent request claimed the slot between the check and the insert.
     // The unique index is the real arbiter; report it exactly like a pre-check
     // collision so the caller re-offers the remaining times.
-    if (String(err?.code).startsWith('SQLITE_CONSTRAINT')) {
+    if (String(err?.code).startsWith('SQLITE_CONSTRAINT') || err?.code === '23505') {
       return {
         ok: false,
         status: 409,

@@ -467,14 +467,14 @@ async function processMessage(business, message, profileName) {
   // WhatsApp sends digits, but normalise anyway so contacts, messages and the
   // outbox always agree on one phone format (no "+", spaces or dashes).
   const from = normalizePhone(message.from) || String(message.from);
-  const contact = touchContact(business.id, from, profileName);
+  const contact = await touchContact(business.id, from, profileName);
   markInboundConversation(business.id, from);
   const text = extractInboundText(message, business.timezone);
 
   // opt-out / opt-in keywords are handled before the bot ever sees the message
   const opt = classifyOptOut(text);
   if (opt === 'out') {
-    setOptOut(business.id, from, true);
+    await setOptOut(business.id, from, true);
     metrics.inc('opt_outs');
     queueReply(
       business,
@@ -484,7 +484,7 @@ async function processMessage(business, message, profileName) {
     return;
   }
   if (opt === 'in') {
-    setOptOut(business.id, from, false);
+    await setOptOut(business.id, from, false);
     metrics.inc('opt_ins');
     queueReply(business, from, "You're subscribed again. How can I help?");
     return;
@@ -626,17 +626,17 @@ app.post(
     markInboundConversation(business.id, from);
     const opt = classifyOptOut(text);
     if (opt === 'out') {
-      setOptOut(business.id, from, true);
+      await setOptOut(business.id, from, true);
       return res.json({ reply: 'You have been unsubscribed and will not receive further messages. Reply START to opt back in.', optedOut: true });
     }
     if (opt === 'in') {
-      setOptOut(business.id, from, false);
+      await setOptOut(business.id, from, false);
       return res.json({ reply: "You're subscribed again. How can I help?", optedOut: false });
     }
-    if (getContact(business.id, from)?.opted_out) {
+    if ((await getContact(business.id, from))?.opted_out) {
       return res.json({ reply: null, ignored: 'opted_out' });
     }
-    if (automationPaused(getContact(business.id, from))) {
+    if (automationPaused(await getContact(business.id, from))) {
       db.prepare('insert into messages(business_id,customer,role,body,ts) values(?,?,?,?,?)').run(
         business.id,
         from,
@@ -1434,7 +1434,7 @@ app.get('/public/businesses/:slug', (req, res) => {
   });
 });
 
-app.post('/public/businesses/:slug/bookings', (req, res) => {
+app.post('/public/businesses/:slug/bookings', wrap(async (req, res) => {
   const slug = String(req.params.slug ?? '').trim().slice(0, 80);
   const business = db.prepare('select * from businesses where slug=?').get(slug);
   if (!business) return res.status(404).json({ error: 'not found' });
@@ -1442,7 +1442,7 @@ app.post('/public/businesses/:slug/bookings', (req, res) => {
     res.setHeader('Retry-After', '60');
     return res.status(429).json({ error: 'too many booking attempts, please try again later' });
   }
-  const result = createBooking(business, { ...(req.body ?? {}), source: 'chat' });
+  const result = await createBooking(business, { ...(req.body ?? {}), source: 'chat' });
   if (!result.ok) {
     return res.status(result.status).json({ error: result.error, ...(result.slots ? { slots: result.slots } : {}) });
   }
@@ -1455,7 +1455,7 @@ app.post('/public/businesses/:slug/bookings', (req, res) => {
     actor: { actorType: 'customer', actorId: null },
   });
   return res.status(result.created ? 201 : 200).json(result.booking);
-});
+}));
 
 // Stateless assistant preview for the public web chat: the same keyword flows,
 // knowledge base and LLM as WhatsApp, but a visitor can never write messages,
@@ -1966,7 +1966,7 @@ app.post(
   wrap(async (req, res) => {
     const business = businessOr404(req.params.id, res);
     if (!business) return;
-    const result = createBooking(business, req.body ?? {});
+    const result = await createBooking(business, req.body ?? {});
     if (!result.ok) {
       return res.status(result.status).json({
         error: result.error,
@@ -2309,12 +2309,12 @@ app.get('/admin/businesses/:id/team', authenticate, businessAccess, (req, res) =
 });
 
 /** One conversation's inbox state plus its internal notes. */
-app.get('/admin/businesses/:id/conversations/:customer', authenticate, businessAccess, (req, res) => {
+app.get('/admin/businesses/:id/conversations/:customer', authenticate, businessAccess, wrap(async (req, res) => {
   const ctx = conversationOr404(req, res);
   if (!ctx) return;
   const { business, customer } = ctx;
   const state = ensureConversationState(business.id, customer);
-  const contact = getContact(business.id, customer);
+  const contact = await getContact(business.id, customer);
   const assignee = assigneeFor(business.id, state.assigned_user_id);
   const notes = db
     .prepare(
@@ -2343,7 +2343,7 @@ app.get('/admin/businesses/:id/conversations/:customer', authenticate, businessA
     message_count: messageCount,
     csw_expires_at: contact?.last_inbound_at ? Number(contact.last_inbound_at) + WINDOW_MS : null,
   });
-});
+}));
 
 /** Assign a conversation and/or move it between open, pending and resolved. */
 app.patch('/admin/businesses/:id/conversations/:customer', authenticate, businessAccess, (req, res) => {
@@ -2645,7 +2645,7 @@ app.get('/admin/businesses/:id/contacts.csv', authenticate, businessAccess, wrap
 app.get('/admin/businesses/:id/contacts/:phone', authenticate, businessAccess, wrap(async (req, res) => {
   const business = businessOr404(req.params.id, res);
   if (!business) return;
-  const contact = getContact(business.id, normalizePhone(req.params.phone));
+  const contact = await getContact(business.id, normalizePhone(req.params.phone));
   if (!contact) return res.status(404).json({ error: 'not found' });
   return res.json({
     ...contact,
@@ -2664,30 +2664,30 @@ app.put('/admin/businesses/:id/contacts/:phone/tags', authenticate, businessAcce
   const business = businessOr404(req.params.id, res);
   if (!business) return;
   const phone = normalizePhone(req.params.phone);
-  const contact = getContact(business.id, phone);
+  const contact = await getContact(business.id, phone);
   if (!contact) return res.status(404).json({ error: 'not found' });
 
   const parsed = parseTagList(req.body?.tags);
   if (parsed.error) return res.status(400).json({ error: parsed.error });
 
   const tags = await setContactTags(business.id, phone, parsed.tags);
-  return res.json({ ...getContact(business.id, phone), tags });
+  return res.json({ ...(await getContact(business.id, phone)), tags });
 }));
 
-app.post('/admin/businesses/:id/contacts/:phone/opt-out', authenticate, businessAccess, (req, res) => {
+app.post('/admin/businesses/:id/contacts/:phone/opt-out', authenticate, businessAccess, wrap(async (req, res) => {
   const business = businessOr404(req.params.id, res);
   if (!business) return;
   if (typeof req.body?.opted_out !== 'boolean') return res.status(400).json({ error: 'opted_out must be a boolean' });
-  const contact = setOptOut(business.id, normalizePhone(req.params.phone), req.body.opted_out);
+  const contact = await setOptOut(business.id, normalizePhone(req.params.phone), req.body.opted_out);
   return res.json(contact);
-});
+}));
 
-app.post('/admin/businesses/:id/contacts/:phone/resume-bot', authenticate, businessAccess, (req, res) => {
+app.post('/admin/businesses/:id/contacts/:phone/resume-bot', authenticate, businessAccess, wrap(async (req, res) => {
   const business = businessOr404(req.params.id, res);
   if (!business) return;
-  const contact = resumeAutomation(business.id, normalizePhone(req.params.phone));
+  const contact = await resumeAutomation(business.id, normalizePhone(req.params.phone));
   return res.json(contact);
-});
+}));
 
 app.get('/admin/businesses/:id/resources', authenticate, businessAccess, (req, res) => {
   const business = businessOr404(req.params.id, res);
@@ -2872,7 +2872,7 @@ app.get('/admin/businesses/:id/waitlist', authenticate, businessAccess, (req, re
 });
 
 // Staff-initiated cancellation from the dashboard.
-app.post('/admin/bookings/:id/cancel', authenticate, (req, res) => {
+app.post('/admin/bookings/:id/cancel', authenticate, wrap(async (req, res) => {
   const id = parseId(req.params.id);
   if (!id) return res.status(400).json({ error: 'invalid booking id' });
   const booking = db.prepare('select * from bookings where id=?').get(id);
@@ -2881,7 +2881,7 @@ app.post('/admin/bookings/:id/cancel', authenticate, (req, res) => {
   db.prepare("update bookings set status='cancelled', reminder_queued_at=null where id=?").run(id);
   const business = db.prepare('select * from businesses where id=?').get(booking.business_id);
   const outreach = business
-    ? notifyWaitlist(business, {
+    ? await notifyWaitlist(business, {
         service: booking.service,
         freedTs: booking.start_ts,
         excludePhone: booking.customer,
@@ -2890,7 +2890,7 @@ app.post('/admin/bookings/:id/cancel', authenticate, (req, res) => {
   worker?.kick();
   logAudit(db, req, { businessId: booking.business_id, action: 'booking_cancelled', entity: 'booking', entityId: id });
   return res.json({ ...db.prepare('select * from bookings where id=?').get(id), waitlist_notified: outreach.notified });
-});
+}));
 
 // Staff reply from the dashboard. Text and media obey Meta's 24-hour rule;
 // approved templates may be sent at any time. Every send goes through the same
@@ -2935,7 +2935,7 @@ function parseTemplateInput(template, res) {
   return { name, language, params };
 }
 
-app.post('/admin/businesses/:id/messages', authenticate, businessAccess, (req, res) => {
+app.post('/admin/businesses/:id/messages', authenticate, businessAccess, wrap(async (req, res) => {
   const business = businessOr404(req.params.id, res);
   if (!business) return;
 
@@ -2951,7 +2951,7 @@ app.post('/admin/businesses/:id/messages', authenticate, businessAccess, (req, r
   }
 
   // Opt-out applies to every message type, including approved templates.
-  const contact = getContact(business.id, to);
+  const contact = await getContact(business.id, to);
   if (contact?.opted_out) {
     return res.status(409).json({
       error: 'This contact opted out. They must send START before they can be messaged again.',
@@ -3039,7 +3039,7 @@ app.post('/admin/businesses/:id/messages', authenticate, businessAccess, (req, r
   });
   metrics.inc('human_replies_queued');
   metrics.inc(`human_${kind}_queued`);
-  const pausedUntil = pauseAutomation(business.id, to)?.automation_paused_until ?? null;
+  const pausedUntil = (await pauseAutomation(business.id, to))?.automation_paused_until ?? null;
   worker?.kick();
   logAudit(db, req, {
     businessId: business.id,
@@ -3050,7 +3050,7 @@ app.post('/admin/businesses/:id/messages', authenticate, businessAccess, (req, r
   });
 
   return res.status(202).json({ id: messageId, jobId, status: 'queued', kind, ts, pausedUntil });
-});
+}));
 
 // ---------------------------------------------------------------------------
 // Broadcast campaigns: fan one approved template out to opted-in contacts.
@@ -3164,7 +3164,7 @@ app.post('/admin/businesses/:id/broadcasts', authenticate, businessAccess, requi
     for (const raw of req.body.phones) {
       const phone = normalizePhone(raw);
       if (!/^\d{6,32}$/.test(phone) || seen.has(phone)) continue;
-      const contact = getContact(business.id, phone);
+      const contact = await getContact(business.id, phone);
       if (!contact || contact.opted_out) continue;
       seen.add(phone);
       recipients.push(phone);
@@ -3228,6 +3228,14 @@ app.post('/admin/businesses/:id/broadcasts', authenticate, businessAccess, requi
     scheduledAt = Math.round(parsedTime);
   }
   const personalized = hasTemplateVariables(parsed.params);
+  // Resolve per-recipient variables before the synchronous fan-out
+  // transaction: an await inside it would commit before the loop finishes.
+  const varsByPhone = new Map();
+  if (personalized) {
+    for (const phone of recipients) {
+      varsByPhone.set(phone, contactVars(await getContact(business.id, phone)));
+    }
+  }
 
   let broadcastId;
   const tx = db.transaction(() => {
@@ -3258,7 +3266,7 @@ app.post('/admin/businesses/:id/broadcasts', authenticate, businessAccess, requi
     const baseDelay = scheduledAt ? scheduledAt - now : 0;
     recipients.forEach((phone, index) => {
       // Per-recipient variables: {{name}}, {{phone}} and imported CSV columns.
-      const vars = personalized ? contactVars(getContact(business.id, phone)) : null;
+      const vars = personalized ? varsByPhone.get(phone) : null;
       const params = personalized ? resolveTemplateParams(parsed.params, vars) : parsed.params;
       const recipientId = Number(
         insertRecipient.run(

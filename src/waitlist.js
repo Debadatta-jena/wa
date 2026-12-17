@@ -1,20 +1,20 @@
 // Waitlist outreach: when a booking is cancelled, tell waiting customers that
 // a slot opened. Consent and the 24-hour Meta window are checked per contact;
 // outside the window nothing is sent (no waitlist template exists yet).
-import db from './db.js';
+import db from './db-async.js';
 import { getContact, windowOpen } from './contacts.js';
 import { enqueue } from './outbox.js';
 import { textPayload } from './whatsapp.js';
 import { metrics } from './metrics.js';
 import { formatInZone } from './time.js';
 
-export function notifyWaitlist(
+export async function notifyWaitlist(
   business,
   { service = null, freedTs = null, excludePhone = null, limit = 5, now = Date.now() } = {},
 ) {
   if (!business?.id) return { candidates: 0, notified: 0, skipped: 0 };
 
-  const rows = db
+  const rows = await db
     .prepare("select * from waitlist where business_id=? and status='waiting' order by created_at limit ?")
     .all(business.id, limit);
 
@@ -25,7 +25,7 @@ export function notifyWaitlist(
       skipped += 1;
       continue;
     }
-    const contact = getContact(business.id, row.customer);
+    const contact = await getContact(business.id, row.customer);
     if (!contact || contact.opted_out || !windowOpen(contact, now)) {
       skipped += 1;
       continue;
@@ -52,7 +52,7 @@ export function notifyWaitlist(
       payload: textPayload(row.customer, text),
       meta: { waitlistId: row.id },
     });
-    db.prepare("update waitlist set status='notified', notified_at=? where id=?").run(now, row.id);
+    await db.prepare("update waitlist set status='notified', notified_at=? where id=?").run(now, row.id);
     metrics.inc('waitlist_notified');
     notified += 1;
   }

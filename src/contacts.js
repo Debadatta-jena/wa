@@ -1,5 +1,5 @@
 // Contacts, opt-in/opt-out and the WhatsApp 24-hour customer service window.
-import db from './db.js';
+import db from './db-async.js';
 
 export const WINDOW_MS = 24 * 3600 * 1000;
 export const HUMAN_PAUSE_MINUTES = Math.max(1, Number(process.env.HUMAN_TAKEOVER_MINUTES) || 60);
@@ -8,14 +8,14 @@ export const HUMAN_PAUSE_MINUTES = Math.max(1, Number(process.env.HUMAN_TAKEOVER
 const OPT_OUT = /^(stop|stop all|unsubscribe|opt[\s-]?out|remove me|do not (message|contact) me|band karo)$/i;
 const OPT_IN = /^(start|unstop|subscribe|opt[\s-]?in)$/i;
 
-export function getContact(businessId, phone) {
-  return db.prepare('select * from contacts where business_id=? and phone=?').get(businessId, phone) || null;
+export async function getContact(businessId, phone) {
+  return (await db.prepare('select * from contacts where business_id=? and phone=?').get(businessId, phone)) || null;
 }
 
 /** Record an inbound message, creating or refreshing the contact. */
-export function touchContact(businessId, phone, name = null) {
+export async function touchContact(businessId, phone, name = null) {
   const now = Date.now();
-  db.prepare(
+  await db.prepare(
     `insert into contacts(business_id, phone, name, last_inbound_at, created_at)
      values(?,?,?,?,?)
      on conflict(business_id, phone) do update set
@@ -26,18 +26,18 @@ export function touchContact(businessId, phone, name = null) {
 }
 
 /** Create a contact row without pretending the customer messaged us. */
-export function ensureContact(businessId, phone) {
-  db.prepare(
+export async function ensureContact(businessId, phone) {
+  await db.prepare(
     `insert into contacts(business_id, phone, created_at) values (?,?,?)
      on conflict(business_id, phone) do nothing`,
   ).run(businessId, String(phone), Date.now());
   return getContact(businessId, phone);
 }
 
-export function setOptOut(businessId, phone, out) {
+export async function setOptOut(businessId, phone, out) {
   // Only an existing contact can be updated; create it if a bare STOP arrives first.
-  ensureContact(businessId, phone);
-  db.prepare('update contacts set opted_out=? where business_id=? and phone=?').run(out ? 1 : 0, businessId, String(phone));
+  await ensureContact(businessId, phone);
+  await db.prepare('update contacts set opted_out=? where business_id=? and phone=?').run(out ? 1 : 0, businessId, String(phone));
   return getContact(businessId, phone);
 }
 
@@ -62,11 +62,11 @@ export function windowOpen(contact, now = Date.now()) {
 }
 
 /** After a staff reply the bot goes quiet for this contact, so humans can take over. */
-export function pauseAutomation(businessId, phone, minutes = HUMAN_PAUSE_MINUTES) {
+export async function pauseAutomation(businessId, phone, minutes = HUMAN_PAUSE_MINUTES) {
   // Never set last_inbound_at here: a business-initiated message must not open
   // the 24h window in our own records.
-  ensureContact(businessId, phone);
-  db.prepare('update contacts set automation_paused_until=? where business_id=? and phone=?').run(
+  await ensureContact(businessId, phone);
+  await db.prepare('update contacts set automation_paused_until=? where business_id=? and phone=?').run(
     Date.now() + Math.max(1, Number(minutes) || HUMAN_PAUSE_MINUTES) * 60000,
     businessId,
     String(phone),
@@ -74,8 +74,8 @@ export function pauseAutomation(businessId, phone, minutes = HUMAN_PAUSE_MINUTES
   return getContact(businessId, phone);
 }
 
-export function resumeAutomation(businessId, phone) {
-  db.prepare('update contacts set automation_paused_until=null where business_id=? and phone=?').run(
+export async function resumeAutomation(businessId, phone) {
+  await db.prepare('update contacts set automation_paused_until=null where business_id=? and phone=?').run(
     businessId,
     String(phone),
   );

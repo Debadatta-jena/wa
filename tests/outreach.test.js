@@ -71,7 +71,7 @@ test('segment counts are returned for the dashboard', async () => {
   assert.ok(counts.every((row) => typeof row.label === 'string'));
 });
 
-test('a cancellation offers the slot to waiting customers', () => {
+test('a cancellation offers the slot to waiting customers', async () => {
   contact('910000000006');
   contact('910000000007', { optedOut: 1 });
   db.prepare("insert into waitlist(business_id, customer, service, status, created_at) values(?,?,?,'waiting',?)").run(
@@ -88,7 +88,7 @@ test('a cancellation offers the slot to waiting customers', () => {
   );
 
   const business = db.prepare('select * from businesses where id=?').get(businessId);
-  const result = notifyWaitlist(business, { service: 'Haircut', freedTs: now + DAY, now });
+  const result = await notifyWaitlist(business, { service: 'Haircut', freedTs: now + DAY, now });
   assert.equal(result.notified, 1);
   assert.ok(result.skipped >= 1);
 
@@ -100,7 +100,7 @@ test('a cancellation offers the slot to waiting customers', () => {
   assert.equal(db.prepare("select status from waitlist where customer='910000000007'").get().status, 'waiting');
 });
 
-test('contacts outside the 24h window are not messaged', () => {
+test('contacts outside the 24h window are not messaged', async () => {
   db.prepare("insert into waitlist(business_id, customer, service, status, created_at) values(?,?,?,'waiting',?)").run(
     businessId,
     '910000000005',
@@ -109,7 +109,7 @@ test('contacts outside the 24h window are not messaged', () => {
   );
   const business = db.prepare('select * from businesses where id=?').get(businessId);
   const before = db.prepare("select count(*) as c from outbox where business_id=?").get(businessId).c;
-  const result = notifyWaitlist(business, { service: 'Facial', freedTs: now + DAY, now });
+  const result = await notifyWaitlist(business, { service: 'Facial', freedTs: now + DAY, now });
   assert.equal(result.notified, 0);
   assert.equal(db.prepare("select count(*) as c from outbox where business_id=?").get(businessId).c, before);
   assert.equal(db.prepare("select status from waitlist where customer='910000000005'").get().status, 'waiting');

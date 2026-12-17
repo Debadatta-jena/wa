@@ -36,37 +36,37 @@ test('normal sentences containing "stop" are not opt-outs', () => {
   assert.equal(classifyOptOut(''), null);
 });
 
-test('touchContact creates then refreshes a contact', () => {
-  const first = touchContact(1, '911', 'Ali');
+test('touchContact creates then refreshes a contact', async () => {
+  const first = await touchContact(1, '911', 'Ali');
   assert.equal(first.name, 'Ali');
   assert.ok(first.last_inbound_at > 0);
 
   db.prepare('update contacts set last_inbound_at=? where id=?').run(1, first.id);
-  const second = touchContact(1, '911', null);
+  const second = await touchContact(1, '911', null);
   assert.equal(second.id, first.id);
   assert.ok(second.last_inbound_at > 1);
   assert.equal(second.name, 'Ali', 'existing name must be kept');
 });
 
-test('setOptOut toggles the flag and survives a missing contact', () => {
-  setOptOut(1, '922', true);
-  assert.equal(getContact(1, '922').opted_out, 1);
-  setOptOut(1, '922', false);
-  assert.equal(getContact(1, '922').opted_out, 0);
+test('setOptOut toggles the flag and survives a missing contact', async () => {
+  await setOptOut(1, '922', true);
+  assert.equal((await getContact(1, '922')).opted_out, 1);
+  await setOptOut(1, '922', false);
+  assert.equal((await getContact(1, '922')).opted_out, 0);
 });
 
-test('the 24h window opens on inbound and closes after 24h', () => {
-  const contact = touchContact(1, '933');
+test('the 24h window opens on inbound and closes after 24h', async () => {
+  const contact = await touchContact(1, '933');
   assert.equal(windowOpen(contact), true);
   assert.equal(windowOpen(contact, Date.now() + WINDOW_MS + 1000), false);
   assert.equal(windowOpen(null), false);
 });
 
-test('a staff reply pauses bot automation until it expires or is resumed', () => {
-  const contact = touchContact(1, '944');
+test('a staff reply pauses bot automation until it expires or is resumed', async () => {
+  const contact = await touchContact(1, '944');
   assert.equal(automationPaused(contact), false);
 
-  const paused = pauseAutomation(1, '944');
+  const paused = await pauseAutomation(1, '944');
   assert.equal(automationPaused(paused), true);
   assert.ok(paused.automation_paused_until > Date.now());
   assert.ok(paused.automation_paused_until <= Date.now() + HUMAN_PAUSE_MINUTES * 60000 + 1000);
@@ -77,15 +77,15 @@ test('a staff reply pauses bot automation until it expires or is resumed', () =>
     1,
     '944',
   );
-  assert.equal(automationPaused(getContact(1, '944')), false);
+  assert.equal(automationPaused(await getContact(1, '944')), false);
 
-  pauseAutomation(1, '944', 5);
-  assert.equal(resumeAutomation(1, '944').automation_paused_until, null);
-  assert.equal(automationPaused(getContact(1, '944')), false);
+  await pauseAutomation(1, '944', 5);
+  assert.equal((await resumeAutomation(1, '944')).automation_paused_until, null);
+  assert.equal(automationPaused(await getContact(1, '944')), false);
 });
 
-test('pauseAutomation creates a contact that does not exist yet', () => {
-  const paused = pauseAutomation(1, '955');
+test('pauseAutomation creates a contact that does not exist yet', async () => {
+  const paused = await pauseAutomation(1, '955');
   assert.equal(paused.phone, '955');
   assert.equal(automationPaused(paused), true);
 });

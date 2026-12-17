@@ -150,9 +150,9 @@ test('gives up after OUTBOX_MAX_ATTEMPTS and marks the message failed', async ()
 test('a reminder inside the 24h window is queued as text', async () => {
   const business = makeBusiness();
   const bookingId = makeBooking(business, '915');
-  touchContact(business.id, '915', 'Ali');
+  await touchContact(business.id, '915', 'Ali');
 
-  const result = worker.runReminders();
+  const result = (await worker.runReminders());
   assert.equal(result.queued, 1);
 
   const job = lastJob();
@@ -167,14 +167,14 @@ test('a reminder inside the 24h window is queued as text', async () => {
 test('a reminder outside the window is skipped when no template is configured', async () => {
   const business = makeBusiness();
   const bookingId = makeBooking(business, '916');
-  touchContact(business.id, '916');
+  await touchContact(business.id, '916');
   db.prepare('update contacts set last_inbound_at=? where business_id=? and phone=?').run(
     Date.now() - 3 * 24 * 3600_000,
     business.id,
     '916',
   );
 
-  const result = worker.runReminders();
+  const result = (await worker.runReminders());
   assert.equal(result.queued, 0);
   assert.equal(result.skipped, 1);
   assert.equal(lastJob(), undefined, 'nothing must be queued without an approved template');
@@ -184,14 +184,14 @@ test('a reminder outside the window is skipped when no template is configured', 
 test('a reminder outside the window uses the approved template', async () => {
   const business = makeBusiness({ reminder_template_name: 'appointment_reminder', reminder_template_lang: 'en_US' });
   makeBooking(business, '917');
-  touchContact(business.id, '917');
+  await touchContact(business.id, '917');
   db.prepare('update contacts set last_inbound_at=? where business_id=? and phone=?').run(
     Date.now() - 3 * 24 * 3600_000,
     business.id,
     '917',
   );
 
-  assert.equal(worker.runReminders().queued, 1);
+  assert.equal((await worker.runReminders()).queued, 1);
   const payload = JSON.parse(lastJob().payload);
   assert.equal(payload.type, 'template');
   assert.equal(payload.template.name, 'appointment_reminder');
@@ -201,10 +201,10 @@ test('a reminder outside the window uses the approved template', async () => {
 test('opted-out contacts never receive reminders', async () => {
   const business = makeBusiness({ reminder_template_name: 'appointment_reminder' });
   const bookingId = makeBooking(business, '918');
-  touchContact(business.id, '918');
-  setOptOut(business.id, '918', true);
+  await touchContact(business.id, '918');
+  await setOptOut(business.id, '918', true);
 
-  const result = worker.runReminders();
+  const result = (await worker.runReminders());
   assert.equal(result.queued, 0);
   assert.equal(db.prepare('select remind_attempts from bookings where id=?').get(bookingId).remind_attempts, 3);
   assert.equal(db.prepare('select count(*) c from outbox').get().c, 0);
@@ -215,16 +215,16 @@ test('a booking whose business disappeared is cancelled, not retried forever', a
   const bookingId = makeBooking(business, '919', 3600_000);
   db.exec(`delete from businesses where id=${business.id}`);
 
-  assert.equal(worker.runReminders().queued, 0);
+  assert.equal((await worker.runReminders()).queued, 0);
   assert.equal(db.prepare('select status from bookings where id=?').get(bookingId).status, 'cancelled');
 });
 
 test('a reminder for a cancelled booking is dropped instead of sent', async () => {
   const business = makeBusiness();
   const bookingId = makeBooking(business, '920');
-  touchContact(business.id, '920');
+  await touchContact(business.id, '920');
 
-  assert.equal(worker.runReminders().queued, 1);
+  assert.equal((await worker.runReminders()).queued, 1);
   db.prepare("update bookings set status='cancelled' where id=?").run(bookingId);
 
   assert.equal(await worker.runOnce(), 1);
@@ -236,9 +236,9 @@ test('a reminder for a cancelled booking is dropped instead of sent', async () =
 test('a reminder is dropped when the booking moved to another time', async () => {
   const business = makeBusiness();
   const bookingId = makeBooking(business, '921');
-  touchContact(business.id, '921');
+  await touchContact(business.id, '921');
 
-  assert.equal(worker.runReminders().queued, 1);
+  assert.equal((await worker.runReminders()).queued, 1);
   db.prepare('update bookings set start_ts=start_ts+3600000 where id=?').run(bookingId);
 
   assert.equal(await worker.runOnce(), 1);

@@ -91,7 +91,7 @@ export async function processJob(job) {
 
   // compliance: never send business-initiated messages to opted-out contacts
   if (job.kind === 'reminder') {
-    const contact = getContact(business.id, job.to_phone);
+    const contact = await getContact(business.id, job.to_phone);
     if (contact?.opted_out) {
       complete(job.id);
       if (meta.bookingId) db.prepare('update bookings set remind_attempts=? where id=?').run(MAX_REMINDER_ATTEMPTS, meta.bookingId);
@@ -104,7 +104,7 @@ export async function processJob(job) {
   // The audience was filtered at creation, but a contact may opt out while the
   // campaign is still draining. Approved templates are not exempt from consent.
   if (meta.broadcastId) {
-    const contact = getContact(business.id, job.to_phone);
+    const contact = await getContact(business.id, job.to_phone);
     if (contact?.opted_out) {
       complete(job.id);
       setRecipient(meta.broadcastId, meta.recipientId, 'skipped', 'contact opted out');
@@ -222,7 +222,7 @@ export async function runOnce({ limit = 10, now = Date.now() } = {}) {
  * Inside the 24h customer window: plain text. Outside: an approved template is REQUIRED
  * by Meta; if none is configured the reminder is skipped rather than silently failing.
  */
-export function runReminders(now = Date.now()) {
+export async function runReminders(now = Date.now()) {
   const rows = db
     .prepare(
       `select * from bookings
@@ -241,7 +241,7 @@ export function runReminders(now = Date.now()) {
       continue;
     }
 
-    const contact = getContact(business.id, row.customer);
+    const contact = await getContact(business.id, row.customer);
     if (contact?.opted_out) {
       db.prepare('update bookings set remind_attempts=? where id=?').run(MAX_REMINDER_ATTEMPTS, row.id);
       skipped++;
@@ -324,7 +324,7 @@ async function tick() {
       housekeeping(now);
       lastHousekeeping = now;
     }
-    runReminders(now);
+    await runReminders(now);
   } catch (err) {
     logger.error('worker tick failed', err);
   } finally {
