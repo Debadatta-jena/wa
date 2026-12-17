@@ -113,6 +113,9 @@ group by 1,2,3 having c>1;
 | WhatsApp channel shows "Token unreadable" | `DATA_ENCRYPTION_KEY` changed/lost after credentials were saved | restore the original key from the secret manager, or clear and re-enter the tenant access token in WhatsApp channel |
 | "plan limit reached" (402) | owner hit staff/contacts/monthly broadcast limit on the current plan | upgrade in Billing (or let the operator change the plan); existing data stays readable and exportable; no data is deleted |
 | Tenant cannot open the Stripe portal | no Stripe customer yet | complete a checkout once; afterwards Billing shows "Manage billing in Stripe" |
+| Client wants a plan without Stripe (invoice, pilot) | assisted sale | `/ops/tenants/<id>` -> Plan controls: set the plan and (optionally) subscription status, add a reason. The change is audited. Extend a trial there too |
+| Trial reminder email never arrives | no mail provider or owner has no email | configure `RESEND_API_KEY` + `MAIL_FROM` (or `MAIL_CMD`) on the app; reminders are recorded in `lifecycle_emails`, so delete the row for that business/kind if you need to resend |
+| Pricing page shows no plans | API unreachable or `/public/plans` blocked | check `docker compose logs app dashboard`; the pricing page renders a fallback instead of failing |
 | 502 from Caddy | origin sockets stale/closed | keepAliveTimeout (65 s) must stay longer than Caddy's; restart app and check `docker compose logs caddy` |
 | Template submit returns 503 | business has no `wa_waba_id` or token in production | set both on the business (or `WA_TOKEN`), confirm the token can manage templates, retry Submit |
 | Template stuck on pending | webhook not subscribed or Meta still reviewing | subscribe to `message_template_status_update`, use Sync from Meta; rejection reason appears on the template card |
@@ -142,6 +145,9 @@ group by 1,2,3 having c>1;
   hourly worker run; take a backup first when shortening windows, because pruned rows are gone.
 - `RESEND_API_KEY` / `MAIL_FROM`: rotate the API key in Resend, update `.env`, restart; verify
   the sender domain stays verified. Email links never appear in production logs.
+- Stripe plan prices (`STRIPE_PRICE_*`, `STRIPE_PRICE_LABEL_*`): safe to change; restart the
+  app and dashboard. Existing subscriptions keep their Stripe price until changed in Stripe;
+  the operator can realign the internal plan from `/ops` if a webhook does not.
 - `META_RATE_*_USD`, `RAG_CONFIDENCE_THRESHOLD`: safe config changes; update `.env` and
   restart the app. Usage cost is recalculated at send time, so historical rows keep the
   rate that was configured when each message was sent.

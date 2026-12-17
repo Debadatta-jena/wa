@@ -186,8 +186,13 @@ export function applyStripeEvent(db, event) {
     case 'customer.subscription.updated': {
       id = bySubscription(object.id)?.id ?? byCustomer(object.customer)?.id ?? byBusiness(object.metadata?.business_id)?.id ?? null;
       const status = SUBSCRIPTION_STATUSES.includes(object.status) ? object.status : 'active';
+      // Never force a plan here: a Starter customer would silently become Pro.
+      // Prefer the plan chosen at checkout (subscription metadata); when it is
+      // missing, keep whatever plan the business already has.
+      const metaPlan = PLANS.includes(object.metadata?.plan) ? object.metadata.plan : null;
+      const plan = metaPlan ?? (status === 'trialing' ? 'trial' : null);
       fields = {
-        plan: status === 'trialing' ? 'trial' : 'pro',
+        ...(plan ? { plan } : {}),
         subscription_status: status,
         stripe_customer_id: object.customer ?? undefined,
         stripe_subscription_id: object.id ?? undefined,

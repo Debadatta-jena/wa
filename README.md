@@ -133,11 +133,33 @@ npm run owner -- --email owner@salon.com --password "a long password" --business
   use refresh tokens for longer-lived sessions.
 - Password reset uses `RESEND_API_KEY`/`MAIL_FROM` or `MAIL_CMD` in production; in
   development the link is shown instead.
-- Stripe checkout is disabled until `STRIPE_SECRET_KEY` and `STRIPE_PRICE_ID` are set;
+- Stripe checkout is disabled until `STRIPE_SECRET_KEY` and a Stripe price are set;
   `/webhooks/stripe` needs `STRIPE_WEBHOOK_SECRET`. Owners can open the Stripe customer
   portal from Billing after their first checkout. Plan limits (staff, contacts,
   broadcasts per month) are enforced server-side on new resources; existing data stays
   readable and exportable.
+
+## 3b. Plans and selling
+
+The sales model is **hybrid**: signup and the 14-day trial are self-serve, a
+salesperson can close the deal, and the operator can override the plan.
+
+- **Public pricing page**: `/pricing` on the dashboard. It reads `GET /public/plans`
+  (limits from `PLAN_LIMITS`, checkout availability, optional display labels) and
+  links to `/signup`, `/demo` and the `SALES_EMAIL` contact.
+- **Per-plan checkout**: set `STRIPE_PRICE_STARTER` and `STRIPE_PRICE_PRO` (plus the
+  optional `STRIPE_PRICE_LABEL_*` display labels). The Billing page shows each plan;
+  the API sends the matching price and `metadata[plan]`, and copies it to the
+  subscription so later webhook events keep the right plan. The legacy
+  `STRIPE_PRICE_ID` still works as the default price.
+- **Operator override**: the tenant page in `/ops` has a *Plan controls* card -
+  set plan/status (comp an account), or extend a trial. Each change is written to
+  the audit log with the previous values and an optional reason.
+- **Trial reminders**: the worker's hourly housekeeping emails the owner 3 days
+  before, 1 day before and when the trial ends (via Resend or `MAIL_CMD`). Each
+  reminder is recorded once in `lifecycle_emails`; extending a trial resets them.
+  Nothing is deleted when a trial ends - only growth is blocked by plan limits.
+- **Free plan**: `free` stays the fallback when a subscription is cancelled.
 
 ## 4. Connect real WhatsApp
 
@@ -289,8 +311,10 @@ Accounts, public chat and billing:
 | `POST` | `/admin/businesses/:id/staff/:userId/remove` | owner; the last owner cannot be removed |
 | `GET` | `/admin/businesses/:id/audit` | owner-only audit trail |
 | `GET` | `/admin/businesses/:id/billing` | plan, subscription status, trial, entitlement, limits and usage |
-| `POST` | `/admin/businesses/:id/billing/checkout` | `{ origin }` → Stripe Checkout URL (needs Stripe keys) |
+| `POST` | `/admin/businesses/:id/billing/checkout` | `{ origin, plan? }` → Stripe Checkout URL (per-plan prices when configured) |
 | `POST` | `/admin/businesses/:id/billing/portal` | `{ origin }` → Stripe customer portal URL (needs a Stripe customer) |
+| `PATCH` | `/admin/platform/tenants/:id/subscription` | operator only: set plan/status, comp access or extend a trial (audited) |
+| `GET` | `/public/plans` | public plan catalogue for the pricing page (limits only, no Stripe ids) |
 | `GET` | `/admin/businesses/:id/channel` | owner-only channel status: connection, last-4 hints, webhook URLs |
 | `PUT` | `/admin/businesses/:id/channel` | owner-only; `{ phone_number_id, wa_waba_id, wa_token, app_secret, webhook_verify_token }` (null clears a secret) |
 | `POST` | `/admin/businesses/:id/channel/test` | read the phone number/WABA from Graph API with the tenant token |

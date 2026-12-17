@@ -18,9 +18,11 @@ export async function startCheckoutAction(_prev: BillingState, formData: FormDat
 
   const header = await headers();
   const origin = header.get("origin") || process.env.PUBLIC_APP_URL || "http://localhost:3100";
+  const plan = String(formData.get("plan") ?? "").trim();
 
   const result = await apiSend<{ url?: string }>("POST", `/admin/businesses/${businessId}/billing/checkout`, {
     origin,
+    ...(plan ? { plan } : {}),
   });
   if (!result.ok) {
     if (result.status === 503) {

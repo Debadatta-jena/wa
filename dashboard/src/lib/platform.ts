@@ -36,3 +36,27 @@ export function getPlatformTenant(id: number, window: { days?: number; from?: nu
     auth: "key",
   });
 }
+
+export interface TenantSubscriptionUpdate {
+  plan?: string;
+  subscription_status?: string | null;
+  trial_ends_at?: number | null;
+  extend_trial_days?: number;
+  reason?: string;
+}
+
+export interface TenantSubscriptionResult {
+  id: number;
+  plan: string;
+  subscription_status: string | null;
+  trial_ends_at: number | null;
+}
+
+/** Assisted sales: set a plan/status, comp an account or extend a trial. */
+export function updatePlatformTenantSubscription(id: number, body: TenantSubscriptionUpdate) {
+  return apiRequest<TenantSubscriptionResult>(`/admin/platform/tenants/${id}/subscription`, {
+    method: "PATCH",
+    body,
+    auth: "key",
+  });
+}

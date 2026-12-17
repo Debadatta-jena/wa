@@ -15,6 +15,7 @@ const PUBLIC_PREFIXES = [
   "/robots.txt",
   "/chat",
   "/demo",
+  "/pricing",
   "/login",
   "/signup",
 ];

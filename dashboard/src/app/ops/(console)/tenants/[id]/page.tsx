@@ -24,6 +24,7 @@ import {
 } from "@/components/ui/table";
 import { formatDateTime, formatMoney, formatUsdMicros } from "@/lib/format";
 import { getPlatformTenant } from "@/lib/platform";
+import { TenantPlanCard } from "@/components/ops/tenant-plan-card";
 
 export const dynamic = "force-dynamic";
 
@@ -333,6 +334,13 @@ export default async function OpsTenantPage({ params, searchParams }: PageProps)
             </CardContent>
           </Card>
         </div>
+
+        <TenantPlanCard
+          businessId={business.id}
+          plan={billing.plan}
+          subscriptionStatus={billing.subscription_status}
+          trialEndsAt={billing.trial_ends_at}
+        />
 
         <div className="grid gap-6 lg:grid-cols-2">
           <Card>

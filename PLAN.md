@@ -18,11 +18,13 @@ source of truth, and `.env.example` lists every supported setting.
   device session management, plan limits, Stripe customer portal, Resend email,
   retention pruning, dashboard CSP, request ids and latency histograms (ADR 0013),
   TOTP two-factor authentication with recovery codes and rotating refresh tokens (ADR 0014),
-  and a public interactive chat demo at `/demo` for client showcases (same chat window,
-  sample business, no data written).
-- **Verified locally**: 294/294 tests, smoke checks, dashboard typecheck and production
+  hybrid sales flow: public pricing page, per-plan Stripe checkout, operator plan
+  overrides in `/ops` and trial reminder emails (ADR 0015), and a public interactive
+  chat demo at `/demo` for client showcases (same chat window, sample business,
+  no data written).
+- **Verified locally**: 302/302 tests, smoke checks, dashboard typecheck and production
   build. CI runs the same checks on GitHub.
-- **Docs**: `README.md`, `docs/architecture.md`, ADRs `0001`-`0014`, `docs/risks.md`,
+- **Docs**: `README.md`, `docs/architecture.md`, ADRs `0001`-`0015`, `docs/risks.md`,
   `docs/runbook.md`.
 - **Branch**: `main` tracks `origin/main`; the production-hardening work is committed
   locally on `main` (see the latest commit) and awaits push.

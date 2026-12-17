@@ -60,6 +60,10 @@ export const config = Object.freeze({
   stripeSecretKey: process.env.STRIPE_SECRET_KEY || '',
   stripeWebhookSecret: process.env.STRIPE_WEBHOOK_SECRET || '',
   stripePriceId: process.env.STRIPE_PRICE_ID || '',
+  stripePriceStarter: process.env.STRIPE_PRICE_STARTER || '',
+  stripePricePro: process.env.STRIPE_PRICE_PRO || '',
+  stripePriceLabelStarter: process.env.STRIPE_PRICE_LABEL_STARTER || '',
+  stripePriceLabelPro: process.env.STRIPE_PRICE_LABEL_PRO || '',
   stripeApiBase: (process.env.STRIPE_API_BASE || 'https://api.stripe.com').replace(/\/+$/, ''),
   mfaIssuer: process.env.MFA_ISSUER || 'WhatsApp Booking Bot',
 });

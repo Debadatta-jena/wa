@@ -11,6 +11,7 @@ import { formatInZone } from './time.js';
 import { categoryForJob, recordMessageCost } from './costs.js';
 import { decryptSecret } from './secrets.js';
 import { runMaintenance } from './maintenance.js';
+import { runTrialEmails } from './lifecycle.js';
 
 const MAX_ATTEMPTS = Number(process.env.OUTBOX_MAX_ATTEMPTS) || 6;
 const REMINDER_LOOKAHEAD_MS = 24 * 3600 * 1000;
@@ -303,6 +304,9 @@ function housekeeping(now) {
   } catch (err) {
     logger.error('maintenance prune failed', err);
   }
+  // Trial reminders: best effort, never blocks the outbox. Every send is
+  // recorded so repeated ticks cannot spam the same customer.
+  runTrialEmails({ now }).catch((err) => logger.error('trial emails failed', err));
 }
 
 let timer = null;

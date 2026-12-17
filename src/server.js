@@ -77,10 +77,14 @@ import {
   entitlement,
   limitExceeded,
   limitsFor,
+  PLAN_LIMITS,
   planName,
+  PLANS,
+  SUBSCRIPTION_STATUSES,
   verifyStripeSignature,
 } from './billing.js';
 import { platformAccounts, platformBilling, platformOverview, tenantDetail } from './platform.js';
+import { resetTrialEmails } from './lifecycle.js';
 import { sendMail } from './mail.js';
 import { decryptSecret, encryptSecret, secretHint } from './secrets.js';
 import {
@@ -1113,7 +1117,10 @@ app.get('/admin/businesses/:id/billing', authenticate, businessAccess, requireOw
     subscription_status: business.subscription_status ?? null,
     trial_ends_at: business.trial_ends_at ?? null,
     entitlement: entitlement(business),
-    configured: Boolean(config.stripeSecretKey && config.stripePriceId),
+    configured: Boolean(
+      config.stripeSecretKey &&
+        (config.stripePriceId || config.stripePriceStarter || config.stripePricePro),
+    ),
     portal_available: Boolean(business.stripe_customer_id),
     limits: limitsFor(business),
     usage: {
@@ -1127,22 +1134,46 @@ app.get('/admin/businesses/:id/billing', authenticate, businessAccess, requireOw
 app.post('/admin/businesses/:id/billing/checkout', authenticate, businessAccess, requireOwner, wrap(async (req, res) => {
   const business = businessOr404(req.params.id, res);
   if (!business) return;
-  if (!config.stripeSecretKey || !config.stripePriceId) {
-    return res.status(503).json({ error: 'billing is not configured: set STRIPE_SECRET_KEY and STRIPE_PRICE_ID' });
+  const requested = req.body?.plan === undefined || req.body?.plan === null ? null : String(req.body.plan);
+  if (requested !== null && !['starter', 'pro'].includes(requested)) {
+    return res.status(400).json({ error: 'plan must be starter or pro' });
+  }
+  const priceFor = {
+    starter: config.stripePriceStarter,
+    pro: config.stripePricePro,
+  };
+  const priceId = requested
+    ? priceFor[requested]
+    : config.stripePricePro || config.stripePriceStarter || config.stripePriceId;
+  const plan = requested ?? (priceId === config.stripePricePro && config.stripePricePro
+    ? 'pro'
+    : priceId === config.stripePriceStarter && config.stripePriceStarter
+      ? 'starter'
+      : 'pro');
+  if (!config.stripeSecretKey || !priceId) {
+    return res.status(503).json({
+      error: requested
+        ? `billing is not configured for the ${requested} plan: set STRIPE_PRICE_${requested.toUpperCase()}`
+        : 'billing is not configured: set STRIPE_SECRET_KEY and a Stripe price',
+    });
   }
   const origin = String(req.body?.origin ?? '').replace(/\/+$/, '');
   if (!/^https?:\/\/[a-z0-9.:-]+$/i.test(origin)) return res.status(400).json({ error: 'origin must be an absolute http(s) URL' });
   const form = new URLSearchParams({
     mode: 'subscription',
-    'line_items[0][price]': config.stripePriceId,
+    'line_items[0][price]': priceId,
     'line_items[0][quantity]': '1',
     customer_email: req.auth.user?.email ?? '',
     client_reference_id: String(business.id),
     'metadata[business_id]': String(business.id),
+    'metadata[plan]': plan,
+    // Copied onto the subscription so later subscription events keep the plan.
+    'subscription_data[metadata][business_id]': String(business.id),
+    'subscription_data[metadata][plan]': plan,
     success_url: `${origin}/billing?status=success`,
     cancel_url: `${origin}/billing?status=cancelled`,
   });
-  const stripe = await fetch('https://api.stripe.com/v1/checkout/sessions', {
+  const stripe = await fetch(`${config.stripeApiBase}/v1/checkout/sessions`, {
     method: 'POST',
     headers: {
       authorization: `Bearer ${config.stripeSecretKey}`,
@@ -1342,6 +1373,36 @@ app.post('/auth/password/reset', wrap(async (req, res) => {
 const publicBookingIpLimiter = createLimiter({ windowMs: 10 * 60 * 1000, max: 20 });
 const publicBookingBusinessLimiter = createLimiter({ windowMs: 60 * 60 * 1000, max: 300, maxKeys: 1000 });
 
+// Public plan catalogue for the pricing page. Limits and checkout availability
+// only - never secrets, Stripe price ids or account data.
+app.get('/public/plans', (req, res) => {
+  const checkout = {
+    starter: Boolean(config.stripePriceStarter || config.stripePriceId),
+    pro: Boolean(config.stripePricePro || config.stripePriceId),
+  };
+  return res.json({
+    trial_days: 14,
+    plans: [
+      { id: 'free', name: 'Free', limits: PLAN_LIMITS.free, checkout: false, price_label: null },
+      { id: 'trial', name: 'Trial', limits: PLAN_LIMITS.trial, checkout: false, price_label: null },
+      {
+        id: 'starter',
+        name: 'Starter',
+        limits: PLAN_LIMITS.starter,
+        checkout: checkout.starter,
+        price_label: config.stripePriceLabelStarter || null,
+      },
+      {
+        id: 'pro',
+        name: 'Pro',
+        limits: PLAN_LIMITS.pro,
+        checkout: checkout.pro,
+        price_label: config.stripePriceLabelPro || null,
+      },
+    ],
+  });
+});
+
 app.get('/public/businesses/:slug', (req, res) => {
   const slug = String(req.params.slug ?? '').trim().slice(0, 80);
   const business = db.prepare('select * from businesses where slug=?').get(slug);
@@ -1486,6 +1547,91 @@ app.get('/admin/platform/tenants/:id', authenticate, (req, res) => {
   const detail = tenantDetail(id, window);
   if (!detail) return res.status(404).json({ error: 'not found' });
   return res.json(detail);
+});
+
+// Operator plan control for assisted sales: set a plan/status, comp an account
+// or extend a trial. Audited with the previous values and an optional reason.
+app.patch('/admin/platform/tenants/:id/subscription', authenticate, (req, res) => {
+  if (!requirePlatformAdmin(req, res)) return;
+  const id = parseId(req.params.id);
+  if (!id) return res.status(400).json({ error: 'invalid business id' });
+  const business = db
+    .prepare('select id, plan, subscription_status, trial_ends_at from businesses where id=?')
+    .get(id);
+  if (!business) return res.status(404).json({ error: 'not found' });
+
+  const body = req.body ?? {};
+  const updates = {};
+
+  if (body.plan !== undefined) {
+    if (!PLANS.includes(body.plan)) {
+      return res.status(400).json({ error: `plan must be one of ${PLANS.join(', ')}` });
+    }
+    updates.plan = body.plan;
+  }
+
+  if (body.subscription_status !== undefined) {
+    if (body.subscription_status === null) updates.subscription_status = null;
+    else if (!SUBSCRIPTION_STATUSES.includes(body.subscription_status)) {
+      return res.status(400).json({ error: `subscription_status must be one of ${SUBSCRIPTION_STATUSES.join(', ')} or null` });
+    } else updates.subscription_status = body.subscription_status;
+  }
+
+  let trialEndsAt;
+  if (body.trial_ends_at !== undefined) {
+    if (body.trial_ends_at === null) trialEndsAt = null;
+    else if (!Number.isFinite(Number(body.trial_ends_at)) || Number(body.trial_ends_at) < 0) {
+      return res.status(400).json({ error: 'trial_ends_at must be epoch milliseconds or null' });
+    } else trialEndsAt = Math.round(Number(body.trial_ends_at));
+  } else if (body.extend_trial_days !== undefined) {
+    const days = Number(body.extend_trial_days);
+    if (!Number.isInteger(days) || days < 1 || days > 365) {
+      return res.status(400).json({ error: 'extend_trial_days must be an integer between 1 and 365' });
+    }
+    trialEndsAt = Math.max(Date.now(), Number(business.trial_ends_at) || 0) + days * 86400000;
+  }
+  if (trialEndsAt !== undefined) {
+    updates.trial_ends_at = trialEndsAt;
+    // Extending a trial on a non-paid account puts it back on the trial plan.
+    if (trialEndsAt !== null && trialEndsAt > Date.now() && !updates.plan && !['starter', 'pro'].includes(business.plan)) {
+      updates.plan = 'trial';
+    }
+  }
+
+  const keys = Object.keys(updates);
+  if (!keys.length) {
+    return res.status(400).json({
+      error: 'nothing to change: send plan, subscription_status, trial_ends_at or extend_trial_days',
+    });
+  }
+
+  const reason = typeof body.reason === 'string' ? body.reason.trim().slice(0, 200) : '';
+  db.prepare(`update businesses set ${keys.map((key) => `${key}=?`).join(', ')} where id=?`).run(
+    ...keys.map((key) => updates[key]),
+    id,
+  );
+  // A new trial window deserves its reminders again; so does a plan change.
+  if (updates.plan !== undefined || (updates.trial_ends_at !== undefined && updates.trial_ends_at > Date.now())) {
+    resetTrialEmails(db, id);
+  }
+  logAudit(db, req, {
+    businessId: id,
+    action: 'tenant_subscription_updated',
+    entity: 'business',
+    entityId: id,
+    detail: {
+      before: {
+        plan: business.plan,
+        subscription_status: business.subscription_status,
+        trial_ends_at: business.trial_ends_at,
+      },
+      after: updates,
+      ...(reason ? { reason } : {}),
+    },
+  });
+  return res.json(
+    db.prepare('select id, plan, subscription_status, trial_ends_at from businesses where id=?').get(id),
+  );
 });
 
 app.get('/admin/businesses/:id', authenticate, businessAccess, (req, res) => {

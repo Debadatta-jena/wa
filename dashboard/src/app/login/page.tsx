@@ -56,7 +56,12 @@ export default async function LoginPage({ searchParams }: PageProps) {
             Want to see what customers get?{" "}
             <Link href="/demo" className="underline underline-offset-2">
               Open the chat demo
+            </Link>{" "}
+            or{" "}
+            <Link href="/pricing" className="underline underline-offset-2">
+              see the plans
             </Link>
+            .
           </p>
         </div>
 

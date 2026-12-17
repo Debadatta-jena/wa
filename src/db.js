@@ -172,6 +172,13 @@ create table if not exists refresh_tokens(
 create index if not exists idx_refresh_tokens_user on refresh_tokens(user_id);
 create index if not exists idx_refresh_tokens_family on refresh_tokens(family_id);
 create index if not exists idx_refresh_tokens_session on refresh_tokens(session_token_hash);
+-- One row per lifecycle email sent to a business (trial reminders), so the
+-- hourly worker never sends the same message twice.
+create table if not exists lifecycle_emails(
+  business_id integer not null,
+  kind text not null,
+  sent_at integer not null,
+  primary key(business_id, kind));
 create table if not exists memberships(
   user_id integer not null,
   business_id integer not null,

@@ -91,6 +91,19 @@ export interface TwoFactorStatus {
   recovery_codes_remaining: number;
 }
 
+export interface PublicPlan {
+  id: string;
+  name: string;
+  limits: { staff: number; contacts: number; broadcasts_per_month: number };
+  checkout: boolean;
+  price_label: string | null;
+}
+
+export interface PlanCatalogue {
+  trial_days: number;
+  plans: PublicPlan[];
+}
+
 export type BookingStatus = "confirmed" | "cancelled";
 
 export interface Booking {

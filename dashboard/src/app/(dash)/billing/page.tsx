@@ -6,9 +6,10 @@ import { UpgradeButton } from "@/components/upgrade-button";
 import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { apiGet } from "@/lib/api";
+import { apiGet, apiGetCached } from "@/lib/api";
 import { getPrimaryBusiness } from "@/lib/data";
 import { formatDateTime } from "@/lib/format";
+import type { PlanCatalogue } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
 
@@ -81,6 +82,10 @@ export default async function BillingPage() {
 
   const billing = result.data;
   const trialLeft = billing.entitlement?.trial_days_left;
+  const plansResult = await apiGetCached<PlanCatalogue>("/public/plans", 60);
+  const upgradePlans = plansResult.ok
+    ? plansResult.data.plans.filter((plan) => plan.id === "starter" || plan.id === "pro")
+    : [];
 
   return (
     <>
@@ -137,8 +142,35 @@ export default async function BillingPage() {
               : "Stripe is not configured on this server yet, so checkout is disabled."}
           </CardDescription>
         </CardHeader>
-        <CardContent className="flex flex-wrap items-start gap-3">
-          <UpgradeButton businessId={business.id} disabled={!billing.configured} />
+        <CardContent className="space-y-4">
+          {upgradePlans.length ? (
+            <div className="grid gap-3 sm:grid-cols-2">
+              {upgradePlans.map((plan) => (
+                <div key={plan.id} className="rounded-md border p-4">
+                  <div className="flex items-baseline justify-between gap-2">
+                    <p className="font-medium">{plan.name}</p>
+                    <span className="text-sm text-muted-foreground">
+                      {plan.price_label ?? "Pricing on request"}
+                    </span>
+                  </div>
+                  <p className="mt-1 text-xs text-muted-foreground">
+                    {plan.limits.staff} team · {plan.limits.contacts.toLocaleString()} contacts ·{" "}
+                    {plan.limits.broadcasts_per_month} campaigns/mo
+                  </p>
+                  <div className="mt-3">
+                    <UpgradeButton
+                      businessId={business.id}
+                      plan={plan.id}
+                      label={plan.checkout ? `Choose ${plan.name}` : `${plan.name} unavailable`}
+                      disabled={!billing.configured || !plan.checkout}
+                    />
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <UpgradeButton businessId={business.id} disabled={!billing.configured} />
+          )}
           {billing.portal_available ? (
             <PortalButton businessId={business.id} disabled={!billing.configured} />
           ) : null}
