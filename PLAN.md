@@ -17,7 +17,9 @@ source of truth, and `.env.example` lists every supported setting.
   tenant webhook signatures, Graph test/subscribe, dashboard WhatsApp channel page),
   device session management, plan limits, Stripe customer portal, Resend email,
   retention pruning, dashboard CSP, request ids and latency histograms (ADR 0013),
-  TOTP two-factor authentication with recovery codes and rotating refresh tokens (ADR 0014).
+  TOTP two-factor authentication with recovery codes and rotating refresh tokens (ADR 0014),
+  and a public interactive chat demo at `/demo` for client showcases (same chat window,
+  sample business, no data written).
 - **Verified locally**: 294/294 tests, smoke checks, dashboard typecheck and production
   build. CI runs the same checks on GitHub.
 - **Docs**: `README.md`, `docs/architecture.md`, ADRs `0001`-`0014`, `docs/risks.md`,

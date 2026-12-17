@@ -14,6 +14,7 @@ const PUBLIC_PREFIXES = [
   "/favicon.ico",
   "/robots.txt",
   "/chat",
+  "/demo",
   "/login",
   "/signup",
 ];

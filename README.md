@@ -33,6 +33,14 @@ curl -s localhost:3000/simulate -H 'Content-Type: application/json' -d '{"text":
 
 `/simulate` also returns `quickReplies` - the tappable buttons/list rows the bot would send.
 
+**Client showcase chat window:** with the dashboard running, open `/demo` (for
+example `http://localhost:3100/demo` in the Docker stack, or
+`https://<your-domain>/demo` in production). It is the real
+customer chat window rendered with a sample business ("Glow Studio") entirely in
+the browser: booking, prices, hours and location all work, but a confirmed booking
+is never sent to the API. Use it when showing a client how the product feels without
+touching their data. Real customer chats live at `/chat/<business-slug>`.
+
 Run the full pipeline (webhook -> bot -> outbox -> sender) against the demo number:
 
 ```bash

@@ -52,7 +52,16 @@ function HeaderIcon({ children, label }: { children: React.ReactNode; label: str
   );
 }
 
-export function ChatWindow({ profile, slug }: { profile: ChatProfile; slug?: string }) {
+export function ChatWindow({
+  profile,
+  slug,
+  demo = false,
+}: {
+  profile: ChatProfile;
+  slug?: string;
+  /** Showcase mode: confirmations are simulated and never sent to the API. */
+  demo?: boolean;
+}) {
   const [messages, setMessages] = React.useState<Message[]>([]);
   const [input, setInput] = React.useState("");
   const [typing, setTyping] = React.useState(false);
@@ -143,6 +152,12 @@ export function ChatWindow({ profile, slug }: { profile: ChatProfile; slug?: str
 
   /** Save the confirmed booking for real, then show the confirmation. */
   async function persist(state: ChatState) {
+    // Demo/showcase: keep the full conversation but never write anything.
+    if (demo) {
+      stateRef.current = { step: "idle" };
+      botSay(confirmationMessages(profile, state, "DEMO-2048"));
+      return;
+    }
     setTyping(true);
     try {
       const res = await fetch("/api/chat/booking", {
@@ -215,7 +230,14 @@ export function ChatWindow({ profile, slug }: { profile: ChatProfile; slug?: str
             {initials(profile.name)}
           </div>
           <div className="min-w-0 flex-1">
-            <h1 className="truncate text-[15px] font-medium leading-tight">{profile.name}</h1>
+            <h1 className="flex items-center gap-1.5 truncate text-[15px] font-medium leading-tight">
+              <span className="truncate">{profile.name}</span>
+              {demo ? (
+                <span className="shrink-0 rounded bg-white/20 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-white">
+                  Demo
+                </span>
+              ) : null}
+            </h1>
             <p className="truncate text-[12px] leading-tight text-white/85">
               {typing ? "typing…" : "online"}
             </p>

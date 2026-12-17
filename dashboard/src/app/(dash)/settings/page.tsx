@@ -122,6 +122,13 @@ export default async function SettingsPage() {
         </CardHeader>
         <CardContent>
           <ChatLink path={business.slug ? `/chat/${business.slug}` : "/chat"} />
+          <p className="mt-3 text-xs text-muted-foreground">
+            Showing this to a client?{" "}
+            <a href="/demo" target="_blank" rel="noreferrer" className="underline underline-offset-2">
+              Open the interactive demo chat
+            </a>{" "}
+            - same window, sample business, nothing is booked.
+          </p>
         </CardContent>
       </Card>
 

@@ -52,6 +52,12 @@ export default async function LoginPage({ searchParams }: PageProps) {
               Create an account
             </Link>
           </div>
+          <p className="mt-3 border-t pt-3 text-center text-xs text-muted-foreground">
+            Want to see what customers get?{" "}
+            <Link href="/demo" className="underline underline-offset-2">
+              Open the chat demo
+            </Link>
+          </p>
         </div>
 
         <p className="text-center text-xs text-muted-foreground">
