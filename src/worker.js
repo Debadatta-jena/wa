@@ -1,6 +1,6 @@
 // Worker: drains the durable outbox and queues booking reminders.
 // Runs in-process by default; `ROLE=api` disables it, `npm run worker` runs it alone.
-import db, { pruneWebhookEvents } from './db.js';
+import db from './db-async.js';
 import { config } from './config.js';
 import { logger } from './logger.js';
 import { metrics } from './metrics.js';
@@ -26,22 +26,22 @@ const safeJson = (value) => {
 };
 
 /** Mark a campaign finished once no recipient is still waiting in the outbox. */
-function settleBroadcast(broadcastId) {
+async function settleBroadcast(broadcastId) {
   if (!broadcastId) return;
-  const pending = db
+  const pending = await db
     .prepare("select count(*) as c from broadcast_recipients where broadcast_id=? and status='queued'")
     .get(broadcastId);
   if (Number(pending?.c) > 0) return;
-  db.prepare("update broadcasts set status='finished', finished_at=? where id=? and status='queued'").run(
+  await db.prepare("update broadcasts set status='finished', finished_at=? where id=? and status='queued'").run(
     Date.now(),
     broadcastId,
   );
 }
 
 /** Record the terminal state of one campaign recipient (best effort). */
-function setRecipient(broadcastId, recipientId, status, error = null) {
+async function setRecipient(broadcastId, recipientId, status, error = null) {
   if (!broadcastId || !recipientId) return;
-  db.prepare(
+  await db.prepare(
     "update broadcast_recipients set status=?, error=? where id=? and broadcast_id=? and status in ('queued','failed')",
   ).run(
     status,
@@ -49,17 +49,17 @@ function setRecipient(broadcastId, recipientId, status, error = null) {
     recipientId,
     broadcastId,
   );
-  settleBroadcast(broadcastId);
+  await settleBroadcast(broadcastId);
 }
 
 /** Send one claimed job and record the outcome. Never throws. */
 export async function processJob(job) {
   const meta = job.meta ? safeJson(job.meta) : {};
-  const business = db.prepare('select * from businesses where id=?').get(job.business_id);
+  const business = await db.prepare('select * from businesses where id=?').get(job.business_id);
 
   if (!business) {
     await complete(job.id);
-    setRecipient(meta.broadcastId, meta.recipientId, 'failed', 'business no longer exists');
+    await setRecipient(meta.broadcastId, meta.recipientId, 'failed', 'business no longer exists');
     logger.warn('outbox job dropped: business no longer exists', { jobId: job.id });
     metrics.inc('outbox_dropped');
     return 'dropped';
@@ -68,7 +68,7 @@ export async function processJob(job) {
   // Reminders are snapshots. By the time a job is claimed the booking may have
   // been cancelled, moved, or already started - never send a stale reminder.
   if (job.kind === 'reminder' && meta.bookingId) {
-    const booking = db
+    const booking = await db
       .prepare('select id,status,start_ts from bookings where id=? and business_id=?')
       .get(meta.bookingId, business.id);
     const moved = meta.startTs != null && Number(booking?.start_ts) !== Number(meta.startTs);
@@ -94,7 +94,7 @@ export async function processJob(job) {
     const contact = await getContact(business.id, job.to_phone);
     if (contact?.opted_out) {
       await complete(job.id);
-      if (meta.bookingId) db.prepare('update bookings set remind_attempts=? where id=?').run(MAX_REMINDER_ATTEMPTS, meta.bookingId);
+      if (meta.bookingId) await db.prepare('update bookings set remind_attempts=? where id=?').run(MAX_REMINDER_ATTEMPTS, meta.bookingId);
       metrics.inc('outbox_skipped_optout');
       logger.info('reminder skipped: contact opted out', { jobId: job.id });
       return 'skipped';
@@ -107,7 +107,7 @@ export async function processJob(job) {
     const contact = await getContact(business.id, job.to_phone);
     if (contact?.opted_out) {
       await complete(job.id);
-      setRecipient(meta.broadcastId, meta.recipientId, 'skipped', 'contact opted out');
+      await setRecipient(meta.broadcastId, meta.recipientId, 'skipped', 'contact opted out');
       metrics.inc('outbox_skipped_optout');
       logger.info('broadcast recipient skipped: contact opted out', { jobId: job.id });
       return 'skipped';
@@ -138,22 +138,22 @@ export async function processJob(job) {
     if (meta.messageId) {
       if (result.wamid) {
         try {
-          db.prepare("update messages set wamid=?, status='sent' where id=?").run(result.wamid, meta.messageId);
+          await db.prepare("update messages set wamid=?, status='sent' where id=?").run(result.wamid, meta.messageId);
         } catch (err) {
           // a duplicate wamid must not fail the job
           logger.warn('could not link wamid to message', { jobId: job.id, error: err.message });
-          db.prepare("update messages set status='sent' where id=?").run(meta.messageId);
+          await db.prepare("update messages set status='sent' where id=?").run(meta.messageId);
         }
       } else {
-        db.prepare("update messages set status='sent' where id=?").run(meta.messageId);
+        await db.prepare("update messages set status='sent' where id=?").run(meta.messageId);
       }
     }
 
     if (meta.bookingId) {
-      db.prepare('update bookings set reminded_at=?, reminder_queued_at=null where id=?').run(Date.now(), meta.bookingId);
+      await db.prepare('update bookings set reminded_at=?, reminder_queued_at=null where id=?').run(Date.now(), meta.bookingId);
     }
 
-    setRecipient(meta.broadcastId, meta.recipientId, 'sent');
+    await setRecipient(meta.broadcastId, meta.recipientId, 'sent');
 
     // Demo-mode sends never reach Meta, so they carry no cost.
     if (!result.demo) {
@@ -178,13 +178,13 @@ export async function processJob(job) {
   metrics.inc(dead ? 'outbox_dead' : 'outbox_retry');
 
   if (dead) {
-    if (meta.messageId) db.prepare("update messages set status='failed' where id=?").run(meta.messageId);
+    if (meta.messageId) await db.prepare("update messages set status='failed' where id=?").run(meta.messageId);
     if (meta.bookingId) {
-      db.prepare(
+      await db.prepare(
         'update bookings set remind_attempts=coalesce(remind_attempts,0)+1, reminder_queued_at=null where id=?',
       ).run(meta.bookingId);
     }
-    setRecipient(meta.broadcastId, meta.recipientId, 'failed', result.error || 'send failed');
+    await setRecipient(meta.broadcastId, meta.recipientId, 'failed', result.error || 'send failed');
     logger.error('outbox job dead', new Error(result.error || 'unknown error'), { jobId: job.id, kind: job.kind });
   } else {
     logger.warn('outbox send failed, will retry', { jobId: job.id, attempts: job.attempts, error: result.error });
@@ -223,7 +223,7 @@ export async function runOnce({ limit = 10, now = Date.now() } = {}) {
  * by Meta; if none is configured the reminder is skipped rather than silently failing.
  */
 export async function runReminders(now = Date.now()) {
-  const rows = db
+  const rows = await db
     .prepare(
       `select * from bookings
        where status='confirmed' and reminded_at is null and reminder_queued_at is null
@@ -235,15 +235,15 @@ export async function runReminders(now = Date.now()) {
   let skipped = 0;
 
   for (const row of rows) {
-    const business = db.prepare('select * from businesses where id=?').get(row.business_id);
+    const business = await db.prepare('select * from businesses where id=?').get(row.business_id);
     if (!business) {
-      db.prepare("update bookings set status='cancelled' where id=?").run(row.id);
+      await db.prepare("update bookings set status='cancelled' where id=?").run(row.id);
       continue;
     }
 
     const contact = await getContact(business.id, row.customer);
     if (contact?.opted_out) {
-      db.prepare('update bookings set remind_attempts=? where id=?').run(MAX_REMINDER_ATTEMPTS, row.id);
+      await db.prepare('update bookings set remind_attempts=? where id=?').run(MAX_REMINDER_ATTEMPTS, row.id);
       skipped++;
       continue;
     }
@@ -268,7 +268,7 @@ export async function runReminders(now = Date.now()) {
         when,
       ]);
     } else {
-      db.prepare('update bookings set remind_attempts=? where id=?').run(MAX_REMINDER_ATTEMPTS, row.id);
+      await db.prepare('update bookings set remind_attempts=? where id=?').run(MAX_REMINDER_ATTEMPTS, row.id);
       logger.warn('reminder skipped: 24h window closed and no approved template configured', {
         bookingId: row.id,
         customer: row.customer,
@@ -278,7 +278,7 @@ export async function runReminders(now = Date.now()) {
       continue;
     }
 
-    db.prepare('update bookings set reminder_queued_at=? where id=?').run(now, row.id);
+    await db.prepare('update bookings set reminder_queued_at=? where id=?').run(now, row.id);
     await enqueue({
       businessId: business.id,
       to: row.customer,
@@ -294,9 +294,10 @@ export async function runReminders(now = Date.now()) {
 }
 
 async function housekeeping(now) {
-  pruneWebhookEvents();
+  // Same 7-day default as pruneWebhookEvents() in the SQLite module.
+  await db.prepare('delete from webhook_events where ts < ?').run(now - 7 * 24 * 3600 * 1000);
   await pruneOutbox();
-  db.prepare('delete from sessions where updated < ?').run(now - 7 * 24 * 3600 * 1000);
+  await db.prepare('delete from sessions where updated < ?').run(now - 7 * 24 * 3600 * 1000);
   // Never delete contacts automatically: imported/opted-in contacts may never
   // have messaged the bot (last_inbound_at is null) and are still valid audience.
   try {
