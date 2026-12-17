@@ -486,7 +486,7 @@ k6 run -e BASE_URL=https://bot.example.com -e API_KEY=... loadtest/k6.js   # ful
 
 ## 9. Dashboard
 
-`dashboard/` is a Next.js 15 staff dashboard. It calls this API **server-side** with the
+`dashboard/` is a Next.js 16 staff dashboard. It calls this API **server-side** with the
 signed-in user's session, so no API key ever reaches the browser; the cookie is an
 HMAC-signed `httpOnly` envelope around an opaque API token (7-day TTL, revocable).
 

@@ -1,12 +1,12 @@
 # WhatsApp Booking Dashboard
 
 A staff-facing management dashboard for the WhatsApp booking bot. It is a
-separate Next.js 15 app that talks to the bot's Express API **server-side** with the
+separate Next.js 16 app that talks to the bot's Express API **server-side** with the
 signed-in user's session. No API key is ever sent to the browser.
 
 ## Stack
 
-- Next.js 15 (App Router, TypeScript, `src/` directory, `@/*` import alias)
+- Next.js 16 (App Router, TypeScript, `src/` directory, `@/*` import alias)
 - React 19
 - Tailwind CSS 3.4.17 + PostCSS + Autoprefixer (hand-written shadcn-style components)
 - No component or chart libraries

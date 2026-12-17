@@ -7,7 +7,7 @@ source of truth, and `.env.example` lists every supported setting.
 ## 1. Current state
 
 - **Product**: WhatsApp booking platform for appointment businesses - Express API +
-  worker on SQLite (WAL), Next.js 15 staff dashboard, and a standalone SaaS operator
+  worker on SQLite (WAL), Next.js 16 staff dashboard, and a standalone SaaS operator
   console at `/ops`.
 - **Shipped**: booking bot (WhatsApp + public web chat), durable outbox, multi-tenant
   accounts and roles, shared team inbox, campaign upgrades (CSV import, template

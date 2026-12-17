@@ -1,6 +1,31 @@
 import "server-only";
 
+import { headers } from "next/headers";
+
 import { apiBase } from "@/lib/api";
+
+/**
+ * The client IP as seen through the proxy, forwarded to the API so its per-IP
+ * login limits apply per visitor instead of one shared bucket for the whole
+ * dashboard. Only the last X-Forwarded-For hop is trusted (the proxy appends
+ * the real address); without a proxy nothing is sent and the API uses the
+ * socket address as before.
+ */
+async function clientIpHeader(): Promise<Record<string, string>> {
+  try {
+    const store = await headers();
+    const forwarded = store
+      .get("x-forwarded-for")
+      ?.split(",")
+      .map((hop) => hop.trim())
+      .filter(Boolean)
+      .at(-1);
+    const ip = forwarded || store.get("x-real-ip")?.trim();
+    return ip ? { "x-forwarded-for": ip } : {};
+  } catch {
+    return {};
+  }
+}
 
 export interface AuthSessionResponse {
   token?: string;
@@ -21,7 +46,7 @@ export async function postAuth<T>(
   try {
     const response = await fetch(`${apiBase()}${path}`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", ...(await clientIpHeader()) },
       body: JSON.stringify(body ?? {}),
       cache: "no-store",
       signal: AbortSignal.timeout(15000),

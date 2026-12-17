@@ -66,7 +66,7 @@ function isCachedPublic(pathname: string): boolean {
   );
 }
 
-export async function middleware(request: NextRequest) {
+export async function proxy(request: NextRequest) {
   const { pathname, search } = request.nextUrl;
   const nonce = isCachedPublic(pathname) ? null : btoa(crypto.randomUUID());
   const csp = contentSecurityPolicy(nonce);

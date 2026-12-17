@@ -17,7 +17,8 @@ export async function startCheckoutAction(_prev: BillingState, formData: FormDat
   if (!Number.isInteger(businessId) || businessId <= 0) return { error: "Invalid business id." };
 
   const header = await headers();
-  const origin = header.get("origin") || process.env.PUBLIC_APP_URL || "http://localhost:3100";
+  // The configured public URL wins over the browser's Origin header.
+  const origin = process.env.PUBLIC_APP_URL || header.get("origin") || "http://localhost:3100";
   const plan = String(formData.get("plan") ?? "").trim();
 
   const result = await apiSend<{ url?: string }>("POST", `/admin/businesses/${businessId}/billing/checkout`, {
@@ -41,7 +42,7 @@ export async function openPortalAction(_prev: BillingState, formData: FormData):
   if (!Number.isInteger(businessId) || businessId <= 0) return { error: "Invalid business id." };
 
   const header = await headers();
-  const origin = header.get("origin") || process.env.PUBLIC_APP_URL || "http://localhost:3100";
+  const origin = process.env.PUBLIC_APP_URL || header.get("origin") || "http://localhost:3100";
 
   const result = await apiSend<{ url?: string }>(
     "POST",

@@ -28,7 +28,7 @@ jobs:
         run: node src/backup.js
       - name: Dependency audit (block on critical)
         # API dependencies are clean; the dashboard has a known build-time
-        # postcss advisory inside Next 15 (tracked in docs/risks.md).
+        # the dashboard now runs Next 16 with zero advisories.
         run: npm audit --audit-level=critical
 
   dashboard:
