@@ -753,7 +753,7 @@ app.post('/auth/signup', wrap(async (req, res) => {
     logAudit(db, req, { businessId, action: 'signup', entity: 'user', entityId: userId, actor: { actorType: 'user', actorId: userId } });
     return res.status(201).json(await startSession(adb, req, userId, user));
   } catch (err) {
-    if (err.code === 'SQLITE_CONSTRAINT_UNIQUE') return res.status(409).json({ error: 'an account with this email already exists' });
+    if (err.code === 'SQLITE_CONSTRAINT_UNIQUE' || err.code === '23505') return res.status(409).json({ error: 'an account with this email already exists' });
     throw err;
   }
 }));
@@ -1743,7 +1743,7 @@ app.post('/admin/businesses', authenticate, wrap(async (req, res) => {
     logAudit(db, req, { businessId: id, action: 'business_created', entity: 'business', entityId: id });
     return res.status(201).json({ id });
   } catch (err) {
-    if (err.code === 'SQLITE_CONSTRAINT_UNIQUE') return res.status(409).json({ error: 'phone_number_id already exists' });
+    if (err.code === 'SQLITE_CONSTRAINT_UNIQUE' || err.code === '23505') return res.status(409).json({ error: 'phone_number_id already exists' });
     throw err;
   }
 }));
@@ -1771,7 +1771,7 @@ app.patch('/admin/businesses/:id', authenticate, businessAccess, requireOwner, (
     db.prepare(`update businesses set ${keys.map((k) => `${k}=?`).join(', ')} where id=?`).run(...keys.map((k) => value[k]), id);
     return res.json(redactBusiness(db.prepare('select * from businesses where id=?').get(id)));
   } catch (err) {
-    if (err.code === 'SQLITE_CONSTRAINT_UNIQUE') return res.status(409).json({ error: 'phone_number_id already exists' });
+    if (err.code === 'SQLITE_CONSTRAINT_UNIQUE' || err.code === '23505') return res.status(409).json({ error: 'phone_number_id already exists' });
     throw err;
   }
 });
@@ -1854,7 +1854,7 @@ app.put('/admin/businesses/:id/channel', authenticate, businessAccess, requireOw
   try {
     db.prepare(`update businesses set ${keys.map((k) => `${k}=?`).join(', ')} where id=?`).run(...keys.map((k) => value[k]), business.id);
   } catch (err) {
-    if (err.code === 'SQLITE_CONSTRAINT_UNIQUE') return res.status(409).json({ error: 'phone_number_id already exists' });
+    if (err.code === 'SQLITE_CONSTRAINT_UNIQUE' || err.code === '23505') return res.status(409).json({ error: 'phone_number_id already exists' });
     throw err;
   }
   logAudit(db, req, {
@@ -2798,7 +2798,7 @@ function replaceHours(business, body, res) {
 
   res.json(
     db
-      .prepare('select * from hours where business_id=? and resource_id is ? order by weekday,opens')
+      .prepare('select * from hours where business_id=? and resource_id is not distinct from ? order by weekday,opens')
       .all(business.id, resourceId),
   );
 }

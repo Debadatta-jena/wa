@@ -74,7 +74,7 @@ const result = db
 // Two staff, business-wide 09:00-18:00 Monday-Saturday, closed Monday next week.
 const businessId = Number(result.lastInsertRowid);
 const insertMember = db.prepare(
-  'insert or ignore into memberships(user_id,business_id,role,created_at) values(?,?,?,?)',
+  'insert into memberships(user_id,business_id,role,created_at) values(?,?,?,?) on conflict (user_id, business_id) do nothing',
 );
 for (const member of previousMembers) {
   insertMember.run(member.user_id, businessId, member.role, member.created_at);

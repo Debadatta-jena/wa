@@ -67,7 +67,7 @@ export async function runTrialEmails({
     .all(now + 3 * DAY_MS, now - 30 * DAY_MS);
 
   const recorded = database.prepare(
-    'insert or ignore into lifecycle_emails(business_id, kind, sent_at) values(?,?,?)',
+    'insert into lifecycle_emails(business_id, kind, sent_at) values(?,?,?) on conflict (business_id, kind) do nothing',
   );
   const alreadySent = database.prepare('select 1 from lifecycle_emails where business_id=? and kind=?');
 

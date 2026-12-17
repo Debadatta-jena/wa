@@ -172,7 +172,13 @@ async function claimSlot(b, customer, service, start, end, resourceId) {
     );
     return true;
   });
-  return tx.immediate();
+  try {
+    return await tx.immediate();
+  } catch (err) {
+    // A concurrent claim lost the race: report "no slot" instead of crashing.
+    if (String(err?.code).startsWith('SQLITE_CONSTRAINT') || err?.code === '23505') return false;
+    throw err;
+  }
 }
 
 /** Move an existing booking, ignoring its own old slot when checking conflicts. */
@@ -207,7 +213,12 @@ async function moveSlot(b, id, service, start, end, resourceId) {
     );
     return true;
   });
-  return tx.immediate();
+  try {
+    return await tx.immediate();
+  } catch (err) {
+    if (String(err?.code).startsWith('SQLITE_CONSTRAINT') || err?.code === '23505') return false;
+    throw err;
+  }
 }
 
 function addToWaitlist(b, c, service) {

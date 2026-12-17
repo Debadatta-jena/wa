@@ -63,8 +63,8 @@ export async function recordMessageCost({ businessId, outboxId = null, category,
   const rate = rateMicros(category, env);
   const result = await db
     .prepare(
-      `insert or ignore into message_costs(business_id,outbox_id,category,phone,rate_micros,cost_micros,created_at)
-       values(?,?,?,?,?,?,?)`,
+      `insert into message_costs(business_id,outbox_id,category,phone,rate_micros,cost_micros,created_at)
+       values(?,?,?,?,?,?,?) on conflict do nothing`,
     )
     .run(businessId, outboxId, category, phone, rate, rate, Date.now());
   return { recorded: result.changes > 0, category, rate_micros: rate };

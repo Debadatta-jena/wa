@@ -148,8 +148,8 @@ function recordBillingEvent(db, event, businessId) {
   const object = event?.data?.object ?? {};
   const amount = Number(object.amount_paid ?? object.amount_due ?? object.amount_total);
   db.prepare(
-    `insert or ignore into billing_events(business_id,stripe_event_id,type,object_id,amount_cents,currency,status,created_at)
-     values(?,?,?,?,?,?,?,?)`,
+    `insert into billing_events(business_id,stripe_event_id,type,object_id,amount_cents,currency,status,created_at)
+     values(?,?,?,?,?,?,?,?) on conflict do nothing`,
   ).run(
     businessId ?? null,
     event.id ? String(event.id) : null,

@@ -55,7 +55,7 @@ function contactStats() {
   const rows = db
     .prepare(
       `select business_id, count(*) as total,
-         sum(case when opted_out then 1 else 0 end) as opted_out
+         sum(case when opted_out=1 then 1 else 0 end) as opted_out
        from contacts group by business_id`,
     )
     .all();
