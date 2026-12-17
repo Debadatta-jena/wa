@@ -2,7 +2,7 @@
 // Read-only aggregations over the existing tables. Business rows are selected
 // column by column so WhatsApp credentials (wa_token, wa_waba_id, template
 // config) can never leak through these endpoints.
-import db from './db.js';
+import db from './db-async.js';
 import { entitlement } from './billing.js';
 import { usageSummary } from './costs.js';
 
@@ -20,8 +20,8 @@ function num(value) {
   return Number(value) || 0;
 }
 
-function messageStats() {
-  const rows = db
+async function messageStats() {
+  const rows = await db
     .prepare(
       `select business_id,
          sum(case when role='user' then 1 else 0 end) as inbound,
@@ -36,8 +36,8 @@ function messageStats() {
   return mapBy(rows);
 }
 
-function outboxStats() {
-  const rows = db
+async function outboxStats() {
+  const rows = await db
     .prepare(
       `select business_id,
          sum(case when status='pending' then 1 else 0 end) as pending,
@@ -51,8 +51,8 @@ function outboxStats() {
   return mapBy(rows);
 }
 
-function contactStats() {
-  const rows = db
+async function contactStats() {
+  const rows = await db
     .prepare(
       `select business_id, count(*) as total,
          sum(case when opted_out=1 then 1 else 0 end) as opted_out
@@ -62,8 +62,8 @@ function contactStats() {
   return mapBy(rows);
 }
 
-function bookingStats(now = Date.now()) {
-  const rows = db
+async function bookingStats(now = Date.now()) {
+  const rows = await db
     .prepare(
       `select business_id, count(*) as total,
          sum(case when status='confirmed' then 1 else 0 end) as confirmed,
@@ -76,8 +76,8 @@ function bookingStats(now = Date.now()) {
   return mapBy(rows);
 }
 
-function costStats() {
-  const rows = db
+async function costStats() {
+  const rows = await db
     .prepare(
       `select business_id, count(*) as messages, coalesce(sum(cost_micros),0) as cost_micros
        from message_costs group by business_id`,
@@ -86,8 +86,8 @@ function costStats() {
   return mapBy(rows);
 }
 
-function membershipStats() {
-  const rows = db
+async function membershipStats() {
+  const rows = await db
     .prepare(
       `select business_id, count(*) as members,
          sum(case when role='owner' then 1 else 0 end) as owners
@@ -97,8 +97,8 @@ function membershipStats() {
   return mapBy(rows);
 }
 
-function broadcastStats() {
-  const rows = db
+async function broadcastStats() {
+  const rows = await db
     .prepare(
       `select b.business_id,
          count(distinct b.id) as broadcasts,
@@ -113,8 +113,8 @@ function broadcastStats() {
   return mapBy(rows);
 }
 
-function conversationStats() {
-  const rows = db
+async function conversationStats() {
+  const rows = await db
     .prepare(
       `select business_id,
          sum(case when status='open' then 1 else 0 end) as open,
@@ -126,34 +126,34 @@ function conversationStats() {
   return mapBy(rows);
 }
 
-function userRows() {
-  const memberships = db
+async function userRows() {
+  const memberships = await db
     .prepare(
       `select m.user_id, m.business_id, m.role, b.name as business_name
        from memberships m join businesses b on b.id=m.business_id`,
     )
     .all();
-  return db
+  const users = await db
     .prepare('select id, email, name, created_at, disabled_at from users order by id')
-    .all()
-    .map((user) => ({
-      ...user,
-      memberships: memberships
-        .filter((member) => member.user_id === user.id)
-        .map(({ business_id, business_name, role }) => ({ business_id, business_name, role })),
-    }));
+    .all();
+  return users.map((user) => ({
+    ...user,
+    memberships: memberships
+      .filter((member) => member.user_id === user.id)
+      .map(({ business_id, business_name, role }) => ({ business_id, business_name, role })),
+  }));
 }
 
-function tenantRows() {
-  const businesses = db.prepare(`select ${BUSINESS_COLUMNS} from businesses order by id`).all();
-  const messages = messageStats();
-  const outbox = outboxStats();
-  const contacts = contactStats();
-  const bookings = bookingStats();
-  const costs = costStats();
-  const members = membershipStats();
-  const broadcasts = broadcastStats();
-  const conversations = conversationStats();
+async function tenantRows() {
+  const businesses = await db.prepare(`select ${BUSINESS_COLUMNS} from businesses order by id`).all();
+  const messages = (await messageStats());
+  const outbox = (await outboxStats());
+  const contacts = (await contactStats());
+  const bookings = (await bookingStats());
+  const costs = (await costStats());
+  const members = (await membershipStats());
+  const broadcasts = (await broadcastStats());
+  const conversations = (await conversationStats());
 
   return businesses.map((business) => {
     const msg = messages.get(business.id) ?? {};
@@ -192,16 +192,14 @@ function tenantRows() {
   });
 }
 
-export function platformOverview({ whatsappConfigured = false, webhookSignatureVerified = false } = {}) {
-  const tenants = tenantRows();
-  const users = userRows();
-  const outbox = Object.fromEntries(
-    db
-      .prepare('select status, count(*) as c from outbox group by status')
-      .all()
-      .map((row) => [row.status, Number(row.c) || 0]),
-  );
-  const planCounts = db
+export async function platformOverview({ whatsappConfigured = false, webhookSignatureVerified = false } = {}) {
+  const tenants = await tenantRows();
+  const users = await userRows();
+  const outboxRows = await db
+    .prepare('select status, count(*) as c from outbox group by status')
+    .all();
+  const outbox = Object.fromEntries(outboxRows.map((row) => [row.status, Number(row.c) || 0]));
+  const planCounts = await db
     .prepare(
       "select coalesce(plan,'free') as plan, count(*) as count from businesses group by coalesce(plan,'free') order by count desc, plan",
     )
@@ -233,10 +231,10 @@ export function platformOverview({ whatsappConfigured = false, webhookSignatureV
   };
 }
 
-export function platformAccounts() {
+export async function platformAccounts() {
   const now = Date.now();
   const sessions = mapBy(
-    db
+    await db
       .prepare(
         `select user_id, count(*) as active_sessions, max(last_seen_at) as last_seen_at
          from user_sessions where expires_at>? group by user_id`,
@@ -244,7 +242,7 @@ export function platformAccounts() {
       .all(now),
     'user_id',
   );
-  const accounts = userRows().map((user) => {
+  const accounts = (await userRows()).map((user) => {
     const session = sessions.get(user.id) ?? {};
     return {
       ...user,
@@ -260,34 +258,34 @@ export function platformAccounts() {
  * mirror Stripe invoices exactly; when nothing was recorded we return zeros
  * instead of guessing a price.
  */
-export function platformBilling({ limit = 100, stripeConfigured = false } = {}) {
-  const tenants = db
+export async function platformBilling({ limit = 100, stripeConfigured = false } = {}) {
+  const tenantRowsRaw = await db
     .prepare(
       `select id, name, slug, plan, subscription_status, trial_ends_at, currency,
          case when stripe_customer_id is not null then 1 else 0 end as stripe_customer_linked,
          case when stripe_subscription_id is not null then 1 else 0 end as stripe_subscription_linked
        from businesses order by id`,
     )
-    .all()
-    .map((business) => ({
-      ...business,
-      stripe_customer_linked: Boolean(business.stripe_customer_linked),
-      stripe_subscription_linked: Boolean(business.stripe_subscription_linked),
-      entitlement: entitlement(business),
-    }));
+    .all();
+  const tenants = tenantRowsRaw.map((business) => ({
+    ...business,
+    stripe_customer_linked: Boolean(business.stripe_customer_linked),
+    stripe_subscription_linked: Boolean(business.stripe_subscription_linked),
+    entitlement: entitlement(business),
+  }));
 
-  const statusCounts = db
+  const statusCounts = await db
     .prepare(
       `select coalesce(subscription_status,'none') as status, count(*) as count
        from businesses group by coalesce(subscription_status,'none') order by count desc, status`,
     )
     .all();
-  const planCounts = db
+  const planCounts = await db
     .prepare(
       "select coalesce(plan,'free') as plan, count(*) as count from businesses group by coalesce(plan,'free') order by count desc, plan",
     )
     .all();
-  const invoiceTotals = db
+  const invoiceTotals = await db
     .prepare(
       `select coalesce(currency,'USD') as currency,
          sum(case when type='invoice.paid' then coalesce(amount_cents,0) else 0 end) as paid_cents,
@@ -296,7 +294,7 @@ export function platformBilling({ limit = 100, stripeConfigured = false } = {}) 
        from billing_events group by coalesce(currency,'USD') order by currency`,
     )
     .all();
-  const events = db
+  const events = await db
     .prepare(
       `select e.id, e.business_id, b.name as business_name, e.type, e.object_id,
          e.amount_cents, e.currency, e.status, e.created_at
@@ -306,7 +304,7 @@ export function platformBilling({ limit = 100, stripeConfigured = false } = {}) 
     .all(Math.min(Math.max(Number(limit) || 100, 1), 500));
 
   const now = Date.now();
-  const trialEndingSoon = db
+  const trialEndingSoon = await db
     .prepare('select count(*) as c from businesses where trial_ends_at>? and trial_ends_at<=?')
     .get(now, now + 7 * DAY_MS).c;
 
@@ -339,17 +337,19 @@ function dayKey(ts) {
 }
 
 /** Daily inbound/outbound message counts over the window, zero-filled (UTC days). */
-function dailySeries(businessId, start, end) {
-  const rows = db
+async function dailySeries(businessId, start, end) {
+  // Integer day index instead of date(ts/1000,'unixepoch'): the same expression
+  // works in SQLite and PostgreSQL, and the key is formatted in JS below.
+  const rows = await db
     .prepare(
-      `select date(ts/1000,'unixepoch') as day,
+      `select cast(ts / 86400000 as integer) as day_index,
          sum(case when role='user' then 1 else 0 end) as inbound,
          sum(case when role='assistant' then 1 else 0 end) as outbound
        from messages where business_id=? and ts>=? and ts<=?
-       group by day order by day`,
+       group by cast(ts / 86400000 as integer) order by day_index`,
     )
     .all(businessId, start, end);
-  const byDay = new Map(rows.map((row) => [row.day, row]));
+  const byDay = new Map(rows.map((row) => [dayKey(row.day_index * DAY_MS), row]));
   const series = [];
   const last = Math.min(end, Date.now());
   const days = Math.min(Math.ceil((last - start) / DAY_MS) + 1, 90);
@@ -367,7 +367,7 @@ function dailySeries(businessId, start, end) {
  * Returns null for an unknown business id.
  */
 export async function tenantDetail(businessId, { from, to, days = 30 } = {}) {
-  const business = db
+  const business = await db
     .prepare(`select ${BUSINESS_COLUMNS} from businesses where id=?`)
     .get(Number(businessId));
   if (!business) return null;
@@ -375,7 +375,7 @@ export async function tenantDetail(businessId, { from, to, days = 30 } = {}) {
   const { start, end } = resolveWindow({ from, to, days });
   const id = business.id;
 
-  const inWindow = db
+  const inWindow = await db
     .prepare(
       `select
          coalesce(sum(case when role='user' then 1 else 0 end),0) as inbound,
@@ -387,7 +387,7 @@ export async function tenantDetail(businessId, { from, to, days = 30 } = {}) {
     .get(id, start, end);
 
   const outboxWindow = mapBy(
-    db
+    await db
       .prepare(
         `select status, count(*) as c from outbox
          where business_id=? and created_at>=? and created_at<=? group by status`,
@@ -396,7 +396,7 @@ export async function tenantDetail(businessId, { from, to, days = 30 } = {}) {
     'status',
   );
   const outboxBacklog = mapBy(
-    db.prepare('select status, count(*) as c from outbox where business_id=? group by status').all(id),
+    await db.prepare('select status, count(*) as c from outbox where business_id=? group by status').all(id),
     'status',
   );
   const outboxCounts = (map) => ({
@@ -407,7 +407,7 @@ export async function tenantDetail(businessId, { from, to, days = 30 } = {}) {
     dead: num(map.get('dead')?.c),
   });
 
-  const bookingsWindow = db
+  const bookingsWindow = await db
     .prepare(
       `select count(*) as total,
          coalesce(sum(case when status='confirmed' then 1 else 0 end),0) as confirmed,
@@ -415,7 +415,7 @@ export async function tenantDetail(businessId, { from, to, days = 30 } = {}) {
        from bookings where business_id=? and start_ts>=? and start_ts<=?`,
     )
     .get(id, start, end);
-  const bookingsAll = db
+  const bookingsAll = await db
     .prepare(
       `select count(*) as total,
          coalesce(sum(case when status='confirmed' then 1 else 0 end),0) as confirmed,
@@ -424,10 +424,10 @@ export async function tenantDetail(businessId, { from, to, days = 30 } = {}) {
     )
     .get(id);
 
-  const contacts = contactStats().get(id) ?? {};
-  const broadcasts = broadcastStats().get(id) ?? {};
-  const conversations = conversationStats().get(id) ?? {};
-  const team = db
+  const contacts = (await contactStats()).get(id) ?? {};
+  const broadcasts = (await broadcastStats()).get(id) ?? {};
+  const conversations = (await conversationStats()).get(id) ?? {};
+  const team = await db
     .prepare(
       `select m.user_id, m.role, u.email, u.name, u.disabled_at
        from memberships m join users u on u.id=m.user_id
@@ -436,10 +436,10 @@ export async function tenantDetail(businessId, { from, to, days = 30 } = {}) {
     )
     .all(id);
   const assets = {
-    templates: num(db.prepare('select count(*) as c from message_templates where business_id=?').get(id).c),
-    knowledge_entries: num(db.prepare('select count(*) as c from knowledge_entries where business_id=?').get(id).c),
-    flows: num(db.prepare('select count(*) as c from bot_flows where business_id=?').get(id).c),
-    canned_responses: num(db.prepare('select count(*) as c from canned_responses where business_id=?').get(id).c),
+    templates: num((await db.prepare('select count(*) as c from message_templates where business_id=?').get(id)).c),
+    knowledge_entries: num((await db.prepare('select count(*) as c from knowledge_entries where business_id=?').get(id)).c),
+    flows: num((await db.prepare('select count(*) as c from bot_flows where business_id=?').get(id)).c),
+    canned_responses: num((await db.prepare('select count(*) as c from canned_responses where business_id=?').get(id)).c),
   };
 
   const billing = {
@@ -448,12 +448,12 @@ export async function tenantDetail(businessId, { from, to, days = 30 } = {}) {
     trial_ends_at: business.trial_ends_at || null,
     entitlement: entitlement(business),
     stripe_customer_linked: Boolean(
-      db.prepare('select 1 as x from businesses where id=? and stripe_customer_id is not null').get(id),
+      await db.prepare('select 1 as x from businesses where id=? and stripe_customer_id is not null').get(id),
     ),
     stripe_subscription_linked: Boolean(
-      db.prepare('select 1 as x from businesses where id=? and stripe_subscription_id is not null').get(id),
+      await db.prepare('select 1 as x from businesses where id=? and stripe_subscription_id is not null').get(id),
     ),
-    events: db
+    events: await db
       .prepare(
         `select type, object_id, amount_cents, currency, status, created_at
          from billing_events where business_id=? order by id desc limit 50`,
@@ -472,7 +472,7 @@ export async function tenantDetail(businessId, { from, to, days = 30 } = {}) {
       messages_out: num(inWindow.outbound),
       messages_out_bot: num(inWindow.outbound_bot),
       messages_out_human: num(inWindow.outbound_human),
-      daily: dailySeries(id, start, end),
+      daily: await dailySeries(id, start, end),
       outbox_window: outboxCounts(outboxWindow),
       outbox_backlog: outboxCounts(outboxBacklog),
       bookings_window: {

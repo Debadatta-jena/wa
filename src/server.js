@@ -1543,31 +1543,31 @@ function windowQuery(req, res) {
   return { from, to, days };
 }
 
-app.get('/admin/platform/overview', authenticate, (req, res) => {
+app.get('/admin/platform/overview', authenticate, wrap(async (req, res) => {
   if (!requirePlatformAdmin(req, res)) return;
   return res.json(
-    platformOverview({
+    await platformOverview({
       whatsappConfigured: Boolean(config.waToken),
       webhookSignatureVerified: Boolean(config.appSecret),
     }),
   );
-});
+}));
 
-app.get('/admin/platform/accounts', authenticate, (req, res) => {
+app.get('/admin/platform/accounts', authenticate, wrap(async (req, res) => {
   if (!requirePlatformAdmin(req, res)) return;
-  return res.json(platformAccounts());
-});
+  return res.json(await platformAccounts());
+}));
 
-app.get('/admin/platform/billing', authenticate, (req, res) => {
+app.get('/admin/platform/billing', authenticate, wrap(async (req, res) => {
   if (!requirePlatformAdmin(req, res)) return;
   const limit = Number(req.query.limit);
   return res.json(
-    platformBilling({
+    await platformBilling({
       limit: Number.isFinite(limit) ? limit : 100,
       stripeConfigured: Boolean(config.stripeSecretKey && config.stripePriceId),
     }),
   );
-});
+}));
 
 app.get('/admin/platform/tenants/:id', authenticate, wrap(async (req, res) => {
   if (!requirePlatformAdmin(req, res)) return;
