@@ -7,7 +7,7 @@ import { isValidTimeZone } from './time.js';
  * @returns {{ errors: string[], value: object }}
  */
 export function validateBusinessInput(input = {}, options = {}) {
-  const { requireServices = true, partial = false } = options;
+  const { requireServices = true, partial = false, strictPhoneNumberId = false } = options;
   const errors = [];
   const value = {};
   const has = (key) => input[key] !== undefined && input[key] !== null;
@@ -22,6 +22,10 @@ export function validateBusinessInput(input = {}, options = {}) {
   if (!partial || has('phone_number_id')) {
     const phoneNumberId = String(input.phone_number_id ?? '').trim();
     if (!phoneNumberId) errors.push('phone_number_id is required');
+    // A real Meta channel uses the numeric Phone Number ID from the Meta app;
+    // internal placeholder ids (demo, b_<hex>) are only for the admin/seed path.
+    else if (strictPhoneNumberId && !/^\d{5,32}$/.test(phoneNumberId))
+      errors.push('phone_number_id must be the numeric Meta Phone Number ID (digits only)');
     else if (!/^[A-Za-z0-9_-]{1,64}$/.test(phoneNumberId))
       errors.push('phone_number_id may only contain letters, digits, "_" and "-"');
     else value.phone_number_id = phoneNumberId;

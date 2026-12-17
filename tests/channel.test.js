@@ -67,7 +67,7 @@ function installMockFetch() {
           { status: 200 },
         );
       }
-      if (target.includes('/pn_9001')) {
+      if (target.includes('/9001001')) {
         return new Response(
           JSON.stringify({
             display_phone_number: '+1 555 0100',
@@ -128,7 +128,7 @@ test('owners save channel credentials; secrets are encrypted at rest and only hi
     'PUT',
     `/admin/businesses/${owner.businessId}/channel`,
     {
-      phone_number_id: 'pn_9001',
+      phone_number_id: '9001001',
       wa_waba_id: '700100',
       wa_token: 'tenant-token-123456',
       app_secret: 'tenant-app-secret-abcdef',
@@ -197,6 +197,16 @@ test('channel updates validate input and support clearing secrets', async () => 
   assert.equal(bad.status, 400);
   assert.ok(bad.json.details.some((d) => d.includes('webhook_verify_token')));
 
+  // A real channel uses Meta's numeric Phone Number ID, not an internal placeholder.
+  const badPhone = await api(
+    'PUT',
+    `/admin/businesses/${owner.businessId}/channel`,
+    { phone_number_id: 'pn_1234' },
+    { token: owner.token },
+  );
+  assert.equal(badPhone.status, 400);
+  assert.ok(badPhone.json.details.some((d) => d.includes('numeric')));
+
   const empty = await api('PUT', `/admin/businesses/${owner.businessId}/channel`, {}, { token: owner.token });
   assert.equal(empty.status, 400);
 
@@ -204,7 +214,7 @@ test('channel updates validate input and support clearing secrets', async () => 
   const dup = await api(
     'PUT',
     `/admin/businesses/${other.businessId}/channel`,
-    { phone_number_id: 'pn_9001' },
+    { phone_number_id: '9001001' },
     { token: other.token },
   );
   assert.equal(dup.status, 409, dup.text);
@@ -336,7 +346,7 @@ function signedBody(payload, secret) {
 }
 
 test('tenant webhooks must be signed with that tenant app secret', async () => {
-  const payload = webhookPayload('pn_9001');
+  const payload = webhookPayload('9001001');
   const good = signedBody(payload, 'tenant-app-secret-abcdef');
   const okRes = await realFetch(`${base()}/webhook`, {
     method: 'POST',

@@ -1801,7 +1801,11 @@ app.put('/admin/businesses/:id/channel', authenticate, businessAccess, requireOw
   for (const key of ['wa_token', 'app_secret', 'webhook_verify_token']) {
     if (input[key] === null) input[key] = '';
   }
-  const { errors, value } = validateBusinessInput(input, { partial: true, requireServices: false });
+  const { errors, value } = validateBusinessInput(input, {
+    partial: true,
+    requireServices: false,
+    strictPhoneNumberId: true,
+  });
   if (errors.length) return res.status(400).json({ error: 'validation failed', details: errors });
 
   if (provided.includes('wa_waba_id') && (input.wa_waba_id === null || input.wa_waba_id === '')) {

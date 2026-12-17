@@ -151,7 +151,9 @@ export function ChannelManager({ businessId, channel, timezone }: ChannelManager
           </div>
           <p className="text-muted-foreground">
             Meta signs every webhook with the app secret. Configure the same Meta app secret below so
-            only payloads signed by Meta reach this business.
+            only payloads signed by Meta reach this business. In the Meta configuration also
+            subscribe to the <span className="font-mono">messages</span> and{" "}
+            <span className="font-mono">message_template_status_update</span> fields.
           </p>
         </CardContent>
       </Card>
@@ -160,8 +162,8 @@ export function ChannelManager({ businessId, channel, timezone }: ChannelManager
         <CardHeader>
           <CardTitle>Meta credentials</CardTitle>
           <CardDescription>
-            Paste values from Meta for Developers → your app → WhatsApp → API Setup. Leave a secret
-            field blank to keep its current value.
+            Paste values from Meta for Developers → your app → WhatsApp → API Setup. Phone
+            Number ID and WABA ID are numeric; leave a secret field blank to keep its current value.
           </CardDescription>
         </CardHeader>
         <CardContent>
@@ -175,9 +177,15 @@ export function ChannelManager({ businessId, channel, timezone }: ChannelManager
                   name="phone_number_id"
                   defaultValue={channel.phone_number_id}
                   placeholder="123456789012345"
+                  inputMode="numeric"
+                  pattern="[0-9]*"
+                  title="Digits only - the numeric Phone Number ID from Meta"
                   autoComplete="off"
                   required
                 />
+                <p className="text-xs text-muted-foreground">
+                  Numeric ID of the sending number (Meta → WhatsApp → API Setup).
+                </p>
               </div>
               <div className="space-y-1.5">
                 <Label htmlFor="wa_waba_id">WhatsApp Business Account ID (WABA)</Label>
@@ -185,9 +193,15 @@ export function ChannelManager({ businessId, channel, timezone }: ChannelManager
                   id="wa_waba_id"
                   name="wa_waba_id"
                   defaultValue={channel.wa_waba_id ?? ""}
-                  placeholder="Optional, needed for template sync and subscribe"
+                  placeholder="123456789012345"
+                  inputMode="numeric"
+                  pattern="[0-9]*"
+                  title="Digits only - the WhatsApp Business Account ID from Meta"
                   autoComplete="off"
                 />
+                <p className="text-xs text-muted-foreground">
+                  Numeric WABA ID. Needed for template sync and for subscribing the app.
+                </p>
                 <label className="flex items-center gap-2 text-xs text-muted-foreground">
                   <input
                     type="checkbox"
@@ -206,11 +220,15 @@ export function ChannelManager({ businessId, channel, timezone }: ChannelManager
                   type="password"
                   placeholder={
                     channel.token_configured
-                      ? `Configured ${channel.token_hint ?? ""} — leave blank to keep`
+                      ? `Configured ${channel.token_hint ?? ""} - leave blank to keep`
                       : "Permanent System User token"
                   }
                   autoComplete="new-password"
                 />
+                <p className="text-xs text-muted-foreground">
+                  Use a permanent System User token with whatsapp_business_messaging and
+                  whatsapp_business_management. The token shown in API Setup expires in 24 hours.
+                </p>
                 <label className="flex items-center gap-2 text-xs text-muted-foreground">
                   <input
                     type="checkbox"
@@ -237,6 +255,10 @@ export function ChannelManager({ businessId, channel, timezone }: ChannelManager
                   }
                   autoComplete="new-password"
                 />
+                <p className="text-xs text-muted-foreground">
+                  Meta app → App settings → Basic → App secret. Verifies that webhook payloads
+                  really come from Meta.
+                </p>
                 <label className="flex items-center gap-2 text-xs text-muted-foreground">
                   <input
                     type="checkbox"
@@ -263,6 +285,10 @@ export function ChannelManager({ businessId, channel, timezone }: ChannelManager
                   }
                   autoComplete="new-password"
                 />
+                <p className="text-xs text-muted-foreground">
+                  Must match the verify token entered in Meta → WhatsApp → Configuration. Leave
+                  blank to use the platform token.
+                </p>
                 <label className="flex items-center gap-2 text-xs text-muted-foreground">
                   <input
                     type="checkbox"

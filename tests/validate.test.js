@@ -89,3 +89,15 @@ test('rejects out-of-range service buffers and prices', () => {
   assert.ok(errors.some((e) => e.includes('buffer_minutes')));
   assert.ok(errors.some((e) => e.includes('price_cents')));
 });
+
+test('the channel path requires the numeric Meta Phone Number ID', () => {
+  const strict = { partial: true, requireServices: false, strictPhoneNumberId: true };
+  const bad = validateBusinessInput({ phone_number_id: 'pn_1234' }, strict);
+  assert.ok(bad.errors.some((e) => e.includes('numeric')));
+  const good = validateBusinessInput({ phone_number_id: '123456789012345' }, strict);
+  assert.deepEqual(good.errors, []);
+  assert.equal(good.value.phone_number_id, '123456789012345');
+  // The admin/seed path still accepts internal placeholder ids.
+  const lenient = validateBusinessInput({ phone_number_id: 'b_abc123' }, { partial: true, requireServices: false });
+  assert.deepEqual(lenient.errors, []);
+});
