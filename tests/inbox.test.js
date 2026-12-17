@@ -83,14 +83,14 @@ before(async () => {
     businessId,
     now,
   );
-  staffToken = createSession(db, staffId, {}).token;
+  staffToken = (await createSession(db, staffId, {})).token;
 
   const outsiderId = Number(
     db
       .prepare('insert into users(email,password_hash,name,created_at) values(?,?,?,?)')
       .run('outsider@inbox.test', 'not-a-real-hash', 'Outsider', now).lastInsertRowid,
   );
-  outsiderToken = createSession(db, outsiderId, {}).token;
+  outsiderToken = (await createSession(db, outsiderId, {})).token;
 
   seedConversation(PHONE_ONE, 'Asha', 'hi');
   seedConversation(PHONE_TWO, 'Ben', 'hello');

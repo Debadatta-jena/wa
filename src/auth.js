@@ -93,11 +93,11 @@ export function parseBearer(req) {
   return alt && alt.trim() ? alt.trim() : null;
 }
 
-export function createSession(db, userId, { ttlMs = SESSION_TTL_MS, ip = null, userAgent = null } = {}) {
+export async function createSession(db, userId, { ttlMs = SESSION_TTL_MS, ip = null, userAgent = null } = {}) {
   const token = newSessionToken();
   const now = Date.now();
   const expiresAt = now + ttlMs;
-  db.prepare(
+  await db.prepare(
     'insert into user_sessions(token_hash, user_id, created_at, expires_at, last_seen_at, ip, user_agent) values(?,?,?,?,?,?,?)',
   ).run(hashToken(token), userId, now, expiresAt, now, ip, userAgent ? String(userAgent).slice(0, 300) : null);
   return { token, expiresAt };
@@ -111,16 +111,16 @@ function newRefreshToken() {
  * Create a bearer session plus a rotating refresh token (30 days by default).
  * Refresh tokens are stored hashed and grouped into a rotation family.
  */
-export function createAuthSession(
+export async function createAuthSession(
   db,
   userId,
   { ttlMs = SESSION_TTL_MS, refreshTtlMs = REFRESH_TTL_MS, ip = null, userAgent = null, familyId = null, now = Date.now() } = {},
 ) {
-  const session = createSession(db, userId, { ttlMs, ip, userAgent });
+  const session = await createSession(db, userId, { ttlMs, ip, userAgent });
   const refreshToken = newRefreshToken();
   const family = familyId || crypto.randomBytes(16).toString('hex');
   const refreshExpiresAt = now + refreshTtlMs;
-  db.prepare(
+  await db.prepare(
     'insert into refresh_tokens(token_hash, user_id, session_token_hash, family_id, created_at, expires_at) values(?,?,?,?,?,?)',
   ).run(hashToken(refreshToken), userId, hashToken(session.token), family, now, refreshExpiresAt);
   return { ...session, refreshToken, refreshExpiresAt, familyId: family };
@@ -130,11 +130,11 @@ export function createAuthSession(
  * Exchange a single-use refresh token for a fresh session + refresh token.
  * Replaying an already-used token revokes the whole family (session + tokens).
  */
-export function rotateRefreshToken(db, rawToken, { ip = null, userAgent = null, ttlMs = SESSION_TTL_MS, refreshTtlMs = REFRESH_TTL_MS, now = Date.now() } = {}) {
+export async function rotateRefreshToken(db, rawToken, { ip = null, userAgent = null, ttlMs = SESSION_TTL_MS, refreshTtlMs = REFRESH_TTL_MS, now = Date.now() } = {}) {
   const raw = String(rawToken ?? '').trim();
   if (!raw || raw.length > 256) return { error: 'invalid refresh token', status: 401 };
   const hash = hashToken(raw);
-  const row = db.prepare('select * from refresh_tokens where token_hash=?').get(hash);
+  const row = await db.prepare('select * from refresh_tokens where token_hash=?').get(hash);
   if (!row) return { error: 'invalid refresh token', status: 401 };
   if (row.used_at != null) {
     // A concurrent request (second tab, prefetch) can replay the token moments
@@ -144,25 +144,25 @@ export function rotateRefreshToken(db, rawToken, { ip = null, userAgent = null, 
       return { error: 'refresh already in progress; retry with the new token', status: 409, retry: true };
     }
     // Token reuse after the grace window: assume theft and kill the family.
-    db.prepare(
+    await db.prepare(
       'delete from user_sessions where token_hash in (select session_token_hash from refresh_tokens where family_id=?)',
     ).run(row.family_id);
-    db.prepare('delete from refresh_tokens where family_id=?').run(row.family_id);
+    await db.prepare('delete from refresh_tokens where family_id=?').run(row.family_id);
     return { error: 'refresh token reuse detected; all sessions in this family were revoked', status: 401, reused: true };
   }
   if (row.expires_at <= now) {
-    db.prepare('delete from refresh_tokens where token_hash=?').run(hash);
+    await db.prepare('delete from refresh_tokens where token_hash=?').run(hash);
     return { error: 'refresh token expired', status: 401 };
   }
-  const user = db.prepare('select * from users where id=?').get(row.user_id);
+  const user = await db.prepare('select * from users where id=?').get(row.user_id);
   if (!user || user.disabled_at) {
-    db.prepare('delete from refresh_tokens where token_hash=?').run(hash);
+    await db.prepare('delete from refresh_tokens where token_hash=?').run(hash);
     return { error: 'account unavailable', status: 401 };
   }
-  const next = db.transaction(() => {
+  const next = await db.transaction(async () => {
     // Rotate the bearer session as well so the old access token stops working.
-    db.prepare('delete from user_sessions where token_hash=?').run(row.session_token_hash);
-    const created = createAuthSession(db, user.id, {
+    await db.prepare('delete from user_sessions where token_hash=?').run(row.session_token_hash);
+    const created = await createAuthSession(db, user.id, {
       ttlMs,
       refreshTtlMs,
       ip,
@@ -170,7 +170,7 @@ export function rotateRefreshToken(db, rawToken, { ip = null, userAgent = null, 
       familyId: row.family_id,
       now,
     });
-    db.prepare('update refresh_tokens set used_at=?, replaced_by=? where token_hash=? and used_at is null').run(
+    await db.prepare('update refresh_tokens set used_at=?, replaced_by=? where token_hash=? and used_at is null').run(
       now,
       hashToken(created.refreshToken),
       hash,
@@ -181,9 +181,9 @@ export function rotateRefreshToken(db, rawToken, { ip = null, userAgent = null, 
 }
 
 /** Resolve a raw bearer token to an active user, or null. */
-export function getSession(db, token) {
+export async function getSession(db, token) {
   if (!token) return null;
-  const row = db
+  const row = await db
     .prepare(
       `select s.token_hash, s.user_id, s.expires_at, s.last_seen_at,
               u.id, u.email, u.name, u.created_at, u.disabled_at, u.totp_enabled_at
@@ -195,12 +195,12 @@ export function getSession(db, token) {
   if (!row) return null;
   const now = Date.now();
   if (row.expires_at <= now || row.disabled_at) {
-    db.prepare('delete from user_sessions where token_hash=?').run(row.token_hash);
+    await db.prepare('delete from user_sessions where token_hash=?').run(row.token_hash);
     return null;
   }
   // Avoid a write on every authenticated read.
   if (!row.last_seen_at || now - row.last_seen_at > 60_000) {
-    db.prepare('update user_sessions set last_seen_at=? where token_hash=?').run(now, row.token_hash);
+    await db.prepare('update user_sessions set last_seen_at=? where token_hash=?').run(now, row.token_hash);
   }
   return {
     tokenHash: row.token_hash,
@@ -215,25 +215,25 @@ export function getSession(db, token) {
   };
 }
 
-export function revokeSession(db, token) {
+export async function revokeSession(db, token) {
   const hash = hashToken(token);
-  db.prepare('delete from refresh_tokens where session_token_hash=?').run(hash);
-  return db.prepare('delete from user_sessions where token_hash=?').run(hash).changes;
+  await db.prepare('delete from refresh_tokens where session_token_hash=?').run(hash);
+  return (await db.prepare('delete from user_sessions where token_hash=?').run(hash)).changes;
 }
 
-export function revokeUserSessions(db, userId, exceptTokenHash = null) {
+export async function revokeUserSessions(db, userId, exceptTokenHash = null) {
   if (exceptTokenHash) {
-    db.prepare('delete from refresh_tokens where user_id=? and session_token_hash<>?').run(userId, exceptTokenHash);
-    return db
-      .prepare('delete from user_sessions where user_id=? and token_hash<>?')
-      .run(userId, exceptTokenHash).changes;
+    await db.prepare('delete from refresh_tokens where user_id=? and session_token_hash<>?').run(userId, exceptTokenHash);
+    return (
+      await db.prepare('delete from user_sessions where user_id=? and token_hash<>?').run(userId, exceptTokenHash)
+    ).changes;
   }
-  db.prepare('delete from refresh_tokens where user_id=?').run(userId);
-  return db.prepare('delete from user_sessions where user_id=?').run(userId).changes;
+  await db.prepare('delete from refresh_tokens where user_id=?').run(userId);
+  return (await db.prepare('delete from user_sessions where user_id=?').run(userId)).changes;
 }
 
-export function pruneSessions(db) {
-  return db.prepare('delete from user_sessions where expires_at <= ?').run(Date.now()).changes;
+export async function pruneSessions(db) {
+  return (await db.prepare('delete from user_sessions where expires_at <= ?').run(Date.now())).changes;
 }
 
 /** Opaque public id for a session row (never exposes the token hash itself). */
@@ -242,40 +242,40 @@ export function sessionPublicId(tokenHash) {
 }
 
 /** Active sessions for a user (device list), newest first. */
-export function listUserSessions(db, userId, currentTokenHash = null, now = Date.now()) {
-  return db
+export async function listUserSessions(db, userId, currentTokenHash = null, now = Date.now()) {
+  const rows = await db
     .prepare(
       `select token_hash, created_at, last_seen_at, expires_at, ip, user_agent
        from user_sessions
        where user_id=? and expires_at > ?
        order by coalesce(last_seen_at, created_at) desc`,
     )
-    .all(userId, now)
-    .map((row) => ({
-      id: sessionPublicId(row.token_hash),
-      created_at: row.created_at,
-      last_seen_at: row.last_seen_at ?? null,
-      expires_at: row.expires_at,
-      ip: row.ip ?? null,
-      user_agent: row.user_agent ?? null,
-      current: Boolean(currentTokenHash && row.token_hash === currentTokenHash),
-    }));
+    .all(userId, now);
+  return rows.map((row) => ({
+    id: sessionPublicId(row.token_hash),
+    created_at: row.created_at,
+    last_seen_at: row.last_seen_at ?? null,
+    expires_at: row.expires_at,
+    ip: row.ip ?? null,
+    user_agent: row.user_agent ?? null,
+    current: Boolean(currentTokenHash && row.token_hash === currentTokenHash),
+  }));
 }
 
 /** Revoke one of the user's sessions by public id. Returns true if removed. */
-export function revokeUserSessionById(db, userId, publicId) {
-  const rows = db.prepare('select token_hash from user_sessions where user_id=?').all(userId);
+export async function revokeUserSessionById(db, userId, publicId) {
+  const rows = await db.prepare('select token_hash from user_sessions where user_id=?').all(userId);
   for (const row of rows) {
     if (sessionPublicId(row.token_hash) === String(publicId)) {
-      db.prepare('delete from refresh_tokens where session_token_hash=?').run(row.token_hash);
-      return db.prepare('delete from user_sessions where token_hash=? and user_id=?').run(row.token_hash, userId).changes > 0;
+      await db.prepare('delete from refresh_tokens where session_token_hash=?').run(row.token_hash);
+      return (await db.prepare('delete from user_sessions where token_hash=? and user_id=?').run(row.token_hash, userId)).changes > 0;
     }
   }
   return false;
 }
 
 /** Businesses + role for a user, newest first. */
-export function userBusinesses(db, userId) {
+export async function userBusinesses(db, userId) {
   return db
     .prepare(
       `select b.*, m.role

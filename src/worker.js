@@ -174,7 +174,7 @@ export async function processJob(job) {
   }
 
   const dead = job.attempts >= MAX_ATTEMPTS || result.retryable === false;
-  fail(job.id, { dead, error: result.error, nextAttemptAt: Date.now() + backoffMs(job.attempts) });
+  await fail(job.id, { dead, error: result.error, nextAttemptAt: Date.now() + backoffMs(job.attempts) });
   metrics.inc(dead ? 'outbox_dead' : 'outbox_retry');
 
   if (dead) {
@@ -300,7 +300,7 @@ async function housekeeping(now) {
   // Never delete contacts automatically: imported/opted-in contacts may never
   // have messaged the bot (last_inbound_at is null) and are still valid audience.
   try {
-    runMaintenance({ now });
+    await runMaintenance({ now });
   } catch (err) {
     logger.error('maintenance prune failed', err);
   }

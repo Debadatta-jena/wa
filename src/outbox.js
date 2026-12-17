@@ -9,7 +9,7 @@ export async function enqueue({ businessId, to, kind = 'reply', payload, meta = 
   const result = await db
     .prepare(
       `insert into outbox(business_id, to_phone, kind, payload, meta, status, attempts, next_attempt_at, created_at)
-       values(?,?,?,?,?, 'pending', 0, ?, ?)`,
+       values(?,?,?,?,?, 'pending', 0, ?, ?) returning id`,
     )
     .run(businessId, String(to), kind, JSON.stringify(payload), meta ? JSON.stringify(meta) : null, now + Math.max(0, delayMs), now);
   return Number(result.lastInsertRowid);

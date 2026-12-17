@@ -17,7 +17,13 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 
 import { pool as defaultPool } from './pg.js';
 
-/** Rewrite `?` to $1..$n, ignoring quoted strings and SQL comments. */
+/**
+ * Rewrite `?` to $1..$n, ignoring quoted strings and SQL comments.
+ *
+ * Known limits: dollar-quoted strings ($$...$$) and PostgreSQL's jsonb `?`
+ * operators are not recognised - write those with explicit $n placeholders or
+ * `jsonb_exists(column, 'key')` instead.
+ */
 export function toPgPlaceholders(sql) {
   const text = String(sql ?? '');
   let out = '';
@@ -107,17 +113,24 @@ export function createDb(pool) {
    * Nested calls reuse the outer connection through a savepoint, matching
    * better-sqlite3's nested-transaction behaviour.
    */
+  let savepointSeq = 0;
+
   function transaction(fn) {
     const run = async (...args) => {
       const outer = transactionStore.getStore();
       if (outer) {
-        await outer.query('savepoint wa_nested');
+        // Unique name: concurrent nested transactions in one outer must not
+        // roll back each other's savepoint.
+        const savepoint = `wa_nested_${(savepointSeq += 1)}`;
+        await outer.query(`savepoint ${savepoint}`);
         try {
           const result = await fn(...args);
-          await outer.query('release savepoint wa_nested');
+          await outer.query(`release savepoint ${savepoint}`);
           return result;
         } catch (error) {
-          await outer.query('rollback to savepoint wa_nested').catch(() => {});
+          // ROLLBACK TO keeps the savepoint, so release it explicitly.
+          await outer.query(`rollback to savepoint ${savepoint}`).catch(() => {});
+          await outer.query(`release savepoint ${savepoint}`).catch(() => {});
           throw error;
         }
       }
@@ -140,7 +153,18 @@ export function createDb(pool) {
     return run;
   }
 
-  return { pool, prepare, exec, transaction };
+  /**
+   * Per-key advisory lock held until the surrounding transaction ends. Use it
+   * before a check-then-insert so concurrent requests cannot both pass the
+   * check (Postgres has no "immediate" transaction mode).
+   */
+  async function lock(key) {
+    const client = transactionStore.getStore();
+    if (!client) throw new Error('db.lock() must run inside a transaction');
+    await client.query('select pg_advisory_xact_lock($1)', [Number(key)]);
+  }
+
+  return { pool, prepare, exec, transaction, lock };
 }
 
 /** Default instance on the process-wide pool (see src/pg.js). */

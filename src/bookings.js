@@ -104,10 +104,17 @@ export async function createBooking(business, input = {}) {
   const source = input.source === 'whatsapp' ? 'whatsapp' : 'chat';
 
   const insert = db.transaction(async () => {
+    // Serialise per business and re-check inside the transaction: two requests
+    // can pass the pre-check above before either inserts. On SQLite the
+    // immediate transaction already holds the write lock; on Postgres the
+    // advisory lock provides the same guarantee.
+    await db.lock(business.id);
+    const claimed = await findSlot(business, service, start, end);
+    if (!claimed.ok) return null;
     const info = await db
       .prepare(
         `insert into bookings(business_id,customer,service,start_ts,end_ts,resource_id,buffer_minutes,price_cents,reference,source)
-         values(?,?,?,?,?,?,?,?,?,?)`,
+         values(?,?,?,?,?,?,?,?,?,?) returning id`,
       )
       .run(
         business.id,
@@ -115,7 +122,7 @@ export async function createBooking(business, input = {}) {
         service.name,
         start,
         end,
-        slot.resourceId,
+        claimed.resourceId,
         service.buffer_minutes || 0,
         price,
         reference,
@@ -126,7 +133,16 @@ export async function createBooking(business, input = {}) {
   });
 
   try {
-    return { ok: true, created: true, booking: serialize(await insert()) };
+    const row = await insert();
+    if (!row) {
+      return {
+        ok: false,
+        status: 409,
+        error: 'that time is no longer available',
+        slots: await openMinutes(business, service, date),
+      };
+    }
+    return { ok: true, created: true, booking: serialize(row) };
   } catch (err) {
     // A concurrent request claimed the slot between the check and the insert.
     // The unique index is the real arbiter; report it exactly like a pre-check

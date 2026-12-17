@@ -17,16 +17,18 @@ function wrapSqlite(sqlite) {
   // promise is already settled. That preserves the ordering of not-yet-ported
   // synchronous callers (a queued promise would let a later sync statement run
   // first) while ported code simply awaits the same result.
+  // `async` wrappers still run the statement eagerly (no await inside), but a
+  // thrown SQLite error becomes a rejected promise like the Postgres driver.
   const prepare = (sql) => {
     const statement = sqlite.prepare(sql);
     return {
-      get: (...params) => Promise.resolve(statement.get(...params)),
-      all: (...params) => Promise.resolve(statement.all(...params)),
-      run: (...params) => Promise.resolve(statement.run(...params)),
+      get: async (...params) => statement.get(...params),
+      all: async (...params) => statement.all(...params),
+      run: async (...params) => statement.run(...params),
     };
   };
 
-  const exec = (sql) => Promise.resolve(sqlite.exec(sql));
+  const exec = async (sql) => sqlite.exec(sql);
 
   const transaction = (fn) => {
     const run = async (...args) => {
@@ -38,7 +40,13 @@ function wrapSqlite(sqlite) {
         sqlite.exec(nested ? 'release savepoint wa_nested' : 'commit');
         return result;
       } catch (error) {
-        sqlite.exec(nested ? 'rollback to savepoint wa_nested' : 'rollback');
+        if (nested) {
+          // ROLLBACK TO keeps the savepoint; release it explicitly.
+          sqlite.exec('rollback to savepoint wa_nested');
+          sqlite.exec('release savepoint wa_nested');
+        } else {
+          sqlite.exec('rollback');
+        }
         throw error;
       }
     };
@@ -48,11 +56,23 @@ function wrapSqlite(sqlite) {
     return run;
   };
 
-  return { prepare, exec, transaction };
+  // The immediate transaction already takes the write lock; same contract as
+  // the Postgres advisory lock.
+  const lock = async () => {};
+
+  return { prepare, exec, transaction, lock };
 }
 
 async function createDb() {
   if (process.env.DATABASE_URL) {
+    // The port is not finished: half the modules still write to SQLite, so
+    // running on Postgres now would split state across two databases.
+    // Flip PG_PORT_COMPLETE=1 at cutover (and remove this guard).
+    if (process.env.PG_PORT_COMPLETE !== '1') {
+      throw new Error(
+        'DATABASE_URL is set but the PostgreSQL port is incomplete. Unset DATABASE_URL to run on SQLite, or set PG_PORT_COMPLETE=1 after the cutover.',
+      );
+    }
     const { db } = await import('./db-pg.js');
     return db;
   }

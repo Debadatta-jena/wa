@@ -70,8 +70,8 @@ function segmentQuery(key, now = Date.now()) {
               join bookings b on b.business_id=c.business_id and b.customer=c.phone
               where ${reachable} and b.status='confirmed' and b.start_ts >= ?
               group by c.phone
-              having spend > 0
-              order by spend desc, c.phone
+              having sum(coalesce(b.price_cents,0)) > 0
+              order by sum(coalesce(b.price_cents,0)) desc, c.phone
               limit 50`,
         args: [now - 365 * DAY],
       };
@@ -93,7 +93,7 @@ export async function segmentPhones(businessId, key, { limit = 5000, now = Date.
   const query = segmentQuery(key, now);
   if (!query) return null;
   const rows = await db
-    .prepare(`select phone from (${query.sql}) limit ?`)
+    .prepare(`select phone from (${query.sql}) as seg limit ?`)
     .all(businessId, ...query.args, limit);
   return rows.map((row) => row.phone);
 }
@@ -104,7 +104,7 @@ export async function segmentCounts(businessId, { now = Date.now() } = {}) {
   for (const key of SEGMENT_KEYS) {
     const query = segmentQuery(key, now);
     const row = query
-      ? await db.prepare(`select count(*) as c from (${query.sql})`).get(businessId, ...query.args)
+      ? await db.prepare(`select count(*) as c from (${query.sql}) as seg`).get(businessId, ...query.args)
       : { c: 0 };
     counts.push({ key, ...SEGMENTS[key], count: Number(row?.c) || 0 });
   }

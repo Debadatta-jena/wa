@@ -19,7 +19,7 @@ function seedBusiness() {
   );
 }
 
-test('maintenance prunes expired auth rows and old operational data by window', () => {
+test('maintenance prunes expired auth rows and old operational data by window', async () => {
   const businessId = seedBusiness();
   const old = NOW - 400 * DAY;
   const recent = NOW - 2 * DAY;
@@ -42,7 +42,7 @@ test('maintenance prunes expired auth rows and old operational data by window', 
   db.prepare('insert into conversation_notes(business_id,customer,body,created_at) values(?,?,?,?)').run(businessId, '919000000001', 'note', veryOld);
   db.prepare('insert into contacts(business_id,phone,created_at) values(?,?,?)').run(businessId, '919000000099', old);
 
-  const removed = runMaintenance({ now: NOW, env: {} });
+  const removed = await runMaintenance({ now: NOW, env: {} });
   assert.equal(removed.expired_sessions, 1);
   assert.equal(removed.expired_password_resets, 1);
   assert.equal(removed.expired_invitations, 1);
@@ -61,12 +61,12 @@ test('maintenance prunes expired auth rows and old operational data by window', 
   assert.ok(db.prepare('select 1 from contacts where phone=?').get('919000000099'));
 });
 
-test('retention windows are configurable and 0 disables a prune', () => {
+test('retention windows are configurable and 0 disables a prune', async () => {
   const businessId = seedBusiness();
   const old = NOW - 5000 * DAY;
   db.prepare('insert into webhook_events(id,ts) values(?,?)').run('wh_keep', old);
   db.prepare('insert into audit_log(business_id,actor_type,action,ts) values(?,?,?,?)').run(businessId, 'user', 'kept_action', old);
-  const removed = runMaintenance({
+  const removed = await runMaintenance({
     now: NOW,
     env: { RETENTION_WEBHOOK_EVENTS_DAYS: '0', RETENTION_AUDIT_DAYS: '0', RETENTION_MESSAGES_DAYS: '0' },
   });

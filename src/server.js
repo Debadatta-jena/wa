@@ -212,7 +212,7 @@ const admin = (req, res, next) => {
  * even if ADMIN_KEY is unset, so a self-hosted SaaS does not depend on one
  * shared master key.
  */
-const authenticate = (req, res, next) => {
+const authenticate = wrap(async (req, res, next) => {
   const key = req.get('x-api-key');
   if (key) {
     if (config.adminKey && safeEqual(key, config.adminKey)) {
@@ -223,14 +223,14 @@ const authenticate = (req, res, next) => {
   }
   const token = parseBearer(req);
   if (token) {
-    const session = getSession(db, token);
+    const session = await getSession(adb, token);
     if (session) {
       req.auth = { kind: 'user', user: session.user, tokenHash: session.tokenHash };
       return next();
     }
   }
   return res.status(401).json({ error: 'unauthorized' });
-};
+});
 
 const membershipFor = (userId, businessId) =>
   db.prepare('select role from memberships where user_id=? and business_id=?').get(userId, businessId) || null;
@@ -624,7 +624,7 @@ app.post(
     const business = bizByPhone(phone_number_id);
     if (!business) return res.status(404).json({ error: 'unknown business' });
 
-    touchContact(business.id, from);
+    await touchContact(business.id, from);
     markInboundConversation(business.id, from);
     const opt = classifyOptOut(text);
     if (opt === 'out') {
@@ -692,12 +692,12 @@ function sessionPayload(token, expiresAt, user, businesses, refresh = null) {
 }
 
 /** Start a login session and return the standard payload (with refresh token). */
-function startSession(db, req, userId, user) {
-  const created = createAuthSession(db, userId, {
+async function startSession(db, req, userId, user) {
+  const created = await createAuthSession(db, userId, {
     ip: authIp(req),
     userAgent: req.get('user-agent'),
   });
-  return sessionPayload(created.token, created.expiresAt, user, userBusinesses(db, userId), created);
+  return sessionPayload(created.token, created.expiresAt, user, await userBusinesses(db, userId), created);
 }
 
 app.post('/auth/signup', wrap(async (req, res) => {
@@ -751,7 +751,7 @@ app.post('/auth/signup', wrap(async (req, res) => {
     const userId = tx();
     const user = db.prepare('select * from users where id=?').get(userId);
     logAudit(db, req, { businessId, action: 'signup', entity: 'user', entityId: userId, actor: { actorType: 'user', actorId: userId } });
-    return res.status(201).json(startSession(db, req, userId, user));
+    return res.status(201).json(await startSession(adb, req, userId, user));
   } catch (err) {
     if (err.code === 'SQLITE_CONSTRAINT_UNIQUE') return res.status(409).json({ error: 'an account with this email already exists' });
     throw err;
@@ -780,7 +780,7 @@ app.post('/auth/login', wrap(async (req, res) => {
 
   // Accounts with TOTP enabled get a short-lived challenge instead of a session.
   if (mfaEnabled(user)) {
-    const challenge = createMfaChallenge(db, user.id);
+    const challenge = await createMfaChallenge(adb, user.id);
     metrics.inc('mfa_challenges');
     logAudit(db, req, {
       action: 'login_2fa_challenge',
@@ -791,7 +791,7 @@ app.post('/auth/login', wrap(async (req, res) => {
     return res.json({ two_factor_required: true, ...challenge });
   }
 
-  return res.json(startSession(db, req, user.id, user));
+  return res.json(await startSession(adb, req, user.id, user));
 }));
 
 // Second step of login for accounts with 2FA: exchange a challenge + TOTP or
@@ -802,7 +802,7 @@ app.post('/auth/2fa/verify', wrap(async (req, res) => {
   if (!loginLimiter(`2fa:ip:${ip}`) || !loginLimiter(`2fa:challenge:${challengeRaw}`)) {
     return res.status(429).json({ error: 'too many login attempts, try again in a few minutes' });
   }
-  const result = verifyMfaChallenge(db, challengeRaw, req.body?.code);
+  const result = await verifyMfaChallenge(adb, challengeRaw, req.body?.code);
   if (!result.ok) {
     metrics.inc('mfa_failed');
     return res.status(result.status).json({ error: result.error });
@@ -816,7 +816,7 @@ app.post('/auth/2fa/verify', wrap(async (req, res) => {
     detail: { two_factor: result.method },
     actor: { actorType: 'user', actorId: user.id },
   });
-  return res.json(startSession(db, req, user.id, user));
+  return res.json(await startSession(adb, req, user.id, user));
 }));
 
 // Rotating refresh tokens: single-use, 30-day TTL. A replayed token revokes the
@@ -826,7 +826,7 @@ app.post('/auth/refresh', wrap(async (req, res) => {
   if (!loginLimiter(`refresh:ip:${ip}`)) {
     return res.status(429).json({ error: 'too many refresh attempts, try again in a few minutes' });
   }
-  const rotated = rotateRefreshToken(db, req.body?.refresh_token, {
+  const rotated = await rotateRefreshToken(adb, req.body?.refresh_token, {
     ip,
     userAgent: req.get('user-agent'),
   });
@@ -840,7 +840,7 @@ app.post('/auth/refresh', wrap(async (req, res) => {
   }
   metrics.inc('refresh_token_rotated');
   return res.json(
-    sessionPayload(rotated.token, rotated.expiresAt, rotated.user, userBusinesses(db, rotated.user.id), rotated),
+    sessionPayload(rotated.token, rotated.expiresAt, rotated.user, await userBusinesses(adb, rotated.user.id), rotated),
   );
 }));
 
@@ -849,15 +849,15 @@ app.post('/auth/logout', wrap(async (req, res) => {
     return res.status(429).json({ error: 'too many requests, try again later' });
   }
   const token = parseBearer(req);
-  if (token) revokeSession(db, token);
+  if (token) await revokeSession(adb, token);
   return res.json({ ok: true });
 }));
 
-app.get('/auth/me', authenticate, (req, res) => {
+app.get('/auth/me', authenticate, wrap(async (req, res) => {
   if (req.auth.kind === 'admin') return res.json({ user: { role: 'admin' }, businesses: [] });
-  const businesses = userBusinesses(db, req.auth.user.id);
+  const businesses = await userBusinesses(adb, req.auth.user.id);
   return res.json({ user: publicUser(req.auth.user), businesses: businesses.map(businessSummary) });
-});
+}));
 
 app.post('/auth/password', authenticate, wrap(async (req, res) => {
   if (req.auth.kind !== 'user') return res.status(403).json({ error: 'not available for the platform key' });
@@ -868,97 +868,99 @@ app.post('/auth/password', authenticate, wrap(async (req, res) => {
     return res.status(401).json({ error: 'current password is incorrect' });
   }
   db.prepare('update users set password_hash=? where id=?').run(await hashPassword(req.body.new_password), user.id);
-  revokeUserSessions(db, user.id, req.auth.tokenHash);
+  await revokeUserSessions(adb, user.id, req.auth.tokenHash);
   logAudit(db, req, { action: 'password_changed', entity: 'user', entityId: user.id });
   return res.json({ ok: true });
 }));
 
 // Session/device management: signed-in users can see where they are signed in
 // and revoke individual sessions (lost phone, shared laptop, etc.).
-app.get('/auth/sessions', authenticate, (req, res) => {
+app.get('/auth/sessions', authenticate, wrap(async (req, res) => {
   if (req.auth.kind !== 'user') return res.status(403).json({ error: 'not available for the platform key' });
-  return res.json(listUserSessions(db, req.auth.user.id, req.auth.tokenHash));
-});
+  return res.json(await listUserSessions(adb, req.auth.user.id, req.auth.tokenHash));
+}));
 
-app.delete('/auth/sessions/:sessionId', authenticate, (req, res) => {
+app.delete('/auth/sessions/:sessionId', authenticate, wrap(async (req, res) => {
   if (req.auth.kind !== 'user') return res.status(403).json({ error: 'not available for the platform key' });
   const id = String(req.params.sessionId ?? '').trim();
   if (!/^[0-9a-f]{16}$/.test(id)) return res.status(400).json({ error: 'invalid session id' });
-  const removed = revokeUserSessionById(db, req.auth.user.id, id);
+  const removed = await revokeUserSessionById(adb, req.auth.user.id, id);
   if (!removed) return res.status(404).json({ error: 'session not found' });
   logAudit(db, req, { action: 'session_revoked', entity: 'user_session', entityId: id });
   return res.json({ ok: true });
-});
+}));
 
-app.post('/auth/sessions/revoke-others', authenticate, (req, res) => {
+app.post('/auth/sessions/revoke-others', authenticate, wrap(async (req, res) => {
   if (req.auth.kind !== 'user') return res.status(403).json({ error: 'not available for the platform key' });
-  const removed = revokeUserSessions(db, req.auth.user.id, req.auth.tokenHash);
+  const removed = await revokeUserSessions(adb, req.auth.user.id, req.auth.tokenHash);
   logAudit(db, req, { action: 'sessions_revoked_others', entity: 'user', entityId: req.auth.user.id, detail: { count: removed } });
   return res.json({ ok: true, revoked: removed });
-});
+}));
 
 // ---------------------------------------------------------------------------
 // Two-factor authentication (TOTP + single-use recovery codes).
 // ---------------------------------------------------------------------------
-function mfaUser(req, res) {
+async function mfaUser(req, res) {
   if (req.auth.kind !== 'user') {
     res.status(403).json({ error: 'not available for the platform key' });
     return null;
   }
-  return db.prepare('select * from users where id=?').get(req.auth.user.id);
+  return adb.prepare('select * from users where id=?').get(req.auth.user.id);
 }
 
-app.get('/auth/2fa/status', authenticate, (req, res) => {
-  const user = mfaUser(req, res);
+app.get('/auth/2fa/status', authenticate, wrap(async (req, res) => {
+  const user = await mfaUser(req, res);
   if (!user) return;
-  const remaining = db
-    .prepare('select count(*) as n from user_recovery_codes where user_id=? and used_at is null')
-    .get(user.id).n;
+  const remaining = (
+    await adb
+      .prepare('select count(*) as n from user_recovery_codes where user_id=? and used_at is null')
+      .get(user.id)
+  ).n;
   return res.json({ enabled: mfaEnabled(user), recovery_codes_remaining: remaining });
-});
+}));
 
-app.post('/auth/2fa/setup', authenticate, (req, res) => {
-  const user = mfaUser(req, res);
+app.post('/auth/2fa/setup', authenticate, wrap(async (req, res) => {
+  const user = await mfaUser(req, res);
   if (!user) return;
-  const result = setupTotp(db, user);
+  const result = await setupTotp(adb, user);
   if (result.error) return res.status(result.status).json({ error: result.error });
   logAudit(db, req, { action: '2fa_setup_started', entity: 'user', entityId: user.id });
   return res.json({ secret: result.secret, otpauth_url: result.otpauth_url, issuer: result.issuer });
-});
+}));
 
-app.post('/auth/2fa/enable', authenticate, (req, res) => {
-  const user = mfaUser(req, res);
+app.post('/auth/2fa/enable', authenticate, wrap(async (req, res) => {
+  const user = await mfaUser(req, res);
   if (!user) return;
   if (!mfaLimiter(`2fa:${user.id}`)) return res.status(429).json({ error: 'too many attempts, try again later' });
-  const result = enableTotp(db, user, req.body?.code);
+  const result = await enableTotp(adb, user, req.body?.code);
   if (result.error) return res.status(result.status).json({ error: result.error });
-  revokeUserSessions(db, user.id, req.auth.tokenHash);
+  await revokeUserSessions(adb, user.id, req.auth.tokenHash);
   logAudit(db, req, { action: '2fa_enabled', entity: 'user', entityId: user.id });
   return res.json({ ok: true, recovery_codes: result.recovery_codes });
-});
+}));
 
-app.post('/auth/2fa/disable', authenticate, (req, res) => {
-  const user = mfaUser(req, res);
+app.post('/auth/2fa/disable', authenticate, wrap(async (req, res) => {
+  const user = await mfaUser(req, res);
   if (!user) return;
   if (!mfaLimiter(`2fa:${user.id}`)) return res.status(429).json({ error: 'too many attempts, try again later' });
   if (!mfaEnabled(user)) return res.status(409).json({ error: 'two-factor authentication is not enabled' });
-  const result = disableWithSecondFactor(db, user, req.body?.code);
+  const result = await disableWithSecondFactor(adb, user, req.body?.code);
   if (result.error) return res.status(result.status).json({ error: result.error });
-  revokeUserSessions(db, user.id, req.auth.tokenHash);
+  await revokeUserSessions(adb, user.id, req.auth.tokenHash);
   logAudit(db, req, { action: '2fa_disabled', entity: 'user', entityId: user.id, detail: { method: result.method } });
   return res.json({ ok: true });
-});
+}));
 
-app.post('/auth/2fa/recovery-codes', authenticate, (req, res) => {
-  const user = mfaUser(req, res);
+app.post('/auth/2fa/recovery-codes', authenticate, wrap(async (req, res) => {
+  const user = await mfaUser(req, res);
   if (!user) return;
   if (!mfaLimiter(`2fa:${user.id}`)) return res.status(429).json({ error: 'too many attempts, try again later' });
   if (!mfaEnabled(user)) return res.status(409).json({ error: 'two-factor authentication is not enabled' });
-  const result = regenerateWithSecondFactor(db, user, req.body?.code);
+  const result = await regenerateWithSecondFactor(adb, user, req.body?.code);
   if (result.error) return res.status(result.status).json({ error: result.error });
   logAudit(db, req, { action: '2fa_recovery_codes_regenerated', entity: 'user', entityId: user.id, detail: { method: result.method } });
   return res.json({ ok: true, recovery_codes: result.recovery_codes });
-});
+}));
 
 /** Staff for one business (owner only). Emails are hashed until a user exists. */
 app.get('/admin/businesses/:id/staff', authenticate, businessAccess, requireOwner, (req, res) => {
@@ -1308,7 +1310,7 @@ app.post('/auth/invitations/accept', wrap(async (req, res) => {
   tx();
 
   logAudit(db, req, { businessId: invite.business_id, action: 'invitation_accepted', entity: 'user', entityId: existing.id, actor: { actorType: 'user', actorId: existing.id } });
-  return res.json(startSession(db, req, existing.id, existing));
+  return res.json(await startSession(adb, req, existing.id, existing));
 }));
 
 // Password reset. The token is single-use, stored hashed and expires in 30
@@ -1363,12 +1365,12 @@ app.post('/auth/password/reset', wrap(async (req, res) => {
   if (!user) return res.status(404).json({ error: 'this reset link is invalid or expired' });
 
   const passwordHash = await hashPassword(req.body.password);
-  const tx = db.transaction(() => {
-    db.prepare('update users set password_hash=? where id=?').run(passwordHash, user.id);
-    db.prepare('delete from password_resets where user_id=?').run(user.id);
-    revokeUserSessions(db, user.id);
+  const tx = adb.transaction(async () => {
+    await adb.prepare('update users set password_hash=? where id=?').run(passwordHash, user.id);
+    await adb.prepare('delete from password_resets where user_id=?').run(user.id);
+    await revokeUserSessions(adb, user.id);
   });
-  tx();
+  await tx();
   logAudit(db, req, { action: 'password_reset', entity: 'user', entityId: user.id, actor: { actorType: 'user', actorId: user.id } });
   return res.json({ ok: true });
 }));
@@ -1482,9 +1484,9 @@ app.post('/public/businesses/:slug/chat', wrap(async (req, res) => {
 }));
 
 // Housekeeping: expired sessions are deleted on every backup run too.
-setInterval(() => {
+setInterval(async () => {
   try {
-    pruneSessions(db);
+    await pruneSessions(adb);
   } catch (err) {
     logger.error('session prune failed', err);
   }
@@ -3302,7 +3304,7 @@ app.post('/admin/businesses/:id/broadcasts', authenticate, businessAccess, requi
 
   return res
     .status(201)
-    .json(db.prepare(`${broadcastSelect} where b.id=? and b.business_id=?`).get(broadcastId, business.id));
+    .json(await adb.prepare(`${broadcastSelect} where b.id=? and b.business_id=?`).get(broadcastId, business.id));
 }));
 
 app.post('/admin/businesses/:id/broadcasts/:broadcastId/cancel', authenticate, businessAccess, requireOwner, (req, res) => {

@@ -57,7 +57,7 @@ export async function closedOn(b, day, resourceId = null) {
     await db
       .prepare(
         `select 1 from holidays
-         where business_id=? and date=? and (resource_id is null or resource_id is ?)
+         where business_id=? and date=? and (resource_id is null or resource_id = ?)
          limit 1`,
       )
       .get(b.id, day, resourceId),
@@ -89,7 +89,7 @@ export async function conflicts(b, resourceId, start, end, bufferMinutes = 0, ex
       .prepare(
         `select 1 from bookings
          where business_id=? and status='confirmed'
-           and id is not ?
+           and id <> coalesce(?, -1)
            and (? is null or resource_id is null or resource_id = ?)
            and start_ts < ?
            and end_ts + coalesce(buffer_minutes,0) * 60000 > ?

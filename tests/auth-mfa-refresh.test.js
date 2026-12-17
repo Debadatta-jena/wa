@@ -278,9 +278,9 @@ test('expired refresh tokens and MFA challenges are pruned', async () => {
     expired - 1000,
     expired,
   );
-  const result = runMaintenance({ now, env: { ...process.env, RETENTION_WEBHOOK_EVENTS_DAYS: '0', RETENTION_OUTBOX_DAYS: '0', RETENTION_MESSAGES_DAYS: '0', RETENTION_AUDIT_DAYS: '0', RETENTION_CONVERSATION_NOTES_DAYS: '0' }, db });
+  const result = await runMaintenance({ now, env: { ...process.env, RETENTION_WEBHOOK_EVENTS_DAYS: '0', RETENTION_OUTBOX_DAYS: '0', RETENTION_MESSAGES_DAYS: '0', RETENTION_AUDIT_DAYS: '0', RETENTION_CONVERSATION_NOTES_DAYS: '0' }, db });
   assert.equal(result.expired_refresh_tokens, 1);
   assert.equal(result.mfa_challenges, 1);
   assert.equal(db.prepare("select 1 from refresh_tokens where token_hash='expired-refresh-hash'").get(), undefined);
-  assert.equal(pruneMfa(db, { now }).mfa_challenges, 0);
+  assert.equal((await pruneMfa(db, { now })).mfa_challenges, 0);
 });

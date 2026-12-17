@@ -149,6 +149,7 @@ export async function detect(b, text) {
 /** Insert a booking only if the slot is still free (immediate transaction = write lock). */
 async function claimSlot(b, customer, service, start, end, resourceId) {
   const tx = adb.transaction(async () => {
+    await adb.lock(b.id);
     let rid = resourceId;
     if (!(await isSlotOpen(b, service, start, end, { resourceId: rid }))) {
       const retry = await findSlot(b, service, start, end);
@@ -177,6 +178,7 @@ async function claimSlot(b, customer, service, start, end, resourceId) {
 /** Move an existing booking, ignoring its own old slot when checking conflicts. */
 async function moveSlot(b, id, service, start, end, resourceId) {
   const tx = adb.transaction(async () => {
+    await adb.lock(b.id);
     const row = await adb
       .prepare("select start_ts,end_ts from bookings where id=? and business_id=? and status='confirmed'")
       .get(id, b.id);

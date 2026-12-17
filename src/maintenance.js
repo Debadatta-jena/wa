@@ -18,7 +18,7 @@ function days(env, name, fallback) {
  * Run every retention prune once. Returns the number of removed rows per table.
  * Safe to call repeatedly; the worker runs it hourly (cheap indexed deletes).
  */
-export function runMaintenance({
+export async function runMaintenance({
   now = Date.now(),
   env = process.env,
   db: database = db,
@@ -34,7 +34,7 @@ export function runMaintenance({
   prune('expired_refresh_tokens', 'delete from refresh_tokens where expires_at <= ?', now);
   prune('expired_password_resets', 'delete from password_resets where expires_at <= ?', now);
   prune('expired_invitations', 'delete from invitations where expires_at <= ?', now);
-  Object.assign(removed, pruneMfa(database, { now }));
+  Object.assign(removed, await pruneMfa(database, { now }));
 
   const webhookDays = days(env, 'RETENTION_WEBHOOK_EVENTS_DAYS', 7);
   removed.webhook_events = 0;
