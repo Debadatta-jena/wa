@@ -2,7 +2,7 @@
 // Runs from the worker's hourly housekeeping; every email is recorded so a
 // customer never receives the same reminder twice. Customers without an owner
 // email (or with mail not configured) are skipped silently.
-import db from './db.js';
+import db from './db-async.js';
 import { logger } from './logger.js';
 import { mailConfigured, sendMail } from './mail.js';
 
@@ -50,7 +50,7 @@ export async function runTrialEmails({
   if (!mailer && !mailConfigured(env)) return { sent: 0, failed: 0, skipped: 'mail_not_configured' };
 
   const send = mailer ?? ((message) => sendMail({ ...message, env }));
-  const rows = database
+  const rows = await database
     .prepare(
       `select b.id, b.name, b.plan, b.trial_ends_at,
               (select u.email from memberships m join users u on u.id = m.user_id
@@ -81,7 +81,7 @@ export async function runTrialEmails({
           ? 'trial_1d'
           : 'trial_3d';
     if (!business.owner_email) continue;
-    if (alreadySent.get(business.id, kind)) continue;
+    if (await alreadySent.get(business.id, kind)) continue;
 
     const message = emailFor(kind, business, env);
     try {
@@ -91,7 +91,7 @@ export async function runTrialEmails({
         logger.warn('trial email failed', { businessId: business.id, kind, error: result.error });
         continue;
       }
-      recorded.run(business.id, kind, now);
+      await recorded.run(business.id, kind, now);
       sent += 1;
     } catch (err) {
       failed += 1;
@@ -102,8 +102,10 @@ export async function runTrialEmails({
 }
 
 /** Forget trial reminders after an operator extends a trial or changes the plan. */
-export function resetTrialEmails(database, businessId) {
-  return database
-    .prepare("delete from lifecycle_emails where business_id=? and kind in ('trial_3d','trial_1d','trial_ended')")
-    .run(businessId).changes;
+export async function resetTrialEmails(database, businessId) {
+  return (
+    await database
+      .prepare("delete from lifecycle_emails where business_id=? and kind in ('trial_3d','trial_1d','trial_ended')")
+      .run(businessId)
+  ).changes;
 }

@@ -105,10 +105,10 @@ test('a provider failure is reported and retried on the next run', async () => {
   assert.equal(second.sent, 1);
 });
 
-test('resetTrialEmails forgets the reminders so a new trial can send them again', () => {
+test('resetTrialEmails forgets the reminders so a new trial can send them again', async () => {
   const business = db.prepare("select business_id from lifecycle_emails where kind='trial_3d' limit 1").get();
   assert.ok(business);
-  assert.ok(resetTrialEmails(db, business.business_id) >= 1);
+  assert.ok((await resetTrialEmails(db, business.business_id)) >= 1);
   assert.equal(
     db.prepare('select count(*) as n from lifecycle_emails where business_id=?').get(business.business_id).n,
     0,

@@ -1582,7 +1582,7 @@ app.get('/admin/platform/tenants/:id', authenticate, wrap(async (req, res) => {
 
 // Operator plan control for assisted sales: set a plan/status, comp an account
 // or extend a trial. Audited with the previous values and an optional reason.
-app.patch('/admin/platform/tenants/:id/subscription', authenticate, (req, res) => {
+app.patch('/admin/platform/tenants/:id/subscription', authenticate, wrap(async (req, res) => {
   if (!requirePlatformAdmin(req, res)) return;
   const id = parseId(req.params.id);
   if (!id) return res.status(400).json({ error: 'invalid business id' });
@@ -1643,7 +1643,7 @@ app.patch('/admin/platform/tenants/:id/subscription', authenticate, (req, res) =
   );
   // A new trial window deserves its reminders again; so does a plan change.
   if (updates.plan !== undefined || (updates.trial_ends_at !== undefined && updates.trial_ends_at > Date.now())) {
-    resetTrialEmails(db, id);
+    await resetTrialEmails(adb, id);
   }
   logAudit(db, req, {
     businessId: id,
@@ -1663,7 +1663,7 @@ app.patch('/admin/platform/tenants/:id/subscription', authenticate, (req, res) =
   return res.json(
     db.prepare('select id, plan, subscription_status, trial_ends_at from businesses where id=?').get(id),
   );
-});
+}));
 
 app.get('/admin/businesses/:id', authenticate, businessAccess, (req, res) => {
   const id = parseId(req.params.id);
@@ -2090,14 +2090,14 @@ app.get('/admin/businesses/:id/bookings/counts', authenticate, businessAccess, (
 // refresh cheap. Bookings lists are never cached.
 const analyticsCache = createAnalyticsCache();
 
-app.get('/admin/businesses/:id/analytics', authenticate, businessAccess, (req, res) => {
+app.get('/admin/businesses/:id/analytics', authenticate, businessAccess, wrap(async (req, res) => {
   const id = parseId(req.params.id);
   if (!id) return res.status(400).json({ error: 'invalid business id' });
   const business = db.prepare('select * from businesses where id=?').get(id);
   if (!business) return res.status(404).json({ error: 'not found' });
   const days = req.query.days === undefined ? undefined : normalizeDays(req.query.days);
-  return res.json(analyticsCache.get(business, { days }));
-});
+  return res.json(await analyticsCache.get(business, { days }));
+}));
 
 app.get('/admin/businesses/:id/messages', authenticate, businessAccess, (req, res) => {
   const id = parseId(req.params.id);
@@ -3632,9 +3632,9 @@ app.get('/calendar/:id.ics', (req, res) => {
   return res.send(buildCalendar({ business, bookings, now }));
 });
 
-app.get('/metrics', ...(config.isProd ? [admin] : []), (req, res) => {
-  res.type('text/plain').send(renderMetrics());
-});
+app.get('/metrics', ...(config.isProd ? [admin] : []), wrap(async (req, res) => {
+  res.type('text/plain').send(await renderMetrics());
+}));
 
 // ---------------------------------------------------------------------------
 // Fallbacks

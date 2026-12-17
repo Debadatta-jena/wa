@@ -1,6 +1,6 @@
 // In-memory counters + DB-derived gauges, exposed in Prometheus text format.
 // Counters reset on restart; gauges are always read live from SQLite.
-import db from './db.js';
+import db from './db-async.js';
 
 const counters = new Map();
 // Histograms: name -> { buckets: number[], counts: number[], sum, count }
@@ -55,7 +55,7 @@ export const metrics = {
   },
 };
 
-export function renderMetrics() {
+export async function renderMetrics() {
   const lines = ['# bot metrics (Prometheus text exposition)'];
 
   for (const [name, value] of [...counters.entries()].sort()) {
@@ -76,22 +76,22 @@ export function renderMetrics() {
   }
 
   lines.push('# outbox jobs by status');
-  for (const row of db.prepare('select status, count(*) as c from outbox group by status').all()) {
+  for (const row of await db.prepare('select status, count(*) as c from outbox group by status').all()) {
     lines.push(`wa_bot_outbox_${String(row.status).replace(/[^a-z_]/gi, '_')} ${row.c}`);
   }
 
-  const scalar = (name, sql, ...params) => {
+  const scalar = async (name, sql, ...params) => {
     try {
-      lines.push(`wa_bot_${name} ${db.prepare(sql).get(...params)?.value ?? 0}`);
+      lines.push(`wa_bot_${name} ${(await db.prepare(sql).get(...params))?.value ?? 0}`);
     } catch {
       lines.push(`wa_bot_${name} 0`);
     }
   };
 
-  scalar('bookings_confirmed_upcoming', "select count(*) as value from bookings where status='confirmed' and start_ts>?", Date.now());
-  scalar('contacts_total', 'select count(*) as value from contacts');
-  scalar('contacts_opted_out', 'select count(*) as value from contacts where opted_out=1');
-  scalar(
+  await scalar('bookings_confirmed_upcoming', "select count(*) as value from bookings where status='confirmed' and start_ts>?", Date.now());
+  await scalar('contacts_total', 'select count(*) as value from contacts');
+  await scalar('contacts_opted_out', 'select count(*) as value from contacts where opted_out=1');
+  await scalar(
     'outbox_oldest_pending_seconds',
     "select cast((? - min(next_attempt_at)) / 1000 as integer) as value from outbox where status='pending'",
     Date.now(),

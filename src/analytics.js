@@ -3,7 +3,7 @@
 // booked revenue: confirmed appointments whose start time falls inside the
 // range, priced from the booking snapshot (falling back to the current service
 // price for rows created before price snapshots existed).
-import db from './db.js';
+import db from './db-async.js';
 import { dateKey, zonedParts, zonedToEpoch } from './time.js';
 
 const DAY_MS = 86_400_000;
@@ -66,13 +66,13 @@ export function createAnalyticsCache({
 } = {}) {
   const entries = new Map();
   return {
-    get(business, { days = DEFAULT_DAYS, now = Date.now() } = {}) {
+    async get(business, { days = DEFAULT_DAYS, now = Date.now() } = {}) {
       if (!(ttlMs > 0)) return buildAnalytics(business, { days, now });
       const key = `${business.id}:${normalizeDays(days)}`;
       const hit = entries.get(key);
       if (hit && now - hit.at < ttlMs) return hit.value;
 
-      const value = buildAnalytics(business, { days, now });
+      const value = await buildAnalytics(business, { days, now });
       entries.set(key, { at: now, value });
       if (entries.size > max) {
         for (const [entryKey, entry] of entries) {
@@ -91,7 +91,7 @@ export function createAnalyticsCache({
   };
 }
 
-export function buildAnalytics(business, { days = DEFAULT_DAYS, now = Date.now() } = {}) {
+export async function buildAnalytics(business, { days = DEFAULT_DAYS, now = Date.now() } = {}) {
   const span = normalizeDays(days);
   const tz = business.timezone || undefined;
   const todayParts = zonedParts(tz, now);
@@ -113,31 +113,31 @@ export function buildAnalytics(business, { days = DEFAULT_DAYS, now = Date.now()
   const until = zonedToEpoch(tz, shiftDate(todayParts, 1)); // start of tomorrow
   const prices = servicePriceMap(business);
 
-  const bookings = db
+  const bookings = await db
     .prepare(
       'select id, customer, service, start_ts, status, price_cents from bookings where business_id=? and start_ts>=? and start_ts<?',
     )
     .all(business.id, from, until);
 
-  const messages = db
+  const messages = await db
     .prepare('select customer, role, ts from messages where business_id=? and ts>=? and ts<?')
     .all(business.id, from, until);
 
-  const contactsAdded = db
+  const contactsAdded = await db
     .prepare('select created_at from contacts where business_id=? and created_at>=? and created_at<?')
     .all(business.id, from, until);
 
-  const contacts = db
+  const contacts = await db
     .prepare(
       'select count(*) as total, coalesce(sum(case when opted_out=1 then 1 else 0 end),0) as opted_out from contacts where business_id=?',
     )
     .get(business.id);
 
-  const upcoming = db
+  const upcoming = await db
     .prepare("select count(*) as c from bookings where business_id=? and status='confirmed' and start_ts>=?")
     .get(business.id, now).c;
 
-  const campaigns = db
+  const campaigns = await db
     .prepare(
       `select b.id, b.name, b.template_name, b.status, b.total, b.created_at, b.finished_at,
               (select count(*) from broadcast_recipients r where r.broadcast_id=b.id and r.status='sent') as sent,
@@ -150,7 +150,7 @@ export function buildAnalytics(business, { days = DEFAULT_DAYS, now = Date.now()
     )
     .all(business.id, from);
 
-  const campaignTotals = db
+  const campaignTotals = await db
     .prepare(
       `select count(distinct b.id) as campaigns,
               coalesce(sum(case when r.status='sent' then 1 else 0 end),0) as sent,
@@ -163,7 +163,7 @@ export function buildAnalytics(business, { days = DEFAULT_DAYS, now = Date.now()
     .get(business.id, from);
 
   const outbox = { pending: 0, sending: 0, sent: 0, dead: 0 };
-  for (const row of db
+  for (const row of await db
     .prepare('select status, count(*) as c from outbox where business_id=? group by status')
     .all(business.id)) {
     if (row.status in outbox) outbox[row.status] = Number(row.c) || 0;
@@ -253,9 +253,11 @@ export function buildAnalytics(business, { days = DEFAULT_DAYS, now = Date.now()
     if (bucket) bucket.new_contacts += 1;
   }
 
-  const activeCustomers = db
-    .prepare('select count(distinct customer) as c from messages where business_id=? and ts>=? and ts<?')
-    .get(business.id, from, until).c;
+  const activeCustomers = (
+    await db
+      .prepare('select count(distinct customer) as c from messages where business_id=? and ts>=? and ts<?')
+      .get(business.id, from, until)
+  ).c;
 
   const services = [...byService.values()]
     .sort((a, b) => b.revenue_cents - a.revenue_cents || b.bookings - a.bookings)
