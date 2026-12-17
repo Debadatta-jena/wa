@@ -2,7 +2,7 @@
 // sync. Network calls only happen when the business has a WABA id and token;
 // otherwise non-production environments simulate submission and production
 // fails loudly instead of pretending a template is pending.
-import db from './db.js';
+import db from './db-async.js';
 import { config } from './config.js';
 import { decryptSecret } from './secrets.js';
 
@@ -54,16 +54,16 @@ export function presentTemplate(row) {
   };
 }
 
-export function listTemplates(businessId) {
-  return db
+export async function listTemplates(businessId) {
+  const rows = await db
     .prepare('select * from message_templates where business_id=? order by id desc')
-    .all(businessId)
-    .map(presentTemplate);
+    .all(businessId);
+  return rows.map(presentTemplate);
 }
 
-export function getTemplate(businessId, id) {
+export async function getTemplate(businessId, id) {
   return presentTemplate(
-    db.prepare('select * from message_templates where id=? and business_id=?').get(id, businessId),
+    await db.prepare('select * from message_templates where id=? and business_id=?').get(id, businessId),
   );
 }
 
@@ -218,7 +218,7 @@ export function maxPlaceholder(body) {
   return max;
 }
 
-export function insertTemplate(businessId, draft, userId = null) {
+export async function insertTemplate(businessId, draft, userId = null) {
   const now = Date.now();
   const params = [
     businessId,
@@ -236,23 +236,23 @@ export function insertTemplate(businessId, draft, userId = null) {
     now,
   ];
   try {
-    const result = db
+    const result = await db
       .prepare(
         `insert into message_templates(business_id,name,language,category,header_text,body_text,footer_text,buttons,examples,param_count,created_by,created_at,updated_at)
-         values(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+         values(?,?,?,?,?,?,?,?,?,?,?,?,?) returning id`,
       )
       .run(...params);
     return { id: Number(result.lastInsertRowid) };
   } catch (err) {
-    if (String(err.message).includes('UNIQUE')) {
+    if (err.code === '23505' || String(err.message).includes('UNIQUE')) {
       return { error: 'a template with this name and language already exists' };
     }
     throw err;
   }
 }
 
-export function updateTemplate(businessId, id, draft) {
-  const existing = db.prepare('select * from message_templates where id=? and business_id=?').get(id, businessId);
+export async function updateTemplate(businessId, id, draft) {
+  const existing = await db.prepare('select * from message_templates where id=? and business_id=?').get(id, businessId);
   if (!existing) return { notFound: true };
   if (!EDITABLE_STATUSES.has(existing.status)) {
     return { error: `only draft or rejected templates can be edited (this one is ${existing.status})` };
@@ -268,7 +268,7 @@ export function updateTemplate(businessId, id, draft) {
     examples: draft.examples !== undefined ? draft.examples : parseJsonArray(existing.examples),
   };
   try {
-    db.prepare(
+    await db.prepare(
       `update message_templates
        set name=?, language=?, category=?, header_text=?, body_text=?, footer_text=?, buttons=?, examples=?,
            param_count=?, status='draft', rejected_reason=null, updated_at=?
@@ -288,7 +288,7 @@ export function updateTemplate(businessId, id, draft) {
       businessId,
     );
   } catch (err) {
-    if (String(err.message).includes('UNIQUE')) {
+    if (err.code === '23505' || String(err.message).includes('UNIQUE')) {
       return { error: 'a template with this name and language already exists' };
     }
     throw err;
@@ -296,13 +296,13 @@ export function updateTemplate(businessId, id, draft) {
   return { ok: true };
 }
 
-export function deleteTemplate(businessId, id) {
-  const existing = db.prepare('select * from message_templates where id=? and business_id=?').get(id, businessId);
+export async function deleteTemplate(businessId, id) {
+  const existing = await db.prepare('select * from message_templates where id=? and business_id=?').get(id, businessId);
   if (!existing) return { notFound: true };
   if (!EDITABLE_STATUSES.has(existing.status)) {
     return { error: `only draft or rejected templates can be deleted (this one is ${existing.status})` };
   }
-  db.prepare('delete from message_templates where id=? and business_id=?').run(id, businessId);
+  await db.prepare('delete from message_templates where id=? and business_id=?').run(id, businessId);
   return { ok: true };
 }
 
@@ -319,7 +319,7 @@ function credentialsFor(business) {
  * an explicit 503 in production so nobody mistakes it for a real submission.
  */
 export async function submitTemplate(business, id, { isProd = config.isProd } = {}) {
-  const row = db.prepare('select * from message_templates where id=? and business_id=?').get(id, business.id);
+  const row = await db.prepare('select * from message_templates where id=? and business_id=?').get(id, business.id);
   if (!row) return { status: 404, error: 'not found' };
   if (!EDITABLE_STATUSES.has(row.status)) {
     return { status: 409, error: `template is already ${row.status}` };
@@ -332,10 +332,10 @@ export async function submitTemplate(business, id, { isProd = config.isProd } = 
       return { status: 503, error: 'WhatsApp WABA id and access token are required to submit templates' };
     }
     const now = Date.now();
-    db.prepare(
+    await db.prepare(
       "update message_templates set status='pending', submitted_at=?, updated_at=?, rejected_reason=null where id=?",
     ).run(now, now, id);
-    return { status: 200, simulated: true, template: getTemplate(business.id, id) };
+    return { status: 200, simulated: true, template: await getTemplate(business.id, id) };
   }
 
   const body = {
@@ -368,10 +368,10 @@ export async function submitTemplate(business, id, { isProd = config.isProd } = 
   }
   const now = Date.now();
   const status = mapMetaStatus(json?.status ?? 'PENDING');
-  db.prepare(
+  await db.prepare(
     'update message_templates set status=?, meta_template_id=?, submitted_at=?, rejected_reason=null, updated_at=? where id=?',
   ).run(status, json?.id ? String(json.id) : null, now, now, id);
-  return { status: 200, template: getTemplate(business.id, id) };
+  return { status: 200, template: await getTemplate(business.id, id) };
 }
 
 /** Pull approval statuses from Meta for every template of this WABA. */
@@ -381,7 +381,7 @@ export async function syncTemplates(business, { isProd = config.isProd } = {}) {
     if (isProd) {
       return { status: 503, error: 'WhatsApp WABA id and access token are required to sync templates' };
     }
-    return { status: 200, simulated: true, updated: 0, templates: listTemplates(business.id) };
+    return { status: 200, simulated: true, updated: 0, templates: await listTemplates(business.id) };
   }
   const url = `${config.waBaseUrl}/${encodeURIComponent(wabaId)}/message_templates?fields=id,name,language,status,category,rejected_reason&limit=100`;
   let res;
@@ -404,7 +404,7 @@ export async function syncTemplates(business, { isProd = config.isProd } = {}) {
     return { status: 502, error: `Meta template sync failed: ${json?.error?.message ?? text.slice(0, 300)}` };
   }
   const remote = Array.isArray(json?.data) ? json.data : [];
-  const local = db.prepare('select * from message_templates where business_id=?').all(business.id);
+  const local = await db.prepare('select * from message_templates where business_id=?').all(business.id);
   const byKey = new Map(remote.map((item) => [`${item.name}|${item.language}`, item]));
   const byId = new Map(remote.map((item) => [String(item.id), item]));
   let updated = 0;
@@ -415,17 +415,17 @@ export async function syncTemplates(business, { isProd = config.isProd } = {}) {
     const status = mapMetaStatus(match.status);
     const reason = match.rejected_reason ?? null;
     if (status !== row.status || reason !== row.rejected_reason || String(match.id) !== String(row.meta_template_id ?? '')) {
-      db.prepare(
+      await db.prepare(
         'update message_templates set status=?, meta_template_id=?, rejected_reason=?, updated_at=? where id=?',
       ).run(status, String(match.id), reason, now, row.id);
       updated += 1;
     }
   }
-  return { status: 200, updated, templates: listTemplates(business.id) };
+  return { status: 200, updated, templates: await listTemplates(business.id) };
 }
 
 /** Apply a Meta message_template_status_update webhook event. */
-export function applyTemplateStatusEvent(value) {
+export async function applyTemplateStatusEvent(value) {
   if (!value || typeof value !== 'object') return false;
   const metaId = value.message_template_id ? String(value.message_template_id) : null;
   const name = value.message_template_name ? String(value.message_template_name) : null;
@@ -433,13 +433,13 @@ export function applyTemplateStatusEvent(value) {
   const status = mapMetaStatus(value.event ?? value.status);
   const reason = value.reason ? String(value.reason).slice(0, 500) : null;
   let row = metaId
-    ? db.prepare('select * from message_templates where meta_template_id=?').get(metaId)
+    ? await db.prepare('select * from message_templates where meta_template_id=?').get(metaId)
     : null;
   if (!row && name && language) {
-    row = db.prepare('select * from message_templates where name=? and language=? order by id desc').get(name, language);
+    row = await db.prepare('select * from message_templates where name=? and language=? order by id desc').get(name, language);
   }
   if (!row) return false;
-  db.prepare(
+  await db.prepare(
     'update message_templates set status=?, meta_template_id=coalesce(?, meta_template_id), rejected_reason=?, updated_at=? where id=?',
   ).run(status, metaId, reason, Date.now(), row.id);
   return true;

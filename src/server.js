@@ -545,7 +545,7 @@ app.get('/webhook/:businessId', (req, res) => {
 });
 
 function webhookHandler(scopedBusiness = null) {
-  return (req, res) => {
+  return async (req, res) => {
     if (!verifySignature(req, scopedBusiness)) {
       metrics.inc('webhook_bad_signature');
       return res.sendStatus(401);
@@ -560,7 +560,7 @@ function webhookHandler(scopedBusiness = null) {
           // Template approval events are WABA-level and carry no phone_number_id.
           if (change.field === 'message_template_status_update' || (value?.message_template_id && value?.event)) {
             try {
-              if (applyTemplateStatusEvent(value)) metrics.inc('template_status_events');
+              if (await applyTemplateStatusEvent(value)) metrics.inc('template_status_events');
             } catch (err) {
               logger.error('template status webhook failed', err);
             }
@@ -2551,7 +2551,7 @@ async function withTags(businessId, rows) {
 }
 
 /** CSV import: creates/updates contacts, tags and per-contact campaign attributes. */
-app.post('/admin/businesses/:id/contacts/import', authenticate, businessAccess, (req, res) => {
+app.post('/admin/businesses/:id/contacts/import', authenticate, businessAccess, wrap(async (req, res) => {
   const business = businessOr404(req.params.id, res);
   if (!business) return;
   const csv = typeof req.body?.csv === 'string' ? req.body.csv : '';
@@ -2561,7 +2561,7 @@ app.post('/admin/businesses/:id/contacts/import', authenticate, businessAccess, 
   const existingContacts = db.prepare('select count(*) as c from contacts where business_id=?').get(business.id).c;
   const contactLimit = limitsFor(business).contacts;
   const remaining = Math.max(0, contactLimit - existingContacts);
-  const report = importContacts(business.id, csv, { maxCreate: remaining });
+  const report = await importContacts(business.id, csv, { maxCreate: remaining });
   if (report.error) return res.status(400).json({ error: report.error });
   if (report.created === 0 && existingContacts >= contactLimit && report.updated === 0) {
     return res.status(402).json({
@@ -2579,7 +2579,7 @@ app.post('/admin/businesses/:id/contacts/import', authenticate, businessAccess, 
     detail: { created: report.created, updated: report.updated, skipped: report.skipped },
   });
   return res.status(201).json(report);
-});
+}));
 
 app.get('/admin/businesses/:id/contacts', authenticate, businessAccess, wrap(async (req, res) => {
   const business = businessOr404(req.params.id, res);
@@ -3339,18 +3339,18 @@ app.post('/admin/businesses/:id/broadcasts/:broadcastId/cancel', authenticate, b
 // ---------------------------------------------------------------------------
 // Template studio: local drafts, Meta submission and approval-status sync.
 // ---------------------------------------------------------------------------
-app.get('/admin/businesses/:id/templates', authenticate, businessAccess, requireOwner, (req, res) => {
+app.get('/admin/businesses/:id/templates', authenticate, businessAccess, requireOwner, wrap(async (req, res) => {
   const business = businessOr404(req.params.id, res);
   if (!business) return;
-  return res.json(listTemplates(business.id));
-});
+  return res.json(await listTemplates(business.id));
+}));
 
-app.post('/admin/businesses/:id/templates', authenticate, businessAccess, requireOwner, (req, res) => {
+app.post('/admin/businesses/:id/templates', authenticate, businessAccess, requireOwner, wrap(async (req, res) => {
   const business = businessOr404(req.params.id, res);
   if (!business) return;
   const parsed = validateTemplate(req.body ?? {});
   if (parsed.error) return res.status(400).json({ error: parsed.error });
-  const created = insertTemplate(business.id, parsed.value, req.auth?.user?.id ?? null);
+  const created = await insertTemplate(business.id, parsed.value, req.auth?.user?.id ?? null);
   if (created.error) return res.status(409).json({ error: created.error });
   logAudit(db, req, {
     businessId: business.id,
@@ -3359,17 +3359,17 @@ app.post('/admin/businesses/:id/templates', authenticate, businessAccess, requir
     entityId: created.id,
     detail: { name: parsed.value.name, language: parsed.value.language },
   });
-  return res.status(201).json(getTemplate(business.id, created.id));
-});
+  return res.status(201).json(await getTemplate(business.id, created.id));
+}));
 
-app.patch('/admin/businesses/:id/templates/:templateId', authenticate, businessAccess, requireOwner, (req, res) => {
+app.patch('/admin/businesses/:id/templates/:templateId', authenticate, businessAccess, requireOwner, wrap(async (req, res) => {
   const business = businessOr404(req.params.id, res);
   if (!business) return;
   const id = parseId(req.params.templateId);
   if (!id) return res.status(400).json({ error: 'invalid template id' });
   const parsed = validateTemplate(req.body ?? {}, { partial: true });
   if (parsed.error) return res.status(400).json({ error: parsed.error });
-  const result = updateTemplate(business.id, id, parsed.value);
+  const result = await updateTemplate(business.id, id, parsed.value);
   if (result.notFound) return res.status(404).json({ error: 'not found' });
   if (result.error) return res.status(409).json({ error: result.error });
   logAudit(db, req, {
@@ -3378,15 +3378,15 @@ app.patch('/admin/businesses/:id/templates/:templateId', authenticate, businessA
     entity: 'template',
     entityId: id,
   });
-  return res.json(getTemplate(business.id, id));
-});
+  return res.json(await getTemplate(business.id, id));
+}));
 
-app.delete('/admin/businesses/:id/templates/:templateId', authenticate, businessAccess, requireOwner, (req, res) => {
+app.delete('/admin/businesses/:id/templates/:templateId', authenticate, businessAccess, requireOwner, wrap(async (req, res) => {
   const business = businessOr404(req.params.id, res);
   if (!business) return;
   const id = parseId(req.params.templateId);
   if (!id) return res.status(400).json({ error: 'invalid template id' });
-  const result = deleteTemplate(business.id, id);
+  const result = await deleteTemplate(business.id, id);
   if (result.notFound) return res.status(404).json({ error: 'not found' });
   if (result.error) return res.status(409).json({ error: result.error });
   logAudit(db, req, {
@@ -3396,7 +3396,7 @@ app.delete('/admin/businesses/:id/templates/:templateId', authenticate, business
     entityId: id,
   });
   return res.json({ deleted: id });
-});
+}));
 
 app.post('/admin/businesses/:id/templates/:templateId/submit', authenticate, businessAccess, requireOwner, wrap(async (req, res) => {
   const business = businessOr404(req.params.id, res);

@@ -1,5 +1,5 @@
 // CSV contact import and contact attributes for campaign personalisation.
-import db from './db.js';
+import db from './db-async.js';
 import { parseCsvTable } from './csv.js';
 import { normalizePhone } from './whatsapp.js';
 import { normalizeTag } from './tags.js';
@@ -59,7 +59,7 @@ export function resolveTemplateParams(params, vars) {
  * becomes a contact attribute usable as {{column}} in campaign templates.
  * Existing opt-outs are never cleared by an import.
  */
-export function importContacts(businessId, csvText, { maxCreate = Infinity } = {}) {
+export async function importContacts(businessId, csvText, { maxCreate = Infinity } = {}) {
   let table;
   try {
     table = parseCsvTable(csvText, { maxRows: MAX_ROWS });
@@ -108,21 +108,21 @@ export function importContacts(businessId, csvText, { maxCreate = Infinity } = {
     if (result.errors.length < 25) result.errors.push({ row: rowNumber, reason });
   };
 
-  const run = db.transaction(() => {
-    table.rows.forEach((row, index) => {
+  const run = db.transaction(async () => {
+    for (const [index, row] of table.rows.entries()) {
       const rowNumber = index + 2; // header is row 1
       if (optInColumn && !TRUTHY.has(String(row[optInColumn] ?? '').trim().toLowerCase())) {
         fail(rowNumber, 'not opted in');
-        return;
+        continue;
       }
       const phone = normalizePhone(row.phone);
       if (!/^\d{6,32}$/.test(phone)) {
         fail(rowNumber, 'invalid phone');
-        return;
+        continue;
       }
       if (seen.has(phone)) {
         fail(rowNumber, 'duplicate phone in CSV');
-        return;
+        continue;
       }
       seen.add(phone);
 
@@ -137,17 +137,17 @@ export function importContacts(businessId, csvText, { maxCreate = Infinity } = {
       }
 
       const name = String(row.name ?? '').trim().slice(0, 120);
-      const existing = getExisting.get(businessId, phone);
+      const existing = await getExisting.get(businessId, phone);
       if (existing) {
         const merged = { ...parseAttributes(existing.attributes), ...attributes };
-        updateContact.run(name, JSON.stringify(merged), businessId, phone);
+        await updateContact.run(name, JSON.stringify(merged), businessId, phone);
         result.updated += 1;
       } else {
         if (result.created >= maxCreate) {
           fail(rowNumber, 'contact limit reached for the current plan');
-          return;
+          continue;
         }
-        insertContact.run(businessId, phone, name || null, JSON.stringify(attributes), now);
+        await insertContact.run(businessId, phone, name || null, JSON.stringify(attributes), now);
         result.created += 1;
       }
 
@@ -160,11 +160,11 @@ export function importContacts(businessId, csvText, { maxCreate = Infinity } = {
         ),
       ].slice(0, MAX_TAGS);
       for (const tag of tags) {
-        result.tags_added += insertTag.run(businessId, phone, tag, now).changes;
+        result.tags_added += (await insertTag.run(businessId, phone, tag, now)).changes;
       }
-    });
+    }
   });
-  run();
+  await run();
 
   return result;
 }

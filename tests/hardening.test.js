@@ -169,9 +169,9 @@ test('plan limits are defined per plan and checked with a ready-to-send payload'
   assert.match(blocked.error, /plan limit reached: staff/);
 });
 
-test('contact imports stop creating rows at the plan limit and report skipped rows', () => {
+test('contact imports stop creating rows at the plan limit and report skipped rows', async () => {
   const csv = 'phone,name\n919000000001,A\n919000000002,B\n919000000003,C\n';
-  const report = importContacts(owner.businessId, csv, { maxCreate: 2 });
+  const report = await importContacts(owner.businessId, csv, { maxCreate: 2 });
   assert.equal(report.error, undefined);
   assert.equal(report.created, 2);
   assert.equal(report.updated, 0);
