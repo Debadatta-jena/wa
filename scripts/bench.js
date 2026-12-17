@@ -10,6 +10,7 @@ import http from 'node:http';
 
 const base = new URL(process.env.BASE || 'http://127.0.0.1:3000');
 const key = process.env.API_KEY || process.env.ADMIN_KEY || 'dev-admin-key-0123456789';
+const businessId = Number(process.env.BUSINESS_ID) || 1;
 const agent = new http.Agent({ keepAlive: true, maxSockets: 64 });
 
 function once(path) {
@@ -68,9 +69,9 @@ async function bench(label, path, total, concurrency) {
 const results = [];
 for (const [label, path, total, concurrency] of [
   ['healthz', '/healthz', 1000, 32],
-  ['bookings', '/admin/businesses/1/bookings?limit=20', 1000, 32],
-  ['bookings.counts', '/admin/businesses/1/bookings/counts', 1000, 32],
-  ['analytics', '/admin/businesses/1/analytics?days=30', 300, 16],
+  ['bookings', `/admin/businesses/${businessId}/bookings?limit=20`, 1000, 32],
+  ['bookings.counts', `/admin/businesses/${businessId}/bookings/counts`, 1000, 32],
+  ['analytics', `/admin/businesses/${businessId}/analytics?days=30`, 300, 16],
 ]) {
   results.push(await bench(label, path, total, concurrency));
 }
