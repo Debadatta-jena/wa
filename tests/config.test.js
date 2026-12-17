@@ -34,6 +34,22 @@ test('production accepts strong secrets', () => {
     VERIFY_TOKEN: 'b'.repeat(32),
     APP_SECRET: 'c'.repeat(32),
     WA_TOKEN: 'token',
+    DATA_ENCRYPTION_KEY: 'd'.repeat(64),
   });
   assert.deepEqual(errors, []);
+});
+
+test('production requires a valid DATA_ENCRYPTION_KEY', () => {
+  const base = {
+    NODE_ENV: 'production',
+    ADMIN_KEY: 'a'.repeat(32),
+    VERIFY_TOKEN: 'b'.repeat(32),
+    APP_SECRET: 'c'.repeat(32),
+  };
+  const missing = checkEnv(base);
+  assert.ok(missing.errors.some((e) => e.includes('DATA_ENCRYPTION_KEY')));
+  const short = checkEnv({ ...base, DATA_ENCRYPTION_KEY: 'too-short' });
+  assert.ok(short.errors.some((e) => e.includes('DATA_ENCRYPTION_KEY')));
+  const ok = checkEnv({ ...base, DATA_ENCRYPTION_KEY: Buffer.alloc(32, 7).toString('base64') });
+  assert.deepEqual(ok.errors, []);
 });

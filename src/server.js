@@ -47,12 +47,14 @@ import { isoOrEmpty, toCsv } from './csv.js';
 import { createLoadShed } from './limits.js';
 import {
   MAX_PASSWORD_LENGTH,
+  createAuthSession,
   createSession,
   dummyPasswordHash,
   getSession,
   hashPassword,
   hashToken,
   isValidEmail,
+  listUserSessions,
   newSessionToken,
   normalizeEmail,
   parseBearer,
@@ -60,16 +62,40 @@ import {
   pruneSessions,
   publicUser,
   revokeSession,
+  revokeUserSessionById,
   revokeUserSessions,
+  rotateRefreshToken,
   SESSION_TTL_MS,
   userBusinesses,
   verifyPassword,
 } from './auth.js';
 import { clientIp, logAudit } from './audit.js';
 import { uniqueSlug } from './slug.js';
-import { applyStripeEvent, entitlement, verifyStripeSignature } from './billing.js';
+import {
+  applyStripeEvent,
+  broadcastsThisMonth,
+  entitlement,
+  limitExceeded,
+  limitsFor,
+  PLAN_LIMITS,
+  planName,
+  PLANS,
+  SUBSCRIPTION_STATUSES,
+  verifyStripeSignature,
+} from './billing.js';
 import { platformAccounts, platformBilling, platformOverview, tenantDetail } from './platform.js';
+import { resetTrialEmails } from './lifecycle.js';
 import { sendMail } from './mail.js';
+import { decryptSecret, encryptSecret, secretHint } from './secrets.js';
+import {
+  createMfaChallenge,
+  disableWithSecondFactor,
+  enableTotp,
+  mfaEnabled,
+  regenerateWithSecondFactor,
+  setupTotp,
+  verifyMfaChallenge,
+} from './mfa.js';
 import { isSegment, segmentCounts, segmentPhones } from './segments.js';
 import { notifyWaitlist } from './waitlist.js';
 import {
@@ -116,12 +142,18 @@ app.use(express.json({ limit: '256kb', verify: (req, _res, buf) => { req.raw = b
 
 // Conservative headers for an API that is normally fronted by Caddy. Safe for
 // JSON and for the public .ics feed (no inline HTML is ever served).
+const REQUEST_IDS = /^[A-Za-z0-9_.:-]{8,64}$/;
+
 app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  res.setHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'; base-uri 'none'");
   if (config.isProd) res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  const incoming = req.get('x-request-id');
+  req.requestId = incoming && REQUEST_IDS.test(incoming) ? incoming : crypto.randomUUID();
+  res.setHeader('X-Request-Id', req.requestId);
   return next();
 });
 
@@ -138,14 +170,17 @@ app.use((req, res, next) => {
   if (req.path === '/healthz' || req.path === '/metrics') return next();
   const started = process.hrtime.bigint();
   res.on('finish', () => {
+    const elapsedMs = Number(process.hrtime.bigint() - started) / 1e6;
     metrics.inc('http_requests_total');
+    metrics.observe('http_request_duration_ms', elapsedMs);
     if (res.statusCode >= 500) metrics.inc('http_5xx_total');
     if (res.statusCode === 503) metrics.inc('http_shed_total');
     logger.info('http', {
+      requestId: req.requestId,
       method: req.method,
       path: req.path,
       status: res.statusCode,
-      ms: Math.round(Number(process.hrtime.bigint() - started) / 1e6),
+      ms: Math.round(elapsedMs),
     });
   });
   return next();
@@ -198,12 +233,25 @@ const authenticate = (req, res, next) => {
 const membershipFor = (userId, businessId) =>
   db.prepare('select role from memberships where user_id=? and business_id=?').get(userId, businessId) || null;
 
-/** WhatsApp credentials are only returned to owners and the platform key. */
-const redactBusiness = (row, role) => {
-  if (!row || role === 'owner' || role === 'admin') return row;
-  const { wa_token, ...safe } = row;
+/**
+ * WhatsApp credentials (encrypted token, app secret, verify token) are never
+ * returned by business read APIs. Owners read configuration through the
+ * dedicated `/channel` endpoint, which only exposes booleans and last-4 hints.
+ */
+const redactBusiness = (row) => {
+  if (!row) return row;
+  const { wa_token, app_secret_enc, webhook_verify_token, ...safe } = row;
   return safe;
 };
+
+/** Decrypted tenant token, falling back to the platform WA_TOKEN. */
+const businessToken = (business) => {
+  if (business?.wa_token) return decryptSecret(business.wa_token);
+  return config.waToken || null;
+};
+const businessAppSecret = (business) => (business?.app_secret_enc ? decryptSecret(business.app_secret_enc) : null);
+const businessVerifyToken = (business) => (business?.webhook_verify_token ? decryptSecret(business.webhook_verify_token) : null);
+const encryptOrNull = (value) => (value === null || value === undefined || value === '' ? null : encryptSecret(String(value)));
 
 /** Resolve membership for `/admin/businesses/:id/...` routes. Non-members get 404. */
 const businessAccess = (req, res, next) => {
@@ -255,6 +303,8 @@ function createLimiter({ windowMs, max, maxKeys = 5000 }) {
 
 const loginLimiter = createLimiter({ windowMs: 10 * 60 * 1000, max: 40 });
 const signupLimiter = createLimiter({ windowMs: 60 * 60 * 1000, max: 20 });
+// Stricter per-user cap on authenticated 2FA management (disable / regenerate).
+const mfaLimiter = createLimiter({ windowMs: 10 * 60 * 1000, max: 10 });
 const authIp = (req) => clientIp(req) || 'local';
 
 const parseId = (raw) => {
@@ -321,21 +371,93 @@ function queueReply(business, to, reply, ctx = {}) {
 // ---------------------------------------------------------------------------
 // WhatsApp webhook
 // ---------------------------------------------------------------------------
-app.get('/webhook', (req, res) => {
+function verifyTokenMatches(incoming, scopedBusiness = null) {
+  if (config.verifyToken && safeEqual(String(incoming ?? ''), config.verifyToken)) return true;
+  if (scopedBusiness) {
+    const tenantToken = businessVerifyToken(scopedBusiness);
+    return Boolean(tenantToken && safeEqual(String(incoming ?? ''), tenantToken));
+  }
+  const rows = db
+    .prepare("select webhook_verify_token from businesses where webhook_verify_token is not null and webhook_verify_token <> ''")
+    .all();
+  for (const row of rows) {
+    const token = decryptSecret(row.webhook_verify_token);
+    if (token && safeEqual(String(incoming ?? ''), token)) return true;
+  }
+  return false;
+}
+
+function handleChallenge(req, res, scopedBusiness = null) {
   const mode = req.query['hub.mode'];
   const token = req.query['hub.verify_token'];
   const challenge = req.query['hub.challenge'];
-  if (mode === 'subscribe' && safeEqual(String(token ?? ''), config.verifyToken)) {
+  if (mode === 'subscribe' && verifyTokenMatches(token, scopedBusiness)) {
     return res.status(200).type('text/plain').send(String(challenge ?? ''));
   }
   return res.sendStatus(403);
-});
+}
 
-function verifySignature(req) {
-  if (!config.appSecret) return true; // dev only - advertised as a warning at startup
-  const received = req.get('x-hub-signature-256') || '';
-  const expected = 'sha256=' + crypto.createHmac('sha256', config.appSecret).update(req.raw ?? Buffer.alloc(0)).digest('hex');
-  return safeEqual(received, expected);
+/** Phone number ids referenced by a webhook body (used to pick tenant secrets). */
+function webhookPhoneIds(body) {
+  const ids = new Set();
+  for (const entry of body?.entry || []) {
+    for (const change of entry.changes || []) {
+      const id = change.value?.metadata?.phone_number_id;
+      if (id) ids.add(String(id));
+    }
+  }
+  return ids;
+}
+
+function signatureMatches(raw, header, secret) {
+  if (!secret) return false;
+  const expected = 'sha256=' + crypto.createHmac('sha256', secret).update(raw).digest('hex');
+  return safeEqual(header || '', expected);
+}
+
+/**
+ * Verify Meta's X-Hub-Signature-256. Tenant-specific app secrets take priority
+ * for the business the payload belongs to; the platform APP_SECRET is the
+ * fallback when a business has not configured its own. Development tolerates a
+ * completely unconfigured secret (warned at boot); production fails closed.
+ */
+function verifySignature(req, scopedBusiness = null) {
+  const raw = req.raw ?? Buffer.alloc(0);
+  const header = req.get('x-hub-signature-256') || '';
+
+  if (scopedBusiness) {
+    const secret = businessAppSecret(scopedBusiness) || config.appSecret;
+    if (!secret) return !config.isProd;
+    return signatureMatches(raw, header, secret);
+  }
+
+  const targeted = [...webhookPhoneIds(req.body)].map((id) => bizByPhone(id)).filter(Boolean);
+  if (targeted.length) {
+    let unconfigured = false;
+    for (const business of targeted) {
+      const secret = businessAppSecret(business) || config.appSecret;
+      if (!secret) {
+        unconfigured = true;
+        continue;
+      }
+      if (signatureMatches(raw, header, secret)) return true;
+    }
+    return !config.isProd && unconfigured;
+  }
+
+  // Template status events are WABA-level and carry no phone_number_id: accept
+  // a signature made with the platform secret or any tenant's app secret.
+  const secrets = [];
+  if (config.appSecret) secrets.push(config.appSecret);
+  const rows = db
+    .prepare("select app_secret_enc from businesses where app_secret_enc is not null and app_secret_enc <> ''")
+    .all();
+  for (const row of rows) {
+    const secret = decryptSecret(row.app_secret_enc);
+    if (secret) secrets.push(secret);
+  }
+  if (!secrets.length) return !config.isProd;
+  return secrets.some((secret) => signatureMatches(raw, header, secret));
 }
 
 const claimEvent = db.prepare('insert into webhook_events(id, ts) values(?, ?) on conflict(id) do nothing');
@@ -411,29 +533,40 @@ async function processMessage(business, message, profileName) {
   queueReply(business, from, reply, ctx);
 }
 
-app.post('/webhook', (req, res) => {
-  if (!verifySignature(req)) {
-    metrics.inc('webhook_bad_signature');
-    return res.sendStatus(401);
-  }
-  res.sendStatus(200); // ack immediately, process after
+app.get('/webhook', (req, res) => handleChallenge(req, res));
+app.get('/webhook/:businessId', (req, res) => {
+  const id = Number(req.params.businessId);
+  if (!Number.isInteger(id) || id <= 0) return res.sendStatus(404);
+  const business = db.prepare('select * from businesses where id=?').get(id);
+  if (!business) return res.sendStatus(404);
+  return handleChallenge(req, res, business);
+});
 
-  try {
-    metrics.inc('webhook_events');
-    for (const entry of req.body?.entry || []) {
-      for (const change of entry.changes || []) {
-        const value = change.value;
-        // Template approval events are WABA-level and carry no phone_number_id.
-        if (change.field === 'message_template_status_update' || (value?.message_template_id && value?.event)) {
-          try {
-            if (applyTemplateStatusEvent(value)) metrics.inc('template_status_events');
-          } catch (err) {
-            logger.error('template status webhook failed', err);
+function webhookHandler(scopedBusiness = null) {
+  return (req, res) => {
+    if (!verifySignature(req, scopedBusiness)) {
+      metrics.inc('webhook_bad_signature');
+      return res.sendStatus(401);
+    }
+    res.sendStatus(200); // ack immediately, process after
+
+    try {
+      metrics.inc('webhook_events');
+      for (const entry of req.body?.entry || []) {
+        for (const change of entry.changes || []) {
+          const value = change.value;
+          // Template approval events are WABA-level and carry no phone_number_id.
+          if (change.field === 'message_template_status_update' || (value?.message_template_id && value?.event)) {
+            try {
+              if (applyTemplateStatusEvent(value)) metrics.inc('template_status_events');
+            } catch (err) {
+              logger.error('template status webhook failed', err);
+            }
+            continue;
           }
-          continue;
-        }
-        const business = bizByPhone(value?.metadata?.phone_number_id);
-        if (!business) continue;
+          const business = bizByPhone(value?.metadata?.phone_number_id);
+          if (!business) continue;
+          if (scopedBusiness && business.id !== scopedBusiness.id) continue;
 
         // delivery receipts: sent -> delivered -> read, or failed with an error code
         for (const raw of value.statuses || []) {
@@ -459,18 +592,29 @@ app.post('/webhook', (req, res) => {
         }
       }
     }
-  } catch (err) {
-    // A malformed entry must never take down the webhook (Meta retries on 5xx).
-    logger.error('webhook payload processing failed', err);
-  }
+    } catch (err) {
+      // A malformed entry must never take down the webhook (Meta retries on 5xx).
+      logger.error('webhook payload processing failed', err);
+    }
+  };
+}
+
+app.post('/webhook', webhookHandler());
+app.post('/webhook/:businessId', (req, res, next) => {
+  const id = Number(req.params.businessId);
+  if (!Number.isInteger(id) || id <= 0) return res.status(404).json({ error: 'not found' });
+  const business = db.prepare('select * from businesses where id=?').get(id);
+  if (!business) return res.status(404).json({ error: 'not found' });
+  return webhookHandler(business)(req, res, next);
 });
 
 // ---------------------------------------------------------------------------
-// Local testing without WhatsApp (admin-only in production)
+// Local testing without WhatsApp. Disabled in production (even for admins):
+// production traffic must come through a verified Meta webhook.
 // ---------------------------------------------------------------------------
 app.post(
   '/simulate',
-  ...(config.isProd ? [admin] : []),
+  (req, res, next) => (config.isProd ? res.status(404).json({ error: 'not found' }) : next()),
   wrap(async (req, res) => {
     const { phone_number_id = 'demo', text } = req.body ?? {};
     if (typeof text !== 'string' || !text.trim()) return res.status(400).json({ error: 'text is required' });
@@ -531,13 +675,27 @@ function businessSummary(row) {
   };
 }
 
-function sessionPayload(token, expiresAt, user, businesses) {
-  return {
+function sessionPayload(token, expiresAt, user, businesses, refresh = null) {
+  const payload = {
     token,
     expires_at: expiresAt,
     user: publicUser(user),
     businesses: businesses.map(businessSummary),
   };
+  if (refresh?.refreshToken) {
+    payload.refresh_token = refresh.refreshToken;
+    payload.refresh_expires_at = refresh.refreshExpiresAt;
+  }
+  return payload;
+}
+
+/** Start a login session and return the standard payload (with refresh token). */
+function startSession(db, req, userId, user) {
+  const created = createAuthSession(db, userId, {
+    ip: authIp(req),
+    userAgent: req.get('user-agent'),
+  });
+  return sessionPayload(created.token, created.expiresAt, user, userBusinesses(db, userId), created);
 }
 
 app.post('/auth/signup', wrap(async (req, res) => {
@@ -587,10 +745,9 @@ app.post('/auth/signup', wrap(async (req, res) => {
       return userId;
     });
     const userId = tx();
-    const { token, expiresAt } = createSession(db, userId, { ip: clientIp(req), userAgent: req.get('user-agent') });
     const user = db.prepare('select * from users where id=?').get(userId);
     logAudit(db, req, { businessId, action: 'signup', entity: 'user', entityId: userId, actor: { actorType: 'user', actorId: userId } });
-    return res.status(201).json(sessionPayload(token, expiresAt, user, userBusinesses(db, userId)));
+    return res.status(201).json(startSession(db, req, userId, user));
   } catch (err) {
     if (err.code === 'SQLITE_CONSTRAINT_UNIQUE') return res.status(409).json({ error: 'an account with this email already exists' });
     throw err;
@@ -617,8 +774,70 @@ app.post('/auth/login', wrap(async (req, res) => {
     return res.status(401).json({ error: 'invalid email or password' });
   }
 
-  const { token, expiresAt } = createSession(db, user.id, { ip, userAgent: req.get('user-agent') });
-  return res.json(sessionPayload(token, expiresAt, user, userBusinesses(db, user.id)));
+  // Accounts with TOTP enabled get a short-lived challenge instead of a session.
+  if (mfaEnabled(user)) {
+    const challenge = createMfaChallenge(db, user.id);
+    metrics.inc('mfa_challenges');
+    logAudit(db, req, {
+      action: 'login_2fa_challenge',
+      entity: 'user',
+      entityId: user.id,
+      actor: { actorType: 'user', actorId: user.id },
+    });
+    return res.json({ two_factor_required: true, ...challenge });
+  }
+
+  return res.json(startSession(db, req, user.id, user));
+}));
+
+// Second step of login for accounts with 2FA: exchange a challenge + TOTP or
+// recovery code for the normal session payload.
+app.post('/auth/2fa/verify', wrap(async (req, res) => {
+  const ip = authIp(req);
+  const challengeRaw = String(req.body?.challenge ?? '').slice(0, 256);
+  if (!loginLimiter(`2fa:ip:${ip}`) || !loginLimiter(`2fa:challenge:${challengeRaw}`)) {
+    return res.status(429).json({ error: 'too many login attempts, try again in a few minutes' });
+  }
+  const result = verifyMfaChallenge(db, challengeRaw, req.body?.code);
+  if (!result.ok) {
+    metrics.inc('mfa_failed');
+    return res.status(result.status).json({ error: result.error });
+  }
+  metrics.inc('mfa_verified');
+  const user = db.prepare('select * from users where id=?').get(result.user.id);
+  logAudit(db, req, {
+    action: 'login',
+    entity: 'user',
+    entityId: user.id,
+    detail: { two_factor: result.method },
+    actor: { actorType: 'user', actorId: user.id },
+  });
+  return res.json(startSession(db, req, user.id, user));
+}));
+
+// Rotating refresh tokens: single-use, 30-day TTL. A replayed token revokes the
+// whole login family; the old bearer token stops working on each rotation.
+app.post('/auth/refresh', wrap(async (req, res) => {
+  const ip = authIp(req);
+  if (!loginLimiter(`refresh:ip:${ip}`)) {
+    return res.status(429).json({ error: 'too many refresh attempts, try again in a few minutes' });
+  }
+  const rotated = rotateRefreshToken(db, req.body?.refresh_token, {
+    ip,
+    userAgent: req.get('user-agent'),
+  });
+  if (!rotated.ok) {
+    metrics.inc('refresh_token_rejected');
+    if (rotated.reused) {
+      metrics.inc('refresh_token_reuse_detected');
+      logAudit(db, req, { action: 'refresh_token_reuse', entity: 'user', detail: { family: 'revoked' } });
+    }
+    return res.status(rotated.status).json({ error: rotated.error });
+  }
+  metrics.inc('refresh_token_rotated');
+  return res.json(
+    sessionPayload(rotated.token, rotated.expiresAt, rotated.user, userBusinesses(db, rotated.user.id), rotated),
+  );
 }));
 
 app.post('/auth/logout', wrap(async (req, res) => {
@@ -647,6 +866,93 @@ app.post('/auth/password', authenticate, wrap(async (req, res) => {
   return res.json({ ok: true });
 }));
 
+// Session/device management: signed-in users can see where they are signed in
+// and revoke individual sessions (lost phone, shared laptop, etc.).
+app.get('/auth/sessions', authenticate, (req, res) => {
+  if (req.auth.kind !== 'user') return res.status(403).json({ error: 'not available for the platform key' });
+  return res.json(listUserSessions(db, req.auth.user.id, req.auth.tokenHash));
+});
+
+app.delete('/auth/sessions/:sessionId', authenticate, (req, res) => {
+  if (req.auth.kind !== 'user') return res.status(403).json({ error: 'not available for the platform key' });
+  const id = String(req.params.sessionId ?? '').trim();
+  if (!/^[0-9a-f]{16}$/.test(id)) return res.status(400).json({ error: 'invalid session id' });
+  const removed = revokeUserSessionById(db, req.auth.user.id, id);
+  if (!removed) return res.status(404).json({ error: 'session not found' });
+  logAudit(db, req, { action: 'session_revoked', entity: 'user_session', entityId: id });
+  return res.json({ ok: true });
+});
+
+app.post('/auth/sessions/revoke-others', authenticate, (req, res) => {
+  if (req.auth.kind !== 'user') return res.status(403).json({ error: 'not available for the platform key' });
+  const removed = revokeUserSessions(db, req.auth.user.id, req.auth.tokenHash);
+  logAudit(db, req, { action: 'sessions_revoked_others', entity: 'user', entityId: req.auth.user.id, detail: { count: removed } });
+  return res.json({ ok: true, revoked: removed });
+});
+
+// ---------------------------------------------------------------------------
+// Two-factor authentication (TOTP + single-use recovery codes).
+// ---------------------------------------------------------------------------
+function mfaUser(req, res) {
+  if (req.auth.kind !== 'user') {
+    res.status(403).json({ error: 'not available for the platform key' });
+    return null;
+  }
+  return db.prepare('select * from users where id=?').get(req.auth.user.id);
+}
+
+app.get('/auth/2fa/status', authenticate, (req, res) => {
+  const user = mfaUser(req, res);
+  if (!user) return;
+  const remaining = db
+    .prepare('select count(*) as n from user_recovery_codes where user_id=? and used_at is null')
+    .get(user.id).n;
+  return res.json({ enabled: mfaEnabled(user), recovery_codes_remaining: remaining });
+});
+
+app.post('/auth/2fa/setup', authenticate, (req, res) => {
+  const user = mfaUser(req, res);
+  if (!user) return;
+  const result = setupTotp(db, user);
+  if (result.error) return res.status(result.status).json({ error: result.error });
+  logAudit(db, req, { action: '2fa_setup_started', entity: 'user', entityId: user.id });
+  return res.json({ secret: result.secret, otpauth_url: result.otpauth_url, issuer: result.issuer });
+});
+
+app.post('/auth/2fa/enable', authenticate, (req, res) => {
+  const user = mfaUser(req, res);
+  if (!user) return;
+  if (!mfaLimiter(`2fa:${user.id}`)) return res.status(429).json({ error: 'too many attempts, try again later' });
+  const result = enableTotp(db, user, req.body?.code);
+  if (result.error) return res.status(result.status).json({ error: result.error });
+  revokeUserSessions(db, user.id, req.auth.tokenHash);
+  logAudit(db, req, { action: '2fa_enabled', entity: 'user', entityId: user.id });
+  return res.json({ ok: true, recovery_codes: result.recovery_codes });
+});
+
+app.post('/auth/2fa/disable', authenticate, (req, res) => {
+  const user = mfaUser(req, res);
+  if (!user) return;
+  if (!mfaLimiter(`2fa:${user.id}`)) return res.status(429).json({ error: 'too many attempts, try again later' });
+  if (!mfaEnabled(user)) return res.status(409).json({ error: 'two-factor authentication is not enabled' });
+  const result = disableWithSecondFactor(db, user, req.body?.code);
+  if (result.error) return res.status(result.status).json({ error: result.error });
+  revokeUserSessions(db, user.id, req.auth.tokenHash);
+  logAudit(db, req, { action: '2fa_disabled', entity: 'user', entityId: user.id, detail: { method: result.method } });
+  return res.json({ ok: true });
+});
+
+app.post('/auth/2fa/recovery-codes', authenticate, (req, res) => {
+  const user = mfaUser(req, res);
+  if (!user) return;
+  if (!mfaLimiter(`2fa:${user.id}`)) return res.status(429).json({ error: 'too many attempts, try again later' });
+  if (!mfaEnabled(user)) return res.status(409).json({ error: 'two-factor authentication is not enabled' });
+  const result = regenerateWithSecondFactor(db, user, req.body?.code);
+  if (result.error) return res.status(result.status).json({ error: result.error });
+  logAudit(db, req, { action: '2fa_recovery_codes_regenerated', entity: 'user', entityId: user.id, detail: { method: result.method } });
+  return res.json({ ok: true, recovery_codes: result.recovery_codes });
+});
+
 /** Staff for one business (owner only). Emails are hashed until a user exists. */
 app.get('/admin/businesses/:id/staff', authenticate, businessAccess, requireOwner, (req, res) => {
   const business = businessOr404(req.params.id, res);
@@ -670,6 +976,10 @@ app.post('/admin/businesses/:id/staff', authenticate, businessAccess, requireOwn
   const email = normalizeEmail(req.body?.email);
   const role = req.body?.role === 'owner' ? 'owner' : 'staff';
   if (!isValidEmail(email)) return res.status(400).json({ error: 'a valid email is required' });
+
+  const memberCount = db.prepare('select count(*) as c from memberships where business_id=?').get(business.id).c;
+  const staffLimit = limitExceeded(business, 'staff', memberCount);
+  if (staffLimit) return res.status(402).json(staffLimit);
 
   const user = db.prepare('select * from users where email=?').get(email);
   if (user) {
@@ -737,6 +1047,14 @@ const BUSINESS_DATA_TABLES = [
   'invitations',
   'memberships',
   'audit_log',
+  'conversation_state',
+  'conversation_notes',
+  'canned_responses',
+  'message_templates',
+  'message_costs',
+  'billing_events',
+  'knowledge_entries',
+  'bot_flows',
 ];
 
 app.get('/admin/businesses/:id/export', authenticate, businessAccess, requireOwner, (req, res) => {
@@ -749,11 +1067,12 @@ app.get('/admin/businesses/:id/export', authenticate, businessAccess, requireOwn
   data.staff = db
     .prepare('select u.email, u.name, m.role, m.created_at from memberships m join users u on u.id=m.user_id where m.business_id=?')
     .all(business.id);
-  // Credentials are included because this is the owner's own data; never log it.
+  // Secrets (WhatsApp tokens, app secret) are excluded from exports: they stay
+  // encrypted at rest and can be re-entered through the channel screen.
   const payload = {
     exported_at: new Date().toISOString(),
-    format_version: 1,
-    business,
+    format_version: 2,
+    business: redactBusiness(business),
     ...data,
   };
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
@@ -798,29 +1117,63 @@ app.get('/admin/businesses/:id/billing', authenticate, businessAccess, requireOw
     subscription_status: business.subscription_status ?? null,
     trial_ends_at: business.trial_ends_at ?? null,
     entitlement: entitlement(business),
-    configured: Boolean(config.stripeSecretKey && config.stripePriceId),
+    configured: Boolean(
+      config.stripeSecretKey &&
+        (config.stripePriceId || config.stripePriceStarter || config.stripePricePro),
+    ),
+    portal_available: Boolean(business.stripe_customer_id),
+    limits: limitsFor(business),
+    usage: {
+      staff: db.prepare('select count(*) as c from memberships where business_id=?').get(business.id).c,
+      contacts: db.prepare('select count(*) as c from contacts where business_id=?').get(business.id).c,
+      broadcasts_this_month: broadcastsThisMonth(db, business.id),
+    },
   });
 });
 
 app.post('/admin/businesses/:id/billing/checkout', authenticate, businessAccess, requireOwner, wrap(async (req, res) => {
   const business = businessOr404(req.params.id, res);
   if (!business) return;
-  if (!config.stripeSecretKey || !config.stripePriceId) {
-    return res.status(503).json({ error: 'billing is not configured: set STRIPE_SECRET_KEY and STRIPE_PRICE_ID' });
+  const requested = req.body?.plan === undefined || req.body?.plan === null ? null : String(req.body.plan);
+  if (requested !== null && !['starter', 'pro'].includes(requested)) {
+    return res.status(400).json({ error: 'plan must be starter or pro' });
+  }
+  const priceFor = {
+    starter: config.stripePriceStarter,
+    pro: config.stripePricePro,
+  };
+  const priceId = requested
+    ? priceFor[requested]
+    : config.stripePricePro || config.stripePriceStarter || config.stripePriceId;
+  const plan = requested ?? (priceId === config.stripePricePro && config.stripePricePro
+    ? 'pro'
+    : priceId === config.stripePriceStarter && config.stripePriceStarter
+      ? 'starter'
+      : 'pro');
+  if (!config.stripeSecretKey || !priceId) {
+    return res.status(503).json({
+      error: requested
+        ? `billing is not configured for the ${requested} plan: set STRIPE_PRICE_${requested.toUpperCase()}`
+        : 'billing is not configured: set STRIPE_SECRET_KEY and a Stripe price',
+    });
   }
   const origin = String(req.body?.origin ?? '').replace(/\/+$/, '');
   if (!/^https?:\/\/[a-z0-9.:-]+$/i.test(origin)) return res.status(400).json({ error: 'origin must be an absolute http(s) URL' });
   const form = new URLSearchParams({
     mode: 'subscription',
-    'line_items[0][price]': config.stripePriceId,
+    'line_items[0][price]': priceId,
     'line_items[0][quantity]': '1',
     customer_email: req.auth.user?.email ?? '',
     client_reference_id: String(business.id),
     'metadata[business_id]': String(business.id),
+    'metadata[plan]': plan,
+    // Copied onto the subscription so later subscription events keep the plan.
+    'subscription_data[metadata][business_id]': String(business.id),
+    'subscription_data[metadata][plan]': plan,
     success_url: `${origin}/billing?status=success`,
     cancel_url: `${origin}/billing?status=cancelled`,
   });
-  const stripe = await fetch('https://api.stripe.com/v1/checkout/sessions', {
+  const stripe = await fetch(`${config.stripeApiBase}/v1/checkout/sessions`, {
     method: 'POST',
     headers: {
       authorization: `Bearer ${config.stripeSecretKey}`,
@@ -835,6 +1188,41 @@ app.post('/admin/businesses/:id/billing/checkout', authenticate, businessAccess,
     return res.status(502).json({ error: 'could not start checkout, try again later' });
   }
   logAudit(db, req, { businessId: business.id, action: 'billing_checkout_started', entity: 'business', entityId: business.id });
+  return res.json({ url: data.url });
+}));
+
+// Stripe Customer Portal: lets an owner update payment method, download
+// invoices and cancel from Stripe's hosted page.
+app.post('/admin/businesses/:id/billing/portal', authenticate, businessAccess, requireOwner, wrap(async (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+  if (!config.stripeSecretKey) {
+    return res.status(503).json({ error: 'billing is not configured: set STRIPE_SECRET_KEY' });
+  }
+  if (!business.stripe_customer_id) {
+    return res.status(400).json({ error: 'no Stripe customer yet: start a checkout first' });
+  }
+  const origin = String(req.body?.origin ?? '').replace(/\/+$/, '');
+  if (!/^https?:\/\/[a-z0-9.:-]+$/i.test(origin)) return res.status(400).json({ error: 'origin must be an absolute http(s) URL' });
+  const form = new URLSearchParams({
+    customer: business.stripe_customer_id,
+    return_url: `${origin}/billing`,
+  });
+  const stripe = await fetch(`${config.stripeApiBase}/v1/billing_portal/sessions`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${config.stripeSecretKey}`,
+      'content-type': 'application/x-www-form-urlencoded',
+    },
+    body: form,
+    signal: AbortSignal.timeout(15000),
+  }).catch(() => null);
+  const data = stripe ? await stripe.json().catch(() => ({})) : {};
+  if (!stripe || !stripe.ok) {
+    logger.error('stripe portal failed', data?.error?.message || 'network error');
+    return res.status(502).json({ error: 'could not open the billing portal, try again later' });
+  }
+  logAudit(db, req, { businessId: business.id, action: 'billing_portal_opened', entity: 'business', entityId: business.id });
   return res.json({ url: data.url });
 }));
 
@@ -912,9 +1300,8 @@ app.post('/auth/invitations/accept', wrap(async (req, res) => {
   });
   tx();
 
-  const { token: sessionToken, expiresAt } = createSession(db, existing.id, { ip: clientIp(req), userAgent: req.get('user-agent') });
   logAudit(db, req, { businessId: invite.business_id, action: 'invitation_accepted', entity: 'user', entityId: existing.id, actor: { actorType: 'user', actorId: existing.id } });
-  return res.json(sessionPayload(sessionToken, expiresAt, existing, userBusinesses(db, existing.id)));
+  return res.json(startSession(db, req, existing.id, existing));
 }));
 
 // Password reset. The token is single-use, stored hashed and expires in 30
@@ -986,6 +1373,36 @@ app.post('/auth/password/reset', wrap(async (req, res) => {
 const publicBookingIpLimiter = createLimiter({ windowMs: 10 * 60 * 1000, max: 20 });
 const publicBookingBusinessLimiter = createLimiter({ windowMs: 60 * 60 * 1000, max: 300, maxKeys: 1000 });
 
+// Public plan catalogue for the pricing page. Limits and checkout availability
+// only - never secrets, Stripe price ids or account data.
+app.get('/public/plans', (req, res) => {
+  const checkout = {
+    starter: Boolean(config.stripePriceStarter || config.stripePriceId),
+    pro: Boolean(config.stripePricePro || config.stripePriceId),
+  };
+  return res.json({
+    trial_days: 14,
+    plans: [
+      { id: 'free', name: 'Free', limits: PLAN_LIMITS.free, checkout: false, price_label: null },
+      { id: 'trial', name: 'Trial', limits: PLAN_LIMITS.trial, checkout: false, price_label: null },
+      {
+        id: 'starter',
+        name: 'Starter',
+        limits: PLAN_LIMITS.starter,
+        checkout: checkout.starter,
+        price_label: config.stripePriceLabelStarter || null,
+      },
+      {
+        id: 'pro',
+        name: 'Pro',
+        limits: PLAN_LIMITS.pro,
+        checkout: checkout.pro,
+        price_label: config.stripePriceLabelPro || null,
+      },
+    ],
+  });
+});
+
 app.get('/public/businesses/:slug', (req, res) => {
   const slug = String(req.params.slug ?? '').trim().slice(0, 80);
   const business = db.prepare('select * from businesses where slug=?').get(slug);
@@ -1051,11 +1468,10 @@ app.get('/admin/businesses', authenticate, (req, res) => {
   const { limit, offset } = page(req.query);
   const slug = typeof req.query.slug === 'string' ? req.query.slug.trim() : '';
   if (req.auth.kind === 'admin') {
-    return res.json(
-      slug
-        ? db.prepare('select * from businesses where slug=? limit ? offset ?').all(slug, limit, offset)
-        : db.prepare('select * from businesses order by id limit ? offset ?').all(limit, offset),
-    );
+    const rows = slug
+      ? db.prepare('select * from businesses where slug=? limit ? offset ?').all(slug, limit, offset)
+      : db.prepare('select * from businesses order by id limit ? offset ?').all(limit, offset);
+    return res.json(rows.map((row) => redactBusiness(row)));
   }
   const rows = db
     .prepare(
@@ -1133,6 +1549,91 @@ app.get('/admin/platform/tenants/:id', authenticate, (req, res) => {
   return res.json(detail);
 });
 
+// Operator plan control for assisted sales: set a plan/status, comp an account
+// or extend a trial. Audited with the previous values and an optional reason.
+app.patch('/admin/platform/tenants/:id/subscription', authenticate, (req, res) => {
+  if (!requirePlatformAdmin(req, res)) return;
+  const id = parseId(req.params.id);
+  if (!id) return res.status(400).json({ error: 'invalid business id' });
+  const business = db
+    .prepare('select id, plan, subscription_status, trial_ends_at from businesses where id=?')
+    .get(id);
+  if (!business) return res.status(404).json({ error: 'not found' });
+
+  const body = req.body ?? {};
+  const updates = {};
+
+  if (body.plan !== undefined) {
+    if (!PLANS.includes(body.plan)) {
+      return res.status(400).json({ error: `plan must be one of ${PLANS.join(', ')}` });
+    }
+    updates.plan = body.plan;
+  }
+
+  if (body.subscription_status !== undefined) {
+    if (body.subscription_status === null) updates.subscription_status = null;
+    else if (!SUBSCRIPTION_STATUSES.includes(body.subscription_status)) {
+      return res.status(400).json({ error: `subscription_status must be one of ${SUBSCRIPTION_STATUSES.join(', ')} or null` });
+    } else updates.subscription_status = body.subscription_status;
+  }
+
+  let trialEndsAt;
+  if (body.trial_ends_at !== undefined) {
+    if (body.trial_ends_at === null) trialEndsAt = null;
+    else if (!Number.isFinite(Number(body.trial_ends_at)) || Number(body.trial_ends_at) < 0) {
+      return res.status(400).json({ error: 'trial_ends_at must be epoch milliseconds or null' });
+    } else trialEndsAt = Math.round(Number(body.trial_ends_at));
+  } else if (body.extend_trial_days !== undefined) {
+    const days = Number(body.extend_trial_days);
+    if (!Number.isInteger(days) || days < 1 || days > 365) {
+      return res.status(400).json({ error: 'extend_trial_days must be an integer between 1 and 365' });
+    }
+    trialEndsAt = Math.max(Date.now(), Number(business.trial_ends_at) || 0) + days * 86400000;
+  }
+  if (trialEndsAt !== undefined) {
+    updates.trial_ends_at = trialEndsAt;
+    // Extending a trial on a non-paid account puts it back on the trial plan.
+    if (trialEndsAt !== null && trialEndsAt > Date.now() && !updates.plan && !['starter', 'pro'].includes(business.plan)) {
+      updates.plan = 'trial';
+    }
+  }
+
+  const keys = Object.keys(updates);
+  if (!keys.length) {
+    return res.status(400).json({
+      error: 'nothing to change: send plan, subscription_status, trial_ends_at or extend_trial_days',
+    });
+  }
+
+  const reason = typeof body.reason === 'string' ? body.reason.trim().slice(0, 200) : '';
+  db.prepare(`update businesses set ${keys.map((key) => `${key}=?`).join(', ')} where id=?`).run(
+    ...keys.map((key) => updates[key]),
+    id,
+  );
+  // A new trial window deserves its reminders again; so does a plan change.
+  if (updates.plan !== undefined || (updates.trial_ends_at !== undefined && updates.trial_ends_at > Date.now())) {
+    resetTrialEmails(db, id);
+  }
+  logAudit(db, req, {
+    businessId: id,
+    action: 'tenant_subscription_updated',
+    entity: 'business',
+    entityId: id,
+    detail: {
+      before: {
+        plan: business.plan,
+        subscription_status: business.subscription_status,
+        trial_ends_at: business.trial_ends_at,
+      },
+      after: updates,
+      ...(reason ? { reason } : {}),
+    },
+  });
+  return res.json(
+    db.prepare('select id, plan, subscription_status, trial_ends_at from businesses where id=?').get(id),
+  );
+});
+
 app.get('/admin/businesses/:id', authenticate, businessAccess, (req, res) => {
   const id = parseId(req.params.id);
   if (!id) return res.status(400).json({ error: 'invalid business id' });
@@ -1165,15 +1666,18 @@ app.post('/admin/businesses', authenticate, (req, res) => {
   try {
     const now = Date.now();
     const slug = uniqueSlug(db, value.name);
+    const waTokenEnc = encryptOrNull(value.wa_token);
+    const appSecretEnc = encryptOrNull(value.app_secret);
+    const verifyTokenEnc = encryptOrNull(value.webhook_verify_token);
     const tx = db.transaction(() => {
       const result = db
         .prepare(
-          'insert into businesses(name,phone_number_id,wa_token,info,services,open_hour,close_hour,slot_minutes,days,model,timezone,wa_waba_id,reminder_template_name,reminder_template_lang,currency,slug,created_at,plan,trial_ends_at) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+          'insert into businesses(name,phone_number_id,wa_token,info,services,open_hour,close_hour,slot_minutes,days,model,timezone,wa_waba_id,reminder_template_name,reminder_template_lang,currency,slug,created_at,plan,trial_ends_at,app_secret_enc,webhook_verify_token) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
         )
         .run(
           value.name,
           value.phone_number_id,
-          value.wa_token ?? null,
+          waTokenEnc,
           value.info ?? '',
           JSON.stringify(value.services),
           value.open_hour,
@@ -1190,6 +1694,8 @@ app.post('/admin/businesses', authenticate, (req, res) => {
           now,
           'trial',
           now + 14 * 24 * 3600 * 1000,
+          appSecretEnc,
+          verifyTokenEnc,
         );
       const businessId = Number(result.lastInsertRowid);
       if (req.auth.kind === 'user') {
@@ -1220,17 +1726,189 @@ app.patch('/admin/businesses/:id', authenticate, businessAccess, requireOwner, (
   if (errors.length) return res.status(400).json({ error: 'validation failed', details: errors });
 
   if (value.services) value.services = JSON.stringify(value.services);
+  // Encrypt tenant secrets at rest; the encrypted app secret lives in its own column.
+  if (value.wa_token !== undefined) value.wa_token = encryptOrNull(value.wa_token);
+  if (value.app_secret !== undefined) {
+    value.app_secret_enc = encryptOrNull(value.app_secret);
+    delete value.app_secret;
+  }
+  if (value.webhook_verify_token !== undefined) value.webhook_verify_token = encryptOrNull(value.webhook_verify_token);
   const keys = Object.keys(value);
   if (!keys.length) return res.status(400).json({ error: 'nothing to update' });
 
   try {
     db.prepare(`update businesses set ${keys.map((k) => `${k}=?`).join(', ')} where id=?`).run(...keys.map((k) => value[k]), id);
-    return res.json(db.prepare('select * from businesses where id=?').get(id));
+    return res.json(redactBusiness(db.prepare('select * from businesses where id=?').get(id)));
   } catch (err) {
     if (err.code === 'SQLITE_CONSTRAINT_UNIQUE') return res.status(409).json({ error: 'phone_number_id already exists' });
     throw err;
   }
 });
+
+// ---------------------------------------------------------------------------
+// WhatsApp channel onboarding: per-tenant Meta credentials, connection test and
+// app subscription. Secrets are write-only; responses only expose hints.
+// ---------------------------------------------------------------------------
+function channelStatus(req, business) {
+  const hasOwnToken = Boolean(business.wa_token);
+  const placeholderPhone = String(business.phone_number_id || '').startsWith('b_');
+  const decrypted = hasOwnToken ? decryptSecret(business.wa_token) : null;
+  const lastInbound = db
+    .prepare("select max(ts) as ts from messages where business_id=? and role='user'")
+    .get(business.id);
+  const lastOutbound = db
+    .prepare("select max(sent_at) as ts from outbox where business_id=? and status='sent'")
+    .get(business.id);
+  const base = appBaseUrl(req);
+  return {
+    business_id: business.id,
+    phone_number_id: business.phone_number_id,
+    wa_waba_id: business.wa_waba_id ?? null,
+    connected: Boolean(!placeholderPhone && (decrypted || (!hasOwnToken && config.waToken))),
+    token_configured: hasOwnToken,
+    token_hint: hasOwnToken ? secretHint(business.wa_token) : null,
+    token_unreadable: Boolean(hasOwnToken && !decrypted),
+    platform_token_fallback: Boolean(!hasOwnToken && config.waToken),
+    app_secret_configured: Boolean(business.app_secret_enc),
+    webhook_verify_token_configured: Boolean(business.webhook_verify_token),
+    webhook_verify_token_hint: business.webhook_verify_token ? secretHint(business.webhook_verify_token) : null,
+    platform_verify_token_configured: Boolean(config.verifyToken),
+    webhook_url: `${base}/webhook`,
+    tenant_webhook_url: `${base}/webhook/${business.id}`,
+    last_inbound_at: lastInbound?.ts ?? null,
+    last_outbound_at: lastOutbound?.ts ?? null,
+  };
+}
+
+app.get('/admin/businesses/:id/channel', authenticate, businessAccess, requireOwner, (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+  return res.json(channelStatus(req, business));
+});
+
+app.put('/admin/businesses/:id/channel', authenticate, businessAccess, requireOwner, (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+  const CHANNEL_FIELDS = ['phone_number_id', 'wa_waba_id', 'wa_token', 'app_secret', 'webhook_verify_token'];
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const provided = CHANNEL_FIELDS.filter((key) => Object.prototype.hasOwnProperty.call(body, key));
+  if (!provided.length) {
+    return res.status(400).json({ error: 'nothing to update', details: [`send at least one of: ${CHANNEL_FIELDS.join(', ')}`] });
+  }
+  const input = {};
+  for (const key of provided) input[key] = body[key];
+  // Explicit null or empty string clears a secret / WABA id.
+  for (const key of ['wa_token', 'app_secret', 'webhook_verify_token']) {
+    if (input[key] === null) input[key] = '';
+  }
+  const { errors, value } = validateBusinessInput(input, {
+    partial: true,
+    requireServices: false,
+    strictPhoneNumberId: true,
+  });
+  if (errors.length) return res.status(400).json({ error: 'validation failed', details: errors });
+
+  if (provided.includes('wa_waba_id') && (input.wa_waba_id === null || input.wa_waba_id === '')) {
+    value.wa_waba_id = null;
+  }
+  if (value.wa_token !== undefined) value.wa_token = encryptOrNull(value.wa_token);
+  if (value.app_secret !== undefined) {
+    value.app_secret_enc = encryptOrNull(value.app_secret);
+    delete value.app_secret;
+  }
+  if (value.webhook_verify_token !== undefined) value.webhook_verify_token = encryptOrNull(value.webhook_verify_token);
+
+  const keys = Object.keys(value);
+  if (!keys.length) return res.status(400).json({ error: 'nothing to update' });
+  try {
+    db.prepare(`update businesses set ${keys.map((k) => `${k}=?`).join(', ')} where id=?`).run(...keys.map((k) => value[k]), business.id);
+  } catch (err) {
+    if (err.code === 'SQLITE_CONSTRAINT_UNIQUE') return res.status(409).json({ error: 'phone_number_id already exists' });
+    throw err;
+  }
+  logAudit(db, req, {
+    businessId: business.id,
+    action: 'channel_updated',
+    entity: 'business',
+    entityId: business.id,
+    detail: { fields: provided, cleared: provided.filter((k) => value[k] === null || value[`${k}_enc`] === null) },
+  });
+  return res.json(channelStatus(req, db.prepare('select * from businesses where id=?').get(business.id)));
+});
+
+/** Small Graph API helper for onboarding checks (never throws). */
+async function graphJson(url, { method = 'GET', token, timeoutMs = 10_000, body } = {}) {
+  try {
+    const res = await fetch(url, {
+      method,
+      headers: {
+        authorization: `Bearer ${token}`,
+        ...(body ? { 'content-type': 'application/json' } : {}),
+      },
+      ...(body ? { body: JSON.stringify(body) } : {}),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const text = await res.text().catch(() => '');
+    let data = null;
+    try {
+      data = text ? JSON.parse(text) : null;
+    } catch {
+      data = null;
+    }
+    if (!res.ok) {
+      const message = data?.error?.message || `Graph API returned ${res.status}`;
+      return { ok: false, status: res.status, error: String(message).slice(0, 300) };
+    }
+    return { ok: true, data: data ?? {} };
+  } catch (err) {
+    return { ok: false, status: 0, error: err?.name === 'TimeoutError' ? 'Graph API timed out' : err?.message || 'could not reach Graph API' };
+  }
+}
+
+app.post('/admin/businesses/:id/channel/test', authenticate, businessAccess, requireOwner, wrap(async (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+  const token = businessToken(business);
+  if (!token) return res.status(400).json({ error: 'configure a WhatsApp access token first' });
+  if (!business.phone_number_id || String(business.phone_number_id).startsWith('b_')) {
+    return res.status(400).json({ error: 'configure a Meta phone_number_id first' });
+  }
+  const phone = await graphJson(
+    `${config.waBaseUrl}/${business.phone_number_id}?fields=display_phone_number,verified_name,quality_rating`,
+    { token },
+  );
+  if (!phone.ok) return res.status(502).json({ error: `Phone number check failed: ${phone.error}` });
+  let waba = null;
+  if (business.wa_waba_id) {
+    const wabaRes = await graphJson(`${config.waBaseUrl}/${business.wa_waba_id}?fields=name,account_review_status`, { token });
+    waba = wabaRes.ok ? wabaRes.data : { error: wabaRes.error };
+  }
+  return res.json({
+    ok: true,
+    phone: {
+      display_phone_number: phone.data?.display_phone_number ?? null,
+      verified_name: phone.data?.verified_name ?? null,
+      quality_rating: phone.data?.quality_rating ?? null,
+    },
+    waba: waba
+      ? waba.error
+        ? { error: waba.error }
+        : { name: waba.name ?? null, account_review_status: waba.account_review_status ?? null }
+      : null,
+  });
+}));
+
+app.post('/admin/businesses/:id/channel/subscribe', authenticate, businessAccess, requireOwner, wrap(async (req, res) => {
+  const business = businessOr404(req.params.id, res);
+  if (!business) return;
+  if (!business.wa_waba_id) return res.status(400).json({ error: 'configure wa_waba_id first' });
+  const token = businessToken(business);
+  if (!token) return res.status(400).json({ error: 'configure a WhatsApp access token first' });
+  const result = await graphJson(`${config.waBaseUrl}/${business.wa_waba_id}/subscribed_apps`, { method: 'POST', token });
+  if (!result.ok) return res.status(502).json({ error: `Subscribing app to WABA failed: ${result.error}` });
+  logAudit(db, req, { businessId: business.id, action: 'channel_subscribed', entity: 'business', entityId: business.id });
+  return res.json({ ok: true, success: result.data?.success !== false });
+}));
 
 app.get('/admin/businesses/:id/bookings', authenticate, businessAccess, (req, res) => {
   const id = parseId(req.params.id);
@@ -1845,8 +2523,20 @@ app.post('/admin/businesses/:id/contacts/import', authenticate, businessAccess, 
   if (!csv.trim()) return res.status(400).json({ error: 'csv is required' });
   if (csv.length > 2_000_000) return res.status(413).json({ error: 'CSV must be 2 MB or smaller' });
 
-  const report = importContacts(business.id, csv);
+  const existingContacts = db.prepare('select count(*) as c from contacts where business_id=?').get(business.id).c;
+  const contactLimit = limitsFor(business).contacts;
+  const remaining = Math.max(0, contactLimit - existingContacts);
+  const report = importContacts(business.id, csv, { maxCreate: remaining });
   if (report.error) return res.status(400).json({ error: report.error });
+  if (report.created === 0 && existingContacts >= contactLimit && report.updated === 0) {
+    return res.status(402).json({
+      error: `plan limit reached: contacts (${contactLimit} on the ${planName(business)} plan)`,
+      code: 'plan_limit',
+      field: 'contacts',
+      limit: contactLimit,
+      plan: planName(business),
+    });
+  }
   logAudit(db, req, {
     businessId: business.id,
     action: 'contacts_imported',
@@ -2420,6 +3110,8 @@ app.get('/admin/businesses/:id/broadcasts/:broadcastId/recipients', authenticate
 app.post('/admin/businesses/:id/broadcasts', authenticate, businessAccess, requireOwner, (req, res) => {
   const business = businessOr404(req.params.id, res);
   if (!business) return;
+  const broadcastLimit = limitExceeded(business, 'broadcasts_per_month', broadcastsThisMonth(db, business.id));
+  if (broadcastLimit) return res.status(402).json(broadcastLimit);
 
   const parsed = parseTemplateInput(req.body?.template, res);
   if (!parsed) return;

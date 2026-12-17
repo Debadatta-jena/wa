@@ -12,17 +12,20 @@ Living list. Updated at the end of Phase 4.
 | Chat page | ISR 60 s; live availability and bookings still server-validated. | >60 s stale settings unacceptable to staff → on-demand revalidation |
 | Dependency advisory | Next 15 bundles `postcss ≤8.5.22` (high, build-time only; unreachable from runtime user input). Fix requires Next 16. CI blocks on critical only. | Next 16 upgrade window; re-check with `npm audit` monthly |
 | Load shedding | `MAX_INFLIGHT=400` default is a safety valve, not a tuned value. | Run `loadtest/k6.js` on the target VM and tune |
-| HTTP metrics | `/metrics` exposes counters (`http_requests_total`, `http_5xx_total`, `http_shed_total`) and DB gauges, but no latency histogram. Latency SLO is verified via k6 / external probe. | Prometheus adoption → add histogram buckets or scrape blackbox probe |
-| Auth sessions | Opaque bearer tokens in SQLite, 7-day expiry, hourly pruning. No refresh rotation or device list yet. | Revocation/rotation requirements from customers → add refresh tokens + "signed-in devices" UI |
-| Password reset email | Needs `MAIL_CMD`; without it no email can be sent in production (dev returns the link). | Configure an email provider command |
+| HTTP metrics | /metrics exposes counters (http_requests_total, http_5xx_total, http_shed_total), a Prometheus latency histogram (http_request_duration_ms) and DB gauges. Health/metrics probes are excluded from request metrics. | Scrape and alert on p95; tune buckets if needed |
+| Auth sessions | Opaque bearer tokens in SQLite, 7-day expiry, hourly pruning, per-device list and individual/all-other revocation from Settings. Rotating 30-day refresh tokens (single-use, reuse revokes the login family) and TOTP 2FA + recovery codes are implemented, with challenge lockout and operator `npm run reset-2fa`. | Live authenticator-app check in staging; adjust TOTP issuer via `MFA_ISSUER` |
+| Password reset email | Needs `RESEND_API_KEY` + `MAIL_FROM` or `MAIL_CMD`; without either no email can be sent in production (dev returns the link). | Verify the sender domain in Resend and test delivery before launch |
 | Stripe billing | Webhook verifier and entitlement transitions are unit-tested, checkout creation is not run against live Stripe. `billing_events` (the operator console's invoice history) only contains events actually received; no live reconciliation. | Stripe test-mode run before selling; reconcile stored events with Stripe invoices |
 | Operator console | `/ops` is gated by `PLATFORM_ADMIN_EMAILS` + the platform admin key; read-only. It shows tenant data across businesses by design, so the allow-list is the security boundary. | Review the allow-list each deploy; audit-log operator reads if required by policy |
-| Audit log | Written for signup, logins that change data, bookings, staff, invites and billing; not every admin mutation yet. No retention policy. | Add actions coverage; prune with backups |
+| Audit log | Written for signup, logins that change data, bookings, staff, invites, billing, channel updates, session revocations and portal opens. Retention defaults to 730 days (`RETENTION_AUDIT_DAYS`). | Review coverage per release; adjust retention to customer DPAs |
 | Trial enforcement | Trial/plan status is shown but does not lock the owner out of their data. | Decide the dunning policy (block new sends, never block exports) |
 | Meta cost estimate | Rates are configured via `META_RATE_*_USD` (default 0) because Meta pricing varies by country/category and must be verified. Usage page is an estimate, not an invoice. | Configure rates from the current Meta rate card; reconcile against Meta billing monthly |
 | Template submission | Submitted to Meta only with `wa_waba_id` + token; simulated in development, `503` in production. Approval status is eventually consistent (webhook or Sync from Meta). | Live Meta app review and template submission test in staging |
 | RAG / flows | Lexical retrieval and keyword matching are deterministic and dependency-free, weaker than embeddings for paraphrases; flows are keyword graphs, not a drag-and-drop canvas. | Knowledge base beyond lexical quality, or >20 flows with branching → evaluate embeddings / canvas over `bot_flows` |
 | Unmatched WhatsApp questions | Without an LLM, low-confidence questions hand off (`pending` + internal note); with no staff working the inbox they wait until someone replies. | Staff notification/SLA alerts when inbox pending grows |
+| Tenant secret encryption | WhatsApp tokens, app secrets and verify tokens are AES-256-GCM encrypted at rest with `DATA_ENCRYPTION_KEY`. Losing or rotating the key makes existing tenant credentials unreadable (fail closed, no silent fallback to the platform token); owners re-enter them in WhatsApp channel. | Store the key in a secret manager, back it up, and include it in restore drills |
+| Retention | Expired sessions, resets and invitations are removed automatically; webhook events, outbox, messages, message costs, audit and conversation notes prune on configurable `RETENTION_*` windows (0 keeps forever). Contacts are never auto-deleted. | Confirm retention windows against each customer DPA; adjust env |
+| Self-serve WhatsApp onboarding | Owners paste Meta Phone Number ID, WABA id, permanent token, app secret and optional verify token in WhatsApp channel; Graph test/subscribe and tenant-scoped webhook signatures are verified with mocked Graph/fetch tests. | Live run with a real Meta app/WABA in staging before onboarding customers |
 
 ## Unverified in this environment (no fabricated results)
 
@@ -53,7 +56,7 @@ Living list. Updated at the end of Phase 4.
 
 ## Security follow-ups (not blocking)
 
-- Add CSP to the dashboard (`script-src 'self'` needs nonce handling in Next).
+- Dashboard CSP is set in `next.config.ts` (`script-src` still allows inline for Next hydration; add a nonce via middleware if strict CSP is required).
 - WAF/rate limits at the CDN in front of `/webhook`, `/chat`, `/auth/*` and dashboard login.
 - Invitation and password-reset links are bearer secrets: keep them out of logs
   (the reset link is logged only in development) and expire them (7 days / 30 minutes).

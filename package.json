@@ -14,6 +14,8 @@
     "seed": "node --env-file=.env src/seed.js",
     "backup": "node --env-file=.env src/backup.js",
     "owner": "node --env-file=.env scripts/create-owner.js",
+    "reset-2fa": "node --env-file=.env scripts/reset-2fa.js",
+    "preflight": "node scripts/preflight.js",
     "smoke": "node --env-file=.env scripts/smoke.js",
     "test": "node --test \"tests/*.test.js\""
   },
@@ -21,5 +23,8 @@
     "better-sqlite3": "^12.11.1",
     "chrono-node": "^2.7.7",
     "express": "^4.21.0"
+  },
+  "allowScripts": {
+    "better-sqlite3@12.11.1": true
   }
 }

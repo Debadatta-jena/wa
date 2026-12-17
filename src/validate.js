@@ -7,7 +7,7 @@ import { isValidTimeZone } from './time.js';
  * @returns {{ errors: string[], value: object }}
  */
 export function validateBusinessInput(input = {}, options = {}) {
-  const { requireServices = true, partial = false } = options;
+  const { requireServices = true, partial = false, strictPhoneNumberId = false } = options;
   const errors = [];
   const value = {};
   const has = (key) => input[key] !== undefined && input[key] !== null;
@@ -22,6 +22,10 @@ export function validateBusinessInput(input = {}, options = {}) {
   if (!partial || has('phone_number_id')) {
     const phoneNumberId = String(input.phone_number_id ?? '').trim();
     if (!phoneNumberId) errors.push('phone_number_id is required');
+    // A real Meta channel uses the numeric Phone Number ID from the Meta app;
+    // internal placeholder ids (demo, b_<hex>) are only for the admin/seed path.
+    else if (strictPhoneNumberId && !/^\d{5,32}$/.test(phoneNumberId))
+      errors.push('phone_number_id must be the numeric Meta Phone Number ID (digits only)');
     else if (!/^[A-Za-z0-9_-]{1,64}$/.test(phoneNumberId))
       errors.push('phone_number_id may only contain letters, digits, "_" and "-"');
     else value.phone_number_id = phoneNumberId;
@@ -33,6 +37,28 @@ export function validateBusinessInput(input = {}, options = {}) {
       const token = String(input.wa_token).trim();
       if (token.length > 2048) errors.push('wa_token is too long');
       else value.wa_token = token || null;
+    }
+  }
+
+  // Per-tenant Meta app secret (used to verify that tenant's webhook signatures).
+  if (has('app_secret')) {
+    if (input.app_secret === null || input.app_secret === '') value.app_secret = null;
+    else {
+      const secret = String(input.app_secret).trim();
+      if (secret.length > 512) errors.push('app_secret is too long');
+      else value.app_secret = secret || null;
+    }
+  }
+
+  // Per-tenant webhook verify token. When unset the platform VERIFY_TOKEN is used.
+  if (has('webhook_verify_token')) {
+    if (input.webhook_verify_token === null || input.webhook_verify_token === '') {
+      value.webhook_verify_token = null;
+    } else {
+      const token = String(input.webhook_verify_token).trim();
+      if (token.length > 256) errors.push('webhook_verify_token is too long');
+      else if (!/^[\x21-\x7e]+$/.test(token)) errors.push('webhook_verify_token must contain printable ASCII without spaces');
+      else value.webhook_verify_token = token;
     }
   }
 

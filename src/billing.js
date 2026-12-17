@@ -54,6 +54,53 @@ export function signStripePayload(rawBody, secret, timestamp = Math.floor(Date.n
   return `t=${timestamp},v1=${signature}`;
 }
 
+/**
+ * Plan limits enforced server-side on growth resources. These are product
+ * guardrails, not a block on exporting or reading data: an expired trial or a
+ * downgraded plan still lets owners access everything they already created.
+ */
+export const PLAN_LIMITS = Object.freeze({
+  free: { staff: 3, contacts: 1000, broadcasts_per_month: 5 },
+  trial: { staff: 5, contacts: 2000, broadcasts_per_month: 10 },
+  starter: { staff: 10, contacts: 10000, broadcasts_per_month: 100 },
+  pro: { staff: 50, contacts: 100000, broadcasts_per_month: 1000 },
+});
+
+export function planName(business) {
+  const plan = String(business?.plan || 'free');
+  return Object.prototype.hasOwnProperty.call(PLAN_LIMITS, plan) ? plan : 'free';
+}
+
+export function limitsFor(business) {
+  return { ...PLAN_LIMITS[planName(business)] };
+}
+
+/** Number of campaigns created in the current UTC calendar month. */
+export function broadcastsThisMonth(db, businessId, now = Date.now()) {
+  const date = new Date(now);
+  const monthStart = Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1);
+  return db
+    .prepare('select count(*) as c from broadcasts where business_id=? and created_at>=?')
+    .get(businessId, monthStart).c;
+}
+
+/**
+ * Check a growth-resource limit. `field` is one of staff/contacts/broadcasts_per_month.
+ * Returns null when within limit, or a ready-to-send error payload.
+ */
+export function limitExceeded(business, field, currentCount) {
+  const limits = limitsFor(business);
+  const max = limits[field];
+  if (!Number.isFinite(max) || currentCount < max) return null;
+  return {
+    error: `plan limit reached: ${field.replaceAll('_', ' ')} (${max} on the ${planName(business)} plan)`,
+    code: 'plan_limit',
+    field,
+    limit: max,
+    plan: planName(business),
+  };
+}
+
 /** True while the business may use paid features. */
 export function entitlement(business, now = Date.now()) {
   const status = business?.subscription_status;
@@ -139,8 +186,13 @@ export function applyStripeEvent(db, event) {
     case 'customer.subscription.updated': {
       id = bySubscription(object.id)?.id ?? byCustomer(object.customer)?.id ?? byBusiness(object.metadata?.business_id)?.id ?? null;
       const status = SUBSCRIPTION_STATUSES.includes(object.status) ? object.status : 'active';
+      // Never force a plan here: a Starter customer would silently become Pro.
+      // Prefer the plan chosen at checkout (subscription metadata); when it is
+      // missing, keep whatever plan the business already has.
+      const metaPlan = PLANS.includes(object.metadata?.plan) ? object.metadata.plan : null;
+      const plan = metaPlan ?? (status === 'trialing' ? 'trial' : null);
       fields = {
-        plan: status === 'trialing' ? 'trial' : 'pro',
+        ...(plan ? { plan } : {}),
         subscription_status: status,
         stripe_customer_id: object.customer ?? undefined,
         stripe_subscription_id: object.id ?? undefined,

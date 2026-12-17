@@ -1,6 +1,7 @@
 import Database from 'better-sqlite3';
 import fs from 'node:fs';
 import path from 'node:path';
+import { encryptSecret, isEncrypted } from './secrets.js';
 
 const file = process.env.DB_PATH || 'data.db';
 if (file !== ':memory:') fs.mkdirSync(path.dirname(path.resolve(file)), { recursive: true });
@@ -129,7 +130,27 @@ create table if not exists users(
   password_hash text not null,
   name text,
   created_at integer not null,
-  disabled_at integer);
+  disabled_at integer,
+  totp_secret_enc text,
+  totp_enabled_at integer,
+  totp_last_step integer);
+-- single-use hashed TOTP recovery codes
+create table if not exists user_recovery_codes(
+  id integer primary key,
+  user_id integer not null,
+  code_hash text not null,
+  created_at integer not null,
+  used_at integer);
+create index if not exists idx_recovery_codes_user on user_recovery_codes(user_id, used_at);
+-- short-lived second-factor login challenges (hashed token, attempt-limited)
+create table if not exists mfa_challenges(
+  token_hash text primary key,
+  user_id integer not null,
+  created_at integer not null,
+  expires_at integer not null,
+  attempts integer not null default 0);
+create index if not exists idx_mfa_challenges_user on mfa_challenges(user_id);
+create index if not exists idx_mfa_challenges_expires on mfa_challenges(expires_at);
 create table if not exists user_sessions(
   token_hash text primary key,
   user_id integer not null,
@@ -138,6 +159,26 @@ create table if not exists user_sessions(
   last_seen_at integer,
   ip text,
   user_agent text);
+-- Rotating refresh tokens: only hashes are stored; single use with reuse detection.
+create table if not exists refresh_tokens(
+  token_hash text primary key,
+  user_id integer not null,
+  session_token_hash text not null,
+  family_id text not null,
+  created_at integer not null,
+  expires_at integer not null,
+  used_at integer,
+  replaced_by text);
+create index if not exists idx_refresh_tokens_user on refresh_tokens(user_id);
+create index if not exists idx_refresh_tokens_family on refresh_tokens(family_id);
+create index if not exists idx_refresh_tokens_session on refresh_tokens(session_token_hash);
+-- One row per lifecycle email sent to a business (trial reminders), so the
+-- hourly worker never sends the same message twice.
+create table if not exists lifecycle_emails(
+  business_id integer not null,
+  kind text not null,
+  sent_at integer not null,
+  primary key(business_id, kind));
 create table if not exists memberships(
   user_id integer not null,
   business_id integer not null,
@@ -291,6 +332,50 @@ addColumn('contacts', 'attributes', 'text');
 addColumn('broadcast_recipients', 'vars', 'text');
 addColumn('broadcasts', 'scheduled_at', 'integer');
 addColumn('message_templates', 'param_count', 'integer not null default 0');
+// Per-tenant Meta credentials: encrypted app secret and per-tenant webhook
+// verify token (encrypted with the same key as wa_token). wa_token itself is
+// encrypted in place in the existing column.
+addColumn('businesses', 'app_secret_enc', 'text');
+addColumn('businesses', 'webhook_verify_token', 'text');
+// Two-factor authentication (TOTP secret encrypted with DATA_ENCRYPTION_KEY).
+addColumn('users', 'totp_secret_enc', 'text');
+addColumn('users', 'totp_enabled_at', 'integer');
+addColumn('users', 'totp_last_step', 'integer');
+
+// Encrypt any legacy plaintext tenant secrets left over from older versions.
+// Runs in a transaction so a concurrent worker never sees a half-migrated row.
+{
+  try {
+    const rows = db
+      .prepare(
+        `select id, wa_token, app_secret_enc, webhook_verify_token from businesses
+         where (wa_token is not null and wa_token <> '' and wa_token not like 'enc:v1:%')
+            or (app_secret_enc is not null and app_secret_enc <> '' and app_secret_enc not like 'enc:v1:%')
+            or (webhook_verify_token is not null and webhook_verify_token <> '' and webhook_verify_token not like 'enc:v1:%')`,
+      )
+      .all();
+    if (rows.length) {
+      const update = db.prepare(
+        'update businesses set wa_token=?, app_secret_enc=?, webhook_verify_token=? where id=?',
+      );
+      const tx = db.transaction(() => {
+        for (const row of rows) {
+          const waToken = row.wa_token && !isEncrypted(row.wa_token) ? encryptSecret(row.wa_token) : row.wa_token;
+          const appSecret = row.app_secret_enc && !isEncrypted(row.app_secret_enc) ? encryptSecret(row.app_secret_enc) : row.app_secret_enc;
+          const verifyToken = row.webhook_verify_token && !isEncrypted(row.webhook_verify_token)
+            ? encryptSecret(row.webhook_verify_token)
+            : row.webhook_verify_token;
+          update.run(waToken, appSecret, verifyToken, row.id);
+        }
+      });
+      tx();
+    }
+  } catch (err) {
+    // Config validation will refuse to start production with a bad key; local
+    // dev falls back to plaintext so the app is still usable before setup.
+    console.warn(`[secrets] could not encrypt existing tenant secrets: ${err.message}`);
+  }
+}
 
 // carry over the old boolean flag so we never re-send reminders that already went out
 db.exec('update bookings set reminded_at = start_ts where reminded = 1 and reminded_at is null');

@@ -38,6 +38,11 @@ services:
       # dashboard. Empty = use the dashboard origin (Caddy routes /calendar).
       PUBLIC_API_URL: ${PUBLIC_API_URL:-}
       PUBLIC_APP_URL: ${PUBLIC_APP_URL:-}
+      # Operator emails allowed into /ops. Empty = the console stays locked
+      # (fail closed) even for valid tenant accounts.
+      PLATFORM_ADMIN_EMAILS: ${PLATFORM_ADMIN_EMAILS:-}
+      # Shown on /pricing as the "Talk to us" contact. Optional.
+      SALES_EMAIL: ${SALES_EMAIL:-}
     ports:
       - "127.0.0.1:3100:3100"   # only reachable by the proxy / SSH tunnel
     stop_grace_period: 15s

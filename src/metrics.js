@@ -3,25 +3,76 @@
 import db from './db.js';
 
 const counters = new Map();
+// Histograms: name -> { buckets: number[], counts: number[], sum, count }
+const HISTOGRAM_BUCKETS = [5, 10, 25, 50, 100, 200, 500, 1000, 2500, 5000, 10000];
+const histograms = new Map();
+
+const sanitize = (name) => String(name).replace(/[^a-zA-Z0-9_]/g, '_');
 
 export const metrics = {
   inc(name, by = 1) {
-    const key = String(name).replace(/[^a-zA-Z0-9_]/g, '_');
+    const key = sanitize(name);
     counters.set(key, (counters.get(key) || 0) + by);
+  },
+  /** Record a millisecond observation in a Prometheus-style histogram. */
+  observe(name, valueMs, buckets = HISTOGRAM_BUCKETS) {
+    const key = sanitize(name);
+    let hist = histograms.get(key);
+    if (!hist) {
+      hist = { buckets: [...buckets], counts: new Array(buckets.length + 1).fill(0), sum: 0, count: 0 };
+      histograms.set(key, hist);
+    }
+    const value = Number.isFinite(valueMs) && valueMs >= 0 ? valueMs : 0;
+    hist.sum += value;
+    hist.count += 1;
+    const index = hist.buckets.findIndex((bound) => value <= bound);
+    const slot = index === -1 ? hist.counts.length - 1 : index;
+    // Prometheus buckets are cumulative; only the matching slot is incremented here
+    // and rendered cumulatively below.
+    hist.counts[slot] += 1;
+  },
+  histogram(name) {
+    const hist = histograms.get(sanitize(name));
+    if (!hist) return null;
+    let cumulative = 0;
+    const buckets = hist.buckets.map((bound, i) => {
+      cumulative += hist.counts[i];
+      return { le: bound, count: cumulative };
+    });
+    return {
+      buckets,
+      count: hist.count,
+      sum: hist.sum,
+      values: [...hist.counts, hist.count - cumulative],
+    };
   },
   snapshot() {
     return Object.fromEntries(counters);
   },
   reset() {
     counters.clear();
+    histograms.clear();
   },
 };
 
 export function renderMetrics() {
-  const lines = ['# bot metrics (untyped text format)'];
+  const lines = ['# bot metrics (Prometheus text exposition)'];
 
   for (const [name, value] of [...counters.entries()].sort()) {
+    lines.push(`# TYPE wa_bot_${name} counter`);
     lines.push(`wa_bot_${name} ${value}`);
+  }
+
+  for (const [name, hist] of [...histograms.entries()].sort()) {
+    let cumulative = 0;
+    const counts = [...hist.counts];
+    for (let i = 0; i < hist.buckets.length; i += 1) {
+      cumulative += counts[i];
+      lines.push(`wa_bot_${name}_bucket{le="${hist.buckets[i]}"} ${cumulative}`);
+    }
+    lines.push(`wa_bot_${name}_bucket{le="+Inf"} ${hist.count}`);
+    lines.push(`wa_bot_${name}_sum ${Number(hist.sum.toFixed(3))}`);
+    lines.push(`wa_bot_${name}_count ${hist.count}`);
   }
 
   lines.push('# outbox jobs by status');

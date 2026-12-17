@@ -33,6 +33,14 @@ curl -s localhost:3000/simulate -H 'Content-Type: application/json' -d '{"text":
 
 `/simulate` also returns `quickReplies` - the tappable buttons/list rows the bot would send.
 
+**Client showcase chat window:** with the dashboard running, open `/demo` (for
+example `http://localhost:3100/demo` in the Docker stack, or
+`https://<your-domain>/demo` in production). It is the real
+customer chat window rendered with a sample business ("Glow Studio") entirely in
+the browser: booking, prices, hours and location all work, but a confirmed booking
+is never sent to the API. Use it when showing a client how the product feels without
+touching their data. Real customer chats live at `/chat/<business-slug>`.
+
 Run the full pipeline (webhook -> bot -> outbox -> sender) against the demo number:
 
 ```bash
@@ -56,11 +64,13 @@ curl -s localhost:3000/admin/outbox -H "x-api-key: $ADMIN_KEY"
 | `VERIFY_TOKEN` | warning | **required**, min 16 chars |
 | `APP_SECRET` | signatures optional (warned) | **required** - webhook signatures verified |
 | `WA_TOKEN` | optional (demo mode) | required for real sends |
+| `DATA_ENCRYPTION_KEY` | dev fallback (warned) | **required** - 32-byte AES-256-GCM key that encrypts tenant WhatsApp credentials at rest |
 | `DASHBOARD_SECRET` | dev fallback (warned) | **required** in the dashboard - signs the session cookie |
+| AI provider | optional (defaults to local Ollama) | `LLM_PROVIDER=ollama` or `openai` + `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL` - one owner-level model shared by all tenants; the key is never exposed to tenants |
 
 With invalid production config the process **exits instead of starting**.
 `/admin/*` returns `503` when `ADMIN_KEY` is not configured - it never silently opens up.
-`/simulate` and `/metrics` are admin-protected in production. Business data also accepts
+`/simulate` is disabled (404) in production and `/metrics` requires the admin key. Business data also accepts
 a signed-in user's bearer session (`Authorization: Bearer <token>` from `POST /auth/login`);
 membership is checked per business (ADR 0007).
 
@@ -69,9 +79,15 @@ Other settings: `ROLE` (`all` | `api` | `worker`), `LOG_LEVEL`, `WORKER_INTERVAL
 `BROADCAST_STAGGER_MS` (default 250), `BACKUP_DIR`, `BACKUP_KEEP`, `BACKUP_UPLOAD_CMD`,
 `MAX_INFLIGHT` (default 400; requests above it get `503` + `Retry-After`, health/metrics
 are never shed), `SQLITE_SYNCHRONOUS` (default `FULL` in production, `NORMAL` in dev),
-`MAIL_CMD` (optional email command for invitations/password resets),
+`RESEND_API_KEY` + `MAIL_FROM` (recommended email provider) or `MAIL_CMD` (email command),
 `PUBLIC_APP_URL` (origin used in emailed links),
 `STRIPE_SECRET_KEY`, `STRIPE_PRICE_ID`, `STRIPE_WEBHOOK_SECRET` (optional billing),
+`LLM_PROVIDER` (`ollama` default, or `openai` for any OpenAI-compatible cloud API),
+`LLM_API_KEY`, `LLM_BASE_URL` (default `https://api.openai.com/v1`), `LLM_MODEL`,
+`LLM_TIMEOUT_MS` (owner-level AI; tenants never see the key),
+`RETENTION_WEBHOOK_EVENTS_DAYS` (7), `RETENTION_OUTBOX_DAYS` (30),
+`RETENTION_MESSAGES_DAYS` (365), `RETENTION_AUDIT_DAYS` (730),
+`RETENTION_CONVERSATION_NOTES_DAYS` (730) (set any to `0` to keep forever),
 `RAG_CONFIDENCE_THRESHOLD` (0-1, default `0.45`, knowledge-base match needed to answer without an LLM),
 and `META_RATE_MARKETING_USD`, `META_RATE_UTILITY_USD`, `META_RATE_AUTHENTICATION_USD`,
 `META_RATE_SERVICE_USD` (per-message rates used only for the usage/cost estimate; unset = 0 -
@@ -101,20 +117,72 @@ npm run owner -- --email owner@salon.com --password "a long password" --business
   `/admin/platform/*` endpoints reject non-admin sessions (403).
 - Every business has a public chat at `/chat/<slug>` (the slug is shown in Settings).
 - Sessions are opaque tokens (stored hashed) and can be revoked by a password reset
-  or sign-out. Passwords are hashed with scrypt.
-- Password reset needs `MAIL_CMD` in production; in development the link is shown.
-- Stripe checkout is disabled until `STRIPE_SECRET_KEY` and `STRIPE_PRICE_ID` are set;
-  `/webhooks/stripe` needs `STRIPE_WEBHOOK_SECRET`.
+  or sign-out. **Settings → Active sessions** lists every signed-in device and can
+  revoke one or all other sessions; revoked tokens stop working immediately.
+  Passwords are hashed with scrypt.
+- **Two-factor authentication (TOTP)**: **Settings → Two-factor authentication** enrolls
+  an authenticator app and returns 10 single-use recovery codes (shown once). Accounts
+  with 2FA get `{ two_factor_required: true, challenge, expires_at }` from `/auth/login`
+  instead of a session and complete sign-in through `/auth/2fa/verify`. TOTP steps
+  cannot be replayed; challenges expire in 5 minutes and lock after 5 wrong codes.
+  Enabling/disabling 2FA signs out other sessions. If a user loses both their
+  authenticator and recovery codes, an operator with shell access runs
+  `npm run reset-2fa -- --email user@example.com` (revokes sessions and disables 2FA).
+- **Refresh tokens**: signup, login, 2FA verification, invitation acceptance and
+  `/auth/refresh` return a 30-day single-use `refresh_token`. `POST /auth/refresh`
+  rotates both the bearer session and refresh token; replaying an already-used refresh
+  token revokes that entire login family. Refresh tokens and MFA secrets are stored
+  hashed/encrypted (TOTP secrets use `DATA_ENCRYPTION_KEY`). The dashboard currently
+  keeps its 7-day bearer cookie with server-side session revocation; API clients can
+  use refresh tokens for longer-lived sessions.
+- Password reset uses `RESEND_API_KEY`/`MAIL_FROM` or `MAIL_CMD` in production; in
+  development the link is shown instead.
+- Stripe checkout is disabled until `STRIPE_SECRET_KEY` and a Stripe price are set;
+  `/webhooks/stripe` needs `STRIPE_WEBHOOK_SECRET`. Owners can open the Stripe customer
+  portal from Billing after their first checkout. Plan limits (staff, contacts,
+  broadcasts per month) are enforced server-side on new resources; existing data stays
+  readable and exportable.
+
+## 3b. Plans and selling
+
+The sales model is **hybrid**: signup and the 14-day trial are self-serve, a
+salesperson can close the deal, and the operator can override the plan.
+
+- **Public pricing page**: `/pricing` on the dashboard. It reads `GET /public/plans`
+  (limits from `PLAN_LIMITS`, checkout availability, optional display labels) and
+  links to `/signup`, `/demo` and the `SALES_EMAIL` contact.
+- **Per-plan checkout**: set `STRIPE_PRICE_STARTER` and `STRIPE_PRICE_PRO` (plus the
+  optional `STRIPE_PRICE_LABEL_*` display labels). The Billing page shows each plan;
+  the API sends the matching price and `metadata[plan]`, and copies it to the
+  subscription so later webhook events keep the right plan. The legacy
+  `STRIPE_PRICE_ID` still works as the default price.
+- **Operator override**: the tenant page in `/ops` has a *Plan controls* card -
+  set plan/status (comp an account), or extend a trial. Each change is written to
+  the audit log with the previous values and an optional reason.
+- **Trial reminders**: the worker's hourly housekeeping emails the owner 3 days
+  before, 1 day before and when the trial ends (via Resend or `MAIL_CMD`). Each
+  reminder is recorded once in `lifecycle_emails`; extending a trial resets them.
+  Nothing is deleted when a trial ends - only growth is blocked by plan limits.
+- **Free plan**: `free` stays the fallback when a subscription is cancelled.
 
 ## 4. Connect real WhatsApp
 
-1. developers.facebook.com → create app → add WhatsApp → note the Phone Number ID and a **permanent**
-   token (the 24h test token expires).
+1. developers.facebook.com → create app → add WhatsApp → note the Phone Number ID,
+   WABA id and a **permanent System User token** (the 24h test token expires) with
+   `whatsapp_business_messaging` and `whatsapp_business_management`.
 2. Expose the server over HTTPS (`ngrok http 3000` locally, Caddy/Nginx in the cloud).
-3. Meta dashboard → WhatsApp → Configuration: callback URL `https://<host>/webhook`,
-   verify token = `VERIFY_TOKEN`, subscribe to `messages` and `message_template_status_update`
-   (the latter drives template approval updates). Put the Meta App Secret in `APP_SECRET`.
-4. Create/update the business:
+3. Meta dashboard → WhatsApp → Configuration: callback URL `https://<host>/webhook`
+   (or the tenant URL `https://<host>/webhook/<business_id>`), verify token =
+   `VERIFY_TOKEN` or the tenant's own verify token, and subscribe to `messages` and
+   `message_template_status_update`. Put the Meta App Secret in `APP_SECRET`, or in
+   the tenant's channel settings so signatures are verified with that app's secret.
+4. **Self-serve (recommended)**: sign in as the owner → **WhatsApp channel** → paste
+   Phone Number ID, WABA id, access token, app secret and optional verify token →
+   Save → **Test connection** → **Subscribe app to WABA**. Secrets are encrypted with
+   AES-256-GCM at rest, never returned by the API, and only the last four characters
+   are shown as a hint.
+5. Creating a business through the platform API (for scripted migrations; the
+   owner can still finish the channel setup in the dashboard):
    ```bash
    curl -X POST localhost:3000/admin/businesses \
      -H "x-api-key: $ADMIN_KEY" -H 'Content-Type: application/json' -d '{
@@ -126,7 +194,7 @@ npm run owner -- --email owner@salon.com --password "a long password" --business
        "reminder_template_name":"appointment_reminder","reminder_template_lang":"en_US"
      }'
    ```
-5. Message the number from your phone.
+6. Message the number from your phone.
 
 Storing `wa_waba_id` also enables **Templates** in the dashboard: create a draft, submit it to
 Meta (`POST /{waba_id}/message_templates`) and track approval through the status webhook or
@@ -230,14 +298,31 @@ Accounts, public chat and billing:
 | `POST` | `/auth/logout` | revokes the bearer token |
 | `GET` | `/auth/me` | current user + businesses (bearer) |
 | `POST` | `/auth/password` | `{ current_password, new_password }`; revokes other sessions |
-| `POST` | `/auth/password/reset-request` | `{ email }` → always generic; emails a link when `MAIL_CMD` is set |
+| `POST` | `/auth/password/reset-request` | `{ email }` → always generic; emails a link when an email provider is set |
 | `POST` | `/auth/password/reset` | `{ token, password }`; single use, revokes all sessions |
+| `GET` | `/auth/sessions` | signed-in device list with a public session id (never the token hash) |
+| `DELETE` | `/auth/sessions/:sessionId` | revoke one of your sessions |
+| `POST` | `/auth/sessions/revoke-others` | revoke every session except the current one |
+| `POST` | `/auth/refresh` | `{ refresh_token }` -> rotates bearer + refresh token; replay revokes the login family |
+| `POST` | `/auth/2fa/verify` | `{ challenge, code }` -> completes a 2FA login (TOTP or recovery code) |
+| `GET` | `/auth/2fa/status` | `{ enabled, recovery_codes_remaining }` |
+| `POST` | `/auth/2fa/setup` | starts TOTP enrollment; returns `secret` + `otpauth_url` |
+| `POST` | `/auth/2fa/enable` | `{ code }` -> enables 2FA and returns one-time `recovery_codes` |
+| `POST` | `/auth/2fa/disable` | `{ code }` -> disables 2FA |
+| `POST` | `/auth/2fa/recovery-codes` | `{ code }` -> regenerates recovery codes |
 | `GET` | `/admin/businesses/:id/staff` | members + pending invitations (owner) |
 | `POST` | `/admin/businesses/:id/staff` | `{ email, role: owner\|staff }`; returns a one-time `invite_path` for new users |
 | `POST` | `/admin/businesses/:id/staff/:userId/remove` | owner; the last owner cannot be removed |
 | `GET` | `/admin/businesses/:id/audit` | owner-only audit trail |
-| `GET` | `/admin/businesses/:id/billing` | plan, subscription status, trial, entitlement |
-| `POST` | `/admin/businesses/:id/billing/checkout` | `{ origin }` → Stripe Checkout URL (needs Stripe keys) |
+| `GET` | `/admin/businesses/:id/billing` | plan, subscription status, trial, entitlement, limits and usage |
+| `POST` | `/admin/businesses/:id/billing/checkout` | `{ origin, plan? }` → Stripe Checkout URL (per-plan prices when configured) |
+| `POST` | `/admin/businesses/:id/billing/portal` | `{ origin }` → Stripe customer portal URL (needs a Stripe customer) |
+| `PATCH` | `/admin/platform/tenants/:id/subscription` | operator only: set plan/status, comp access or extend a trial (audited) |
+| `GET` | `/public/plans` | public plan catalogue for the pricing page (limits only, no Stripe ids) |
+| `GET` | `/admin/businesses/:id/channel` | owner-only channel status: connection, last-4 hints, webhook URLs |
+| `PUT` | `/admin/businesses/:id/channel` | owner-only; `{ phone_number_id, wa_waba_id, wa_token, app_secret, webhook_verify_token }` (null clears a secret) |
+| `POST` | `/admin/businesses/:id/channel/test` | read the phone number/WABA from Graph API with the tenant token |
+| `POST` | `/admin/businesses/:id/channel/subscribe` | subscribe the platform app to the tenant WABA |
 | `POST` | `/webhooks/stripe` | signature-verified Stripe events (plan entitlements) |
 | `GET` | `/public/businesses/:slug` | public chat profile (no credentials, cacheable) |
 | `POST` | `/public/businesses/:slug/bookings` | public booking from `{ service, date, minutes, name, phone }`; rate-limited |
@@ -321,7 +406,10 @@ Accounts, public chat and billing:
   history. `GET /analytics` aggregates revenue, bookings, average ticket, customers, messages and
   campaign delivery server-side in the business timezone.
 - **LLM calls** have a 30s timeout, one retry, explicit `num_ctx`, and hand the conversation to a
-  human on failure instead of leaving the customer without an answer.
+  human on failure instead of leaving the customer without an answer. The SaaS owner picks the
+  model once for the whole platform: `LLM_PROVIDER=ollama` (local) or `LLM_PROVIDER=openai` with
+  `LLM_API_KEY`, `LLM_BASE_URL` and `LLM_MODEL` (any OpenAI-compatible cloud API). Tenants
+  cannot see or change the key or the model.
 
 ## 8. Backups, deployment & operations
 
@@ -337,6 +425,18 @@ line and the quarterly restore drill are in [`docs/runbook.md`](docs/runbook.md)
 docker compose up -d --build                          # app on 127.0.0.1:3000, dashboard on 127.0.0.1:3100
 DOMAIN=bot.example.com docker compose --profile proxy up -d   # Caddy + TLS for both
 ```
+
+Before the first deploy (and after changing secrets), check the environment:
+
+```bash
+NODE_ENV=production npm run preflight   # Windows: $env:NODE_ENV='production'; npm run preflight
+```
+
+It exits non-zero when a production deployment would start badly or half-work: missing or
+placeholder `ADMIN_KEY`/`VERIFY_TOKEN`/`APP_SECRET`, an invalid `DATA_ENCRYPTION_KEY`,
+a missing `DASHBOARD_SECRET`, or `DASHBOARD_KEY` not matching `ADMIN_KEY` (the `/ops`
+console uses it as the platform admin key). Warnings cover non-fatal gaps such as no
+email provider, no Stripe prices, or an empty `PLATFORM_ADMIN_EMAILS` (which locks `/ops`).
 
 The compose file builds two images: the API/worker (`Dockerfile`) and the Next.js dashboard
 (`dashboard/Dockerfile`, standalone output). Both services define healthchecks. Set `DOMAIN`,
@@ -428,7 +528,12 @@ Blueprint status (see ADR 0009-0011):
 
 - **Shipped**: multi-agent shared team inbox; campaign upgrades (CSV import, per-recipient
   variables, scheduled sends); template studio (drafts, Meta submit, status sync + webhook);
-  Meta usage/cost tracking; keyword flow builder; knowledge base (RAG) with confidence handoff.
+  Meta usage/cost tracking; keyword flow builder; knowledge base (RAG) with confidence handoff;
+  self-serve per-tenant WhatsApp onboarding (encrypted credentials, tenant webhook signatures,
+  Graph connection test/subscribe); device session management; plan limits; Stripe customer
+  portal; Resend email; retention pruning; CSP on the dashboard; request ids and latency
+  histograms (ADR 0013); TOTP two-factor authentication with recovery codes and rotating
+  refresh tokens (ADR 0014).
 - **Requires Meta Tech Provider / app review (not buildable in this environment)**: Embedded
   Signup onboarding flow (needs a Meta Tech Provider app, config id and OAuth redirect), WhatsApp
   Flows (needs Meta Flow JSON approval), native WhatsApp payments (needs Meta payment
@@ -439,8 +544,8 @@ Blueprint status (see ADR 0009-0011):
   sync, Playwright e2e.
 - **Operational validation still needed on your side**: real Meta credentials (`WA_TOKEN`,
   `APP_SECRET`, `VERIFY_TOKEN`, WABA id) for live sends/template submission, live Stripe
-  test-mode run, `MAIL_CMD` email delivery, a real Docker/Caddy deploy, and running the CI
-  workflow on a GitHub remote.
+  test-mode run, email delivery (`RESEND_API_KEY` or `MAIL_CMD`), a real Docker/Caddy
+  deploy, and running the CI workflow on a GitHub remote.
 
 > Note: all SQL currently lives in `src/db.js`, `src/outbox.js`, `src/contacts.js` and the route
 > handlers. Extracting it into `src/repo/*` is the prerequisite for a clean Postgres swap.

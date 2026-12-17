@@ -147,11 +147,19 @@ test('staff can operate bookings but not settings, staff or billing', async () =
   assert.equal((await api('PATCH', `/admin/businesses/${owner.businessId}`, { info: 'new info' }, { token: owner.token })).status, 200);
 });
 
-test('WhatsApp credentials are redacted for staff but not for owners', async () => {
+test('WhatsApp credentials are never returned in business APIs (owners use /channel hints)', async () => {
   const asStaff = await api('GET', `/admin/businesses/${owner.businessId}`, undefined, { token: second.token });
   assert.equal(asStaff.json.wa_token, undefined);
+  assert.equal(asStaff.json.app_secret_enc, undefined);
+  assert.equal(asStaff.json.webhook_verify_token, undefined);
   const asOwner = await api('GET', `/admin/businesses/${owner.businessId}`, undefined, { token: owner.token });
-  assert.ok('wa_token' in asOwner.json);
+  assert.equal(asOwner.json.wa_token, undefined);
+  assert.equal(asOwner.json.app_secret_enc, undefined);
+  assert.equal(asOwner.json.webhook_verify_token, undefined);
+  // Owners manage credentials through the write-only channel endpoint.
+  const channel = await api('GET', `/admin/businesses/${owner.businessId}/channel`, undefined, { token: owner.token });
+  assert.equal(channel.status, 200, channel.text);
+  assert.equal(channel.json.token_configured, false);
 });
 
 test('an invitation creates an account once and then expires', async () => {
@@ -234,8 +242,11 @@ test('sign-out revokes the session token', async () => {
 test('owners can export their data and close the business', async () => {
   const exported = await api('GET', `/admin/businesses/${second.businessId}/export`, undefined, { token: second.token });
   assert.equal(exported.status, 200);
-  assert.equal(exported.json.format_version, 1);
+  assert.equal(exported.json.format_version, 2);
   assert.equal(exported.json.business.id, second.businessId);
+  assert.equal(exported.json.business.wa_token, undefined);
+  assert.equal(exported.json.business.app_secret_enc, undefined);
+  assert.equal(exported.json.business.webhook_verify_token, undefined);
   assert.ok(Array.isArray(exported.json.staff));
 
   // Staff (even of another business) cannot export or delete.

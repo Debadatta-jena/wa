@@ -30,6 +30,7 @@ export async function signupAction(_prev: SignupState, formData: FormData): Prom
     ? await postAuth<AuthSessionResponse>("/auth/invitations/accept", { token: invite, password, name })
     : await postAuth<AuthSessionResponse>("/auth/signup", { email, password, name, business_name: businessName });
   if (!result.ok) return { error: result.error };
+  if (!result.data.token) return { error: "Unexpected response from the API. Try signing up again." };
 
   await createSessionCookie(result.data.token, result.data.expires_at);
   redirect("/");

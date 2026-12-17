@@ -59,7 +59,7 @@ export function resolveTemplateParams(params, vars) {
  * becomes a contact attribute usable as {{column}} in campaign templates.
  * Existing opt-outs are never cleared by an import.
  */
-export function importContacts(businessId, csvText) {
+export function importContacts(businessId, csvText, { maxCreate = Infinity } = {}) {
   let table;
   try {
     table = parseCsvTable(csvText, { maxRows: MAX_ROWS });
@@ -143,6 +143,10 @@ export function importContacts(businessId, csvText) {
         updateContact.run(name, JSON.stringify(merged), businessId, phone);
         result.updated += 1;
       } else {
+        if (result.created >= maxCreate) {
+          fail(rowNumber, 'contact limit reached for the current plan');
+          return;
+        }
         insertContact.run(businessId, phone, name || null, JSON.stringify(attributes), now);
         result.created += 1;
       }

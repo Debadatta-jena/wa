@@ -62,6 +62,10 @@ export default async function SignupPage({ searchParams }: PageProps) {
           <Link href="/login" className="underline underline-offset-2">
             Sign in
           </Link>
+          {" "}·{" "}
+          <Link href="/pricing" className="underline underline-offset-2">
+            Plans & pricing
+          </Link>
         </p>
       </div>
     </main>

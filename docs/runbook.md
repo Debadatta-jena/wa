@@ -12,6 +12,7 @@ run from the repository root on the server unless stated otherwise.
 | Logs | `docker compose logs -f --tail=200 app dashboard` |
 | Health | `curl -fsS http://127.0.0.1:3000/healthz` |
 | Smoke test | `npm run smoke` or `SMOKE_URL=https://DOMAIN npm run smoke` |
+| Go-live config check | `NODE_ENV=production npm run preflight` (or `docker compose exec app npm run preflight`) |
 | Metrics | `curl -fsS -H "x-api-key: $ADMIN_KEY" http://127.0.0.1:3000/metrics` |
 | Backup now | `docker compose exec app npm run backup` |
 | Restore | see §3 |
@@ -97,6 +98,8 @@ group by 1,2,3 having c>1;
 | Dashboard shows "Could not reach the API server" | API down or wrong `API_URL` | check app health and `API_URL`; pages show an error state, never stale data |
 | Everyone is signed out / login loops | `DASHBOARD_SECRET` changed or API session table cleared | sign in again; check `docker compose logs dashboard app` for 401s |
 | Owner locked out | forgotten password | `docker compose exec app node scripts/create-owner.js --email ... --password ... --business <id>` (or `npm run owner -- ...` on the host) |
+| User lost their authenticator and all recovery codes | no usable second factor | operator with shell access: `docker compose exec app node scripts/reset-2fa.js --email user@example.com` (disables 2FA, clears recovery codes, revokes all sessions); the user signs in with their password and re-enrolls |
+| Login says "too many incorrect codes; sign in again" | 2FA challenge hit the 5-attempt limit | sign in again with a fresh challenge; if the code keeps failing, check the server clock (TOTP allows +/-30 seconds) and `MFA_ISSUER` |
 | Web chat confirm says "Something went wrong" | API 5xx/503 or public throttle | API logs; the customer can reply "yes" to retry; no booking was recorded unless the API returned 201/200 |
 | `wa_bot_http_shed_total` rising | overload / stuck DB | check the slow query / `docker stats`; restart app if the DB is wedged; raise `MAX_INFLIGHT` only after CPU headroom is verified |
 | `wa_bot_outbox_dead` > 0 | Meta 4xx (template/token), invalid number | inspect `select id, kind, last_error from outbox where status='dead'`; fix the cause, then retry from the dashboard or `update outbox set status='pending', attempts=0, next_attempt_at=0 where status='dead' and id=?` |
@@ -105,7 +108,15 @@ group by 1,2,3 having c>1;
 | Chat page shows old prices/hours | ISR 60 s window | wait up to 60 s; booking validation always uses live data |
 | Stripe webhook returns 401 | wrong `STRIPE_WEBHOOK_SECRET` | copy the endpoint secret from the Stripe dashboard; events are retried automatically |
 | Stripe webhook returns 503 | secret not configured | set `STRIPE_WEBHOOK_SECRET` and restart app |
-| Password-reset email never arrives | `MAIL_CMD` unset or failing | check `docker compose logs app` for "reset link could not be emailed"; configure an email command or reset via the owner CLI |
+| Password-reset or invite email never arrives | no email provider configured or provider rejected the request | check `docker compose logs app` for "could not be emailed" / the provider error; verify `RESEND_API_KEY` + verified `MAIL_FROM` (or `MAIL_CMD`); logs redact tokens. Reset via the owner CLI as fallback |
+| Webhook verify handshake returns 403 | token mismatch between Meta and server | use the platform `VERIFY_TOKEN` or the tenant token set in WhatsApp channel; tenant callback URL is `/webhook/<business_id>` |
+| Webhook POST returns 401 | app secret mismatch | in WhatsApp channel enter the Meta app secret of the app that owns that WABA; a tenant with its own app secret rejects payloads signed only with the platform `APP_SECRET` |
+| WhatsApp channel shows "Token unreadable" | `DATA_ENCRYPTION_KEY` changed/lost after credentials were saved | restore the original key from the secret manager, or clear and re-enter the tenant access token in WhatsApp channel |
+| "plan limit reached" (402) | owner hit staff/contacts/monthly broadcast limit on the current plan | upgrade in Billing (or let the operator change the plan); existing data stays readable and exportable; no data is deleted |
+| Tenant cannot open the Stripe portal | no Stripe customer yet | complete a checkout once; afterwards Billing shows "Manage billing in Stripe" |
+| Client wants a plan without Stripe (invoice, pilot) | assisted sale | `/ops/tenants/<id>` -> Plan controls: set the plan and (optionally) subscription status, add a reason. The change is audited. Extend a trial there too |
+| Trial reminder email never arrives | no mail provider or owner has no email | configure `RESEND_API_KEY` + `MAIL_FROM` (or `MAIL_CMD`) on the app; reminders are recorded in `lifecycle_emails`, so delete the row for that business/kind if you need to resend |
+| Pricing page shows no plans | API unreachable or `/public/plans` blocked | check `docker compose logs app dashboard`; the pricing page renders a fallback instead of failing |
 | 502 from Caddy | origin sockets stale/closed | keepAliveTimeout (65 s) must stay longer than Caddy's; restart app and check `docker compose logs caddy` |
 | Template submit returns 503 | business has no `wa_waba_id` or token in production | set both on the business (or `WA_TOKEN`), confirm the token can manage templates, retry Submit |
 | Template stuck on pending | webhook not subscribed or Meta still reviewing | subscribe to `message_template_status_update`, use Sync from Meta; rejection reason appears on the template card |
@@ -124,6 +135,20 @@ group by 1,2,3 having c>1;
 - `STRIPE_WEBHOOK_SECRET` / `STRIPE_SECRET_KEY`: rotate in Stripe, update `.env`, restart app.
 - `VERIFY_TOKEN` / `APP_SECRET` / `WA_TOKEN`: rotate in Meta Business Manager first,
   then in `.env`, then `docker compose up -d app`. Never commit `.env`.
+- `DATA_ENCRYPTION_KEY`: encrypts tenant WhatsApp tokens, app secrets and verify tokens at rest.
+  Rotating it does NOT re-encrypt existing rows automatically: back up first, then either keep
+  the previous key for a transition or accept that tenant credentials become unreadable and
+  must be re-entered in Dashboard ? WhatsApp channel. Restoring a backup requires the same key
+  that was active when the snapshot was taken. Never change it without updating the secret store.
+  The same key encrypts user TOTP secrets at rest; if it is lost, existing 2FA users need
+  `npm run reset-2fa -- --email ...` and must re-enroll their authenticator.
+- Retention: `RETENTION_*_DAYS` controls pruning (`0` keeps forever). Changes apply on the next
+  hourly worker run; take a backup first when shortening windows, because pruned rows are gone.
+- `RESEND_API_KEY` / `MAIL_FROM`: rotate the API key in Resend, update `.env`, restart; verify
+  the sender domain stays verified. Email links never appear in production logs.
+- Stripe plan prices (`STRIPE_PRICE_*`, `STRIPE_PRICE_LABEL_*`): safe to change; restart the
+  app and dashboard. Existing subscriptions keep their Stripe price until changed in Stripe;
+  the operator can realign the internal plan from `/ops` if a webhook does not.
 - `META_RATE_*_USD`, `RAG_CONFIDENCE_THRESHOLD`: safe config changes; update `.env` and
   restart the app. Usage cost is recalculated at send time, so historical rows keep the
   rate that was configured when each message was sent.
