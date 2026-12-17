@@ -90,6 +90,12 @@ npm run owner -- --email owner@salon.com --password "a long password" --business
 - Sign in at `/login`; staff join through an invitation link from **Staff**.
 - Owners manage settings, staff, broadcasts, billing and the audit log; staff see
   bookings, conversations, contacts and the outbox.
+- **Platform (SaaS operator) dashboard**: addresses listed in the dashboard's
+  `PLATFORM_ADMIN_EMAILS` (comma separated, exact email) get a **Platform** page at
+  `/platform` with every tenant, account, plan distribution and aggregate KPIs
+  (bookings, booked revenue, contacts, messages, outbox health). It is not a tenant
+  role: owning one business grants nothing in another. The page calls the API with the
+  platform admin key (`DASHBOARD_KEY`) and the API endpoint rejects non-admin sessions.
 - Every business has a public chat at `/chat/<slug>` (the slug is shown in Settings).
 - Sessions are opaque tokens (stored hashed) and can be revoked by a password reset
   or sign-out. Passwords are hashed with scrypt.
@@ -397,7 +403,9 @@ staff cancel, schedule (staff/resources, business and per-resource hours, holida
 broadcast campaigns (all reachable, tags, segments or specific numbers; per-recipient `{{name}}` /
 CSV variables; optional scheduled send; live progress and cancel), contacts with opt-out toggle,
 tags and CSV import, **Templates** studio (draft, submit, sync), **Knowledge** base editor,
-**Flows** builder (pause/enable/delete), **Usage & costs** report, outbox with dead-job retry,
+**Flows** builder (pause/enable/delete), **Usage & costs** report, **Platform** operator
+overview (all tenants, accounts, plan mix and global KPIs for addresses in
+`PLATFORM_ADMIN_EMAILS`), outbox with dead-job retry,
 staff invitations and roles, billing status, audit log, business switcher for users with several
 businesses, and settings (services with prices, currency, hours, template, timezone). Messages can
 be sent as text or media inside the 24h window, or as an approved template at any time. All list

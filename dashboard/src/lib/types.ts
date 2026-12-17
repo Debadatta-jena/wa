@@ -452,3 +452,54 @@ export interface BroadcastRecipient {
   vars?: string | null;
   created_at: number;
 }
+
+// ---------------------------------------------------------------------------
+// SaaS operator (platform) overview
+// ---------------------------------------------------------------------------
+
+export interface PlatformBusiness {
+  id: number;
+  name: string;
+  slug?: string | null;
+  phone_number_id?: string | null;
+  plan?: string | null;
+  subscription_status?: string | null;
+  currency?: string | null;
+  created_at: number;
+  members: number;
+  bookings: number;
+  revenue_cents: number;
+  contacts: number;
+  messages: number;
+}
+
+export interface PlatformUserMembership {
+  business_id: number;
+  business_name: string;
+  role: string;
+}
+
+export interface PlatformUser {
+  id: number;
+  email: string;
+  name?: string | null;
+  created_at: number;
+  memberships: PlatformUserMembership[];
+}
+
+export interface PlatformOverview {
+  generated_at: number;
+  totals: {
+    businesses: number;
+    users: number;
+    bookings: number;
+    revenue_cents: number;
+    contacts: number;
+    messages: number;
+    outbox_pending: number;
+    outbox_dead: number;
+  };
+  plan_counts: Array<{ plan: string; count: number }>;
+  businesses: PlatformBusiness[];
+  users: PlatformUser[];
+}

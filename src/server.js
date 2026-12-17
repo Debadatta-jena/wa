@@ -1067,6 +1067,74 @@ app.get('/admin/businesses', authenticate, (req, res) => {
   return res.json(rows.map((row) => redactBusiness(row, row.membership_role)));
 });
 
+// ---------------------------------------------------------------------------
+// Platform operator overview: the SaaS owner's dashboard (admin key only).
+// Every tenant and user with aggregates, never WhatsApp credentials.
+// ---------------------------------------------------------------------------
+app.get('/admin/platform/overview', authenticate, (req, res) => {
+  if (req.auth.kind !== 'admin') return res.status(403).json({ error: 'platform admin key required' });
+
+  const businesses = db
+    .prepare(
+      `select b.id, b.name, b.slug, b.phone_number_id, b.plan, b.subscription_status,
+              b.currency, b.created_at,
+         (select count(*) from memberships m where m.business_id=b.id) as members,
+         (select count(*) from bookings k where k.business_id=b.id) as bookings,
+         (select coalesce(sum(k.price_cents),0) from bookings k
+           where k.business_id=b.id and k.status='confirmed') as revenue_cents,
+         (select count(*) from contacts c where c.business_id=b.id) as contacts,
+         (select count(*) from messages g where g.business_id=b.id) as messages
+       from businesses b order by b.id`,
+    )
+    .all();
+
+  const memberships = db
+    .prepare(
+      `select m.user_id, m.business_id, m.role, b.name as business_name
+       from memberships m join businesses b on b.id=m.business_id`,
+    )
+    .all();
+  const users = db
+    .prepare('select id, email, name, created_at from users order by id')
+    .all()
+    .map((user) => ({
+      ...user,
+      memberships: memberships
+        .filter((member) => member.user_id === user.id)
+        .map(({ business_id, business_name, role }) => ({ business_id, business_name, role })),
+    }));
+
+  const outbox = Object.fromEntries(
+    db
+      .prepare('select status, count(*) as c from outbox group by status')
+      .all()
+      .map((row) => [row.status, Number(row.c) || 0]),
+  );
+  const planCounts = db
+    .prepare(
+      "select coalesce(plan,'free') as plan, count(*) as count from businesses group by coalesce(plan,'free') order by count desc, plan",
+    )
+    .all();
+  const sum = (key) => businesses.reduce((total, row) => total + Number(row[key] || 0), 0);
+
+  return res.json({
+    generated_at: Date.now(),
+    totals: {
+      businesses: businesses.length,
+      users: users.length,
+      bookings: sum('bookings'),
+      revenue_cents: sum('revenue_cents'),
+      contacts: sum('contacts'),
+      messages: sum('messages'),
+      outbox_pending: outbox.pending ?? 0,
+      outbox_dead: outbox.dead ?? 0,
+    },
+    plan_counts: planCounts,
+    businesses,
+    users,
+  });
+});
+
 app.get('/admin/businesses/:id', authenticate, businessAccess, (req, res) => {
   const id = parseId(req.params.id);
   if (!id) return res.status(400).json({ error: 'invalid business id' });

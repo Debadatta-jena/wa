@@ -108,6 +108,34 @@ test('the platform admin key still sees every business', async () => {
   assert.ok(list.json.length >= 2);
 });
 
+test('the platform overview is admin-key only and aggregates every tenant', async () => {
+  assert.equal((await api('GET', '/admin/platform/overview')).status, 401);
+  const denied = await api('GET', '/admin/platform/overview', undefined, { token: owner.token });
+  assert.equal(denied.status, 403);
+
+  const overview = await api('GET', '/admin/platform/overview', undefined, { key: KEY });
+  assert.equal(overview.status, 200, overview.text);
+  assert.ok(overview.json.totals.businesses >= 2);
+  assert.ok(overview.json.totals.users >= 2);
+  assert.equal(
+    overview.json.totals.businesses,
+    overview.json.businesses.length,
+  );
+  const tenant = overview.json.businesses.find((row) => row.id === owner.businessId);
+  assert.ok(tenant, 'the signed-up tenant is listed');
+  assert.ok(tenant.members >= 1);
+  assert.match(String(tenant.phone_number_id), /^b_[0-9a-f]{12}$/);
+  // Credentials never cross the platform boundary.
+  assert.equal(tenant.wa_token, undefined);
+  assert.equal(tenant.reminder_template_name, undefined);
+  const user = overview.json.users.find((row) => row.email === 'owner@example.com');
+  assert.ok(user.memberships.some((member) => member.business_id === owner.businessId && member.role === 'owner'));
+  assert.deepEqual(
+    overview.json.plan_counts.reduce((total, row) => total + row.count, 0),
+    overview.json.totals.businesses,
+  );
+});
+
 test('staff can operate bookings but not settings, staff or billing', async () => {
   const add = await api('POST', `/admin/businesses/${owner.businessId}/staff`, { email: 'other@example.com', role: 'staff' }, { token: owner.token });
   assert.equal(add.status, 201, add.text);
