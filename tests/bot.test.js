@@ -124,19 +124,19 @@ test('a business with no services does not loop', async () => {
   assert.match(reply, /hasn't set up/);
 });
 
-test('inHours rejects Sundays and times outside opening hours', () => {
+test('inHours rejects Sundays and times outside opening hours', async () => {
   const b = makeBusiness();
 
   const sunday = new Date();
   sunday.setDate(sunday.getDate() + ((7 - sunday.getDay()) % 7 || 7));
   sunday.setHours(10, 0, 0, 0);
-  assert.equal(bot.inHours(b, sunday.getTime(), sunday.getTime() + 30 * 60000), false);
+  assert.equal(await bot.inHours(b, sunday.getTime(), sunday.getTime() + 30 * 60000), false);
 
   const early = new Date();
   early.setDate(early.getDate() + 1);
   while (early.getDay() === 0) early.setDate(early.getDate() + 1);
   early.setHours(8, 0, 0, 0);
-  assert.equal(bot.inHours(b, early.getTime(), early.getTime() + 30 * 60000), false);
+  assert.equal(await bot.inHours(b, early.getTime(), early.getTime() + 30 * 60000), false);
 });
 
 test('a pending booking can be abandoned', async () => {

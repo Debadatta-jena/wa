@@ -1,5 +1,8 @@
 import * as chrono from 'chrono-node';
 import db from './db.js';
+// The booking transactions run on the async data layer; the rest of this file
+// is ported module by module.
+import adb from './db-async.js';
 import { chat, classify } from './llm.js';
 import { dateKey, formatInZone, zonedReferenceDate } from './time.js';
 import { notifyWaitlist } from './waitlist.js';
@@ -93,17 +96,18 @@ export function setS(b, c, state) {
 }
 
 // ---------- scheduling (thin, backwards-compatible wrappers) ----------
-export function inHours(b, start, end, resourceId = null) {
+export async function inHours(b, start, end, resourceId = null) {
   return fitsHours(b, start, end, resourceId);
 }
 
-export function isFree(b, start, end, excludeId = null) {
-  return !conflicts(b, null, start, end, 0, excludeId);
+export async function isFree(b, start, end, excludeId = null) {
+  return !(await conflicts(b, null, start, end, 0, excludeId));
 }
 
 /** Legacy helper: start timestamps only. */
-export function nextSlots(b, service, count = 3, excludeId = null) {
-  return nextSlotWindows(b, service, { count, excludeId }).map((slot) => slot.ts);
+export async function nextSlots(b, service, count = 3, excludeId = null) {
+  const windows = await nextSlotWindows(b, service, { count, excludeId });
+  return windows.map((slot) => slot.ts);
 }
 
 // ---------- intent detection ----------
@@ -143,15 +147,15 @@ export async function detect(b, text) {
 
 // ---------- booking ----------
 /** Insert a booking only if the slot is still free (immediate transaction = write lock). */
-function claimSlot(b, customer, service, start, end, resourceId) {
-  const tx = db.transaction(() => {
+async function claimSlot(b, customer, service, start, end, resourceId) {
+  const tx = adb.transaction(async () => {
     let rid = resourceId;
-    if (!isSlotOpen(b, service, start, end, { resourceId: rid })) {
-      const retry = findSlot(b, service, start, end);
+    if (!(await isSlotOpen(b, service, start, end, { resourceId: rid }))) {
+      const retry = await findSlot(b, service, start, end);
       if (!retry.ok) return false;
       rid = retry.resourceId;
     }
-    db.prepare(
+    await adb.prepare(
       `insert into bookings(business_id,customer,service,start_ts,end_ts,resource_id,buffer_minutes,price_cents,reference,source,status)
        values(?,?,?,?,?,?,?,?,?,'whatsapp','confirmed')`,
     ).run(
@@ -171,21 +175,21 @@ function claimSlot(b, customer, service, start, end, resourceId) {
 }
 
 /** Move an existing booking, ignoring its own old slot when checking conflicts. */
-function moveSlot(b, id, service, start, end, resourceId) {
-  const tx = db.transaction(() => {
-    const row = db
+async function moveSlot(b, id, service, start, end, resourceId) {
+  const tx = adb.transaction(async () => {
+    const row = await adb
       .prepare("select start_ts,end_ts from bookings where id=? and business_id=? and status='confirmed'")
       .get(id, b.id);
     if (!row) return 'missing';
 
     let rid = resourceId;
-    if (!isSlotOpen(b, service, start, end, { excludeId: id, resourceId: rid })) {
-      const retry = findSlot(b, service, start, end, { excludeId: id });
+    if (!(await isSlotOpen(b, service, start, end, { excludeId: id, resourceId: rid }))) {
+      const retry = await findSlot(b, service, start, end, { excludeId: id });
       if (!retry.ok) return false;
       rid = retry.resourceId;
     }
 
-    db.prepare(
+    await adb.prepare(
       `update bookings
        set start_ts=?, end_ts=?, service=?, resource_id=?, buffer_minutes=?, price_cents=?,
            reminded=0, reminded_at=null, remind_attempts=0, reminder_queued_at=null
@@ -238,7 +242,7 @@ function interpretDate(b, text) {
   return out;
 }
 
-export function book(b, c, t, state = {}, ctx = {}) {
+export async function book(b, c, t, state = {}, ctx = {}) {
   const services = svcs(b);
   if (!services.length) {
     setS(b, c, {});
@@ -306,11 +310,11 @@ export function book(b, c, t, state = {}, ctx = {}) {
     return 'That booking no longer exists. Would you like to book a new time?';
   }
 
-  const slot = findSlot(b, p.service, start, end, { excludeId });
+  const slot = await findSlot(b, p.service, start, end, { excludeId });
   const result = slot.ok
     ? excludeId
-      ? moveSlot(b, excludeId, p.service, start, end, slot.resourceId)
-      : claimSlot(b, c, p.service, start, end, slot.resourceId)
+      ? await moveSlot(b, excludeId, p.service, start, end, slot.resourceId)
+      : await claimSlot(b, c, p.service, start, end, slot.resourceId)
     : false;
 
   if (result === 'missing') {
@@ -319,7 +323,7 @@ export function book(b, c, t, state = {}, ctx = {}) {
   }
 
   if (!result) {
-    const alt = nextSlotWindows(b, p.service, { count: 3, excludeId });
+    const alt = await nextSlotWindows(b, p.service, { count: 3, excludeId });
     setS(b, c, { pending: p }); // keep day/time so "what about 4pm?" just works
     if (alt.length) {
       ctx.quickReplies = alt.map(({ ts }) => ({

@@ -36,7 +36,7 @@ const serialize = (row) => ({
 });
 
 /** Start times (minutes from midnight) that are still free on a given date. */
-export function openMinutes(business, service, date, limit = 12) {
+export async function openMinutes(business, service, date, limit = 12) {
   const tz = business.timezone || undefined;
   const open = Number(business.open_hour ?? 9) * 60;
   const close = Number(business.close_hour ?? 18) * 60;
@@ -45,7 +45,7 @@ export function openMinutes(business, service, date, limit = 12) {
   for (let minutes = open; minutes + service.minutes <= close; minutes += step) {
     const start = slotEpoch(tz, date, minutes);
     if (!(start > Date.now())) continue;
-    if (findSlot(business, service, start, start + service.minutes * MIN).ok) out.push(minutes);
+    if ((await findSlot(business, service, start, start + service.minutes * MIN)).ok) out.push(minutes);
     if (out.length >= limit) break;
   }
   return out;
@@ -89,13 +89,13 @@ export async function createBooking(business, input = {}) {
     .get(business.id, phone, start);
   if (existing) return { ok: true, created: false, booking: serialize(existing) };
 
-  const slot = findSlot(business, service, start, end);
+  const slot = await findSlot(business, service, start, end);
   if (!slot.ok) {
     return {
       ok: false,
       status: 409,
       error: 'that time is no longer available',
-      slots: openMinutes(business, service, date),
+      slots: await openMinutes(business, service, date),
     };
   }
 
@@ -136,7 +136,7 @@ export async function createBooking(business, input = {}) {
         ok: false,
         status: 409,
         error: 'that time is no longer available',
-        slots: openMinutes(business, service, date),
+        slots: await openMinutes(business, service, date),
       };
     }
     throw err;

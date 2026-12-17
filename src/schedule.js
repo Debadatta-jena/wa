@@ -1,6 +1,6 @@
 // Availability engine: opening hours (per weekday), holidays, resources (staff/rooms)
 // and service buffers. Pure reads + one transactional write helper per booking.
-import db from './db.js';
+import db from './db-async.js';
 import { dateKey, minutesOfDay, sameZonedDay, zonedParts, zonedToEpoch } from './time.js';
 
 const MIN = 60000;
@@ -8,12 +8,12 @@ const MIN = 60000;
 export const businessTz = (b) => b?.timezone || undefined;
 
 /** Active bookable resources; empty array means legacy single-resource mode. */
-export function activeResources(b) {
+export async function activeResources(b) {
   return db.prepare('select * from resources where business_id=? and active=1 order by id').all(b.id);
 }
 
-const hasOwnHours = (b, resourceId) =>
-  Boolean(db.prepare('select 1 from hours where business_id=? and resource_id=? limit 1').get(b.id, resourceId));
+const hasOwnHours = async (b, resourceId) =>
+  Boolean(await db.prepare('select 1 from hours where business_id=? and resource_id=? limit 1').get(b.id, resourceId));
 
 const hourRows = (b, resourceId, weekday) =>
   db
@@ -24,14 +24,14 @@ const hourRows = (b, resourceId, weekday) =>
  * Opening windows for a weekday as minutes from midnight.
  * Precedence: resource-specific hours -> business hours -> legacy open/close columns.
  */
-export function weekHours(b, weekday, resourceId = null) {
+export async function weekHours(b, weekday, resourceId = null) {
   if (resourceId != null) {
-    const own = hourRows(b, resourceId, weekday);
+    const own = await hourRows(b, resourceId, weekday);
     if (own.length) return own;
-    if (hasOwnHours(b, resourceId)) return []; // custom schedule, closed that day
+    if (await hasOwnHours(b, resourceId)) return []; // custom schedule, closed that day
   }
 
-  const business = db
+  const business = await db
     .prepare('select opens,closes from hours where business_id=? and resource_id is null and weekday=? order by opens')
     .all(b.id, weekday);
   if (business.length) return business;
@@ -52,9 +52,9 @@ export function weekHours(b, weekday, resourceId = null) {
 }
 
 /** Business-wide or resource-specific holiday on a YYYY-MM-DD date. */
-export function closedOn(b, day, resourceId = null) {
+export async function closedOn(b, day, resourceId = null) {
   return Boolean(
-    db
+    await db
       .prepare(
         `select 1 from holidays
          where business_id=? and date=? and (resource_id is null or resource_id is ?)
@@ -65,28 +65,27 @@ export function closedOn(b, day, resourceId = null) {
 }
 
 /** Does [start, end) fit entirely inside one opening window for that resource? */
-export function fitsHours(b, start, end, resourceId = null) {
+export async function fitsHours(b, start, end, resourceId = null) {
   const tz = businessTz(b);
   if (!sameZonedDay(tz, start, end)) return false;
 
   const day = dateKey(tz, start);
-  if (closedOn(b, day, resourceId)) return false;
+  if (await closedOn(b, day, resourceId)) return false;
 
   const startMin = minutesOfDay(tz, start);
   const endMin = minutesOfDay(tz, end);
-  return weekHours(b, zonedParts(tz, start).weekday, resourceId).some(
-    (window) => startMin >= window.opens && endMin <= window.closes,
-  );
+  const windows = await weekHours(b, zonedParts(tz, start).weekday, resourceId);
+  return windows.some((window) => startMin >= window.opens && endMin <= window.closes);
 }
 
 /**
  * Overlap check including service buffers.
  * A booking with a NULL resource_id (created before resources existed) blocks every resource.
  */
-export function conflicts(b, resourceId, start, end, bufferMinutes = 0, excludeId = null) {
+export async function conflicts(b, resourceId, start, end, bufferMinutes = 0, excludeId = null) {
   const endWithBuffer = end + Math.max(0, Number(bufferMinutes) || 0) * MIN;
   return Boolean(
-    db
+    await db
       .prepare(
         `select 1 from bookings
          where business_id=? and status='confirmed'
@@ -100,15 +99,15 @@ export function conflicts(b, resourceId, start, end, bufferMinutes = 0, excludeI
   );
 }
 
-export function isSlotOpen(b, service, start, end, { excludeId = null, resourceId = null } = {}) {
+export async function isSlotOpen(b, service, start, end, { excludeId = null, resourceId = null } = {}) {
   if (!(start > Date.now())) return false;
-  if (!fitsHours(b, start, end, resourceId)) return false;
-  return !conflicts(b, resourceId, start, end, service.buffer_minutes, excludeId);
+  if (!(await fitsHours(b, start, end, resourceId))) return false;
+  return !(await conflicts(b, resourceId, start, end, service.buffer_minutes, excludeId));
 }
 
 /** Which resources may perform this service (empty resource_ids = any). */
-export function resourcePool(b, service) {
-  const all = activeResources(b);
+export async function resourcePool(b, service) {
+  const all = await activeResources(b);
   if (!all.length) return [null];
 
   const allowed = Array.isArray(service.resource_ids) ? service.resource_ids.map(Number).filter(Number.isFinite) : [];
@@ -117,9 +116,9 @@ export function resourcePool(b, service) {
 }
 
 /** First resource that can take this slot, or null. */
-export function findSlot(b, service, start, end, { excludeId = null } = {}) {
-  for (const resourceId of resourcePool(b, service)) {
-    if (isSlotOpen(b, service, start, end, { excludeId, resourceId })) return { ok: true, resourceId };
+export async function findSlot(b, service, start, end, { excludeId = null } = {}) {
+  for (const resourceId of await resourcePool(b, service)) {
+    if (await isSlotOpen(b, service, start, end, { excludeId, resourceId })) return { ok: true, resourceId };
   }
   return { ok: false, resourceId: null };
 }
@@ -128,7 +127,7 @@ export function findSlot(b, service, start, end, { excludeId = null } = {}) {
  * Candidate start times for the next `days` days.
  * @returns {Array<{ts: number, resourceId: number|null}>}
  */
-export function nextSlots(b, service, { count = 3, excludeId = null, from = Date.now(), days = 7 } = {}) {
+export async function nextSlots(b, service, { count = 3, excludeId = null, from = Date.now(), days = 7 } = {}) {
   const stepMin = Number(b.slot_minutes) > 0 ? Number(b.slot_minutes) : 30;
   const step = stepMin * MIN;
   const maxSteps = Math.ceil((days * 24 * 60) / stepMin);
@@ -136,7 +135,7 @@ export function nextSlots(b, service, { count = 3, excludeId = null, from = Date
   let t = Math.ceil(from / step) * step;
 
   for (let i = 0; i < maxSteps && out.length < count; i++, t += step) {
-    const slot = findSlot(b, service, t, t + service.minutes * MIN, { excludeId });
+    const slot = await findSlot(b, service, t, t + service.minutes * MIN, { excludeId });
     if (slot.ok) out.push({ ts: t, resourceId: slot.resourceId });
   }
   return out;

@@ -108,7 +108,7 @@ export function createDb(pool) {
    * better-sqlite3's nested-transaction behaviour.
    */
   function transaction(fn) {
-    return async (...args) => {
+    const run = async (...args) => {
       const outer = transactionStore.getStore();
       if (outer) {
         await outer.query('savepoint wa_nested');
@@ -134,6 +134,10 @@ export function createDb(pool) {
         client.release();
       }
     };
+    // Compatibility with better-sqlite3's tx.immediate(); Postgres has no
+    // such mode (the caller's SQL decides the locking).
+    run.immediate = run;
+    return run;
   }
 
   return { pool, prepare, exec, transaction };

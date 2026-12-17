@@ -28,18 +28,24 @@ function wrapSqlite(sqlite) {
 
   const exec = (sql) => Promise.resolve(sqlite.exec(sql));
 
-  const transaction = (fn) => async (...args) => {
-    const depth = transactionDepth.getStore() ?? 0;
-    const nested = depth > 0;
-    sqlite.exec(nested ? 'savepoint wa_nested' : 'begin');
-    try {
-      const result = await transactionDepth.run(depth + 1, () => fn(...args));
-      sqlite.exec(nested ? 'release savepoint wa_nested' : 'commit');
-      return result;
-    } catch (error) {
-      sqlite.exec(nested ? 'rollback to savepoint wa_nested' : 'rollback');
-      throw error;
-    }
+  const transaction = (fn) => {
+    const run = async (...args) => {
+      const depth = transactionDepth.getStore() ?? 0;
+      const nested = depth > 0;
+      sqlite.exec(nested ? 'savepoint wa_nested' : 'begin immediate');
+      try {
+        const result = await transactionDepth.run(depth + 1, () => fn(...args));
+        sqlite.exec(nested ? 'release savepoint wa_nested' : 'commit');
+        return result;
+      } catch (error) {
+        sqlite.exec(nested ? 'rollback to savepoint wa_nested' : 'rollback');
+        throw error;
+      }
+    };
+    // better-sqlite3 callers use tx.immediate(); it is the same here because the
+    // transaction already takes the write lock up front.
+    run.immediate = run;
+    return run;
   };
 
   return { prepare, exec, transaction };
