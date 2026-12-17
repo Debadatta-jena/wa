@@ -58,6 +58,10 @@ const HOURS_RE = /\b(hours?|open|opening|close|closing|timings?)\b/;
 const LOCATION_RE = /\b(address|location|where|directions?|find you|parking)\b/;
 const PRICE_RE = /\b(price|prices|pricing|cost|costs|how much|rate|rates|charge|charges|fee|fees)\b/;
 const BOOK_RE = /\b(book|booking|appointment|reserve|reservation|schedule|slot|slots|available|availability)\b/;
+// "what do you offer / products / services / menu" and "tell me about the shop".
+const SERVICES_RE =
+  /\b(services?|products?|offer|offering|menu|treatments?|what do you (do|have|sell)|what can you do)\b/;
+const ABOUT_RE = /\b(about|details?|more info|information|who are you|what is this)\b/;
 const YES_RE = /^(yes|yep|yeah|yup|sure|ok|okay|please|confirm|confirmed|do it|go ahead|that works|sounds good)[.!\s]*$/;
 const NO_RE = /^(no|nope|nah|not really|don't|dont|change it)[.!\s]*$/;
 
@@ -379,10 +383,41 @@ function priceLine(profile: ChatProfile, service: ChatService): string {
 }
 
 function serviceList(profile: ChatProfile): string {
+  if (!profile.services.length) {
+    return "This business hasn't listed its services in the chat yet. A team member can help you book one.";
+  }
   const lines = profile.services.map(
     (service, index) => `${index + 1}. ${service.name}${priceLine(profile, service)}`,
   );
   return `Here's what we offer:\n${lines.join("\n")}\n\nWhich one would you like?`;
+}
+
+/** What the business can actually answer, used for greetings and fallbacks. */
+function capabilities(profile: ChatProfile): string {
+  const options = ["opening hours"];
+  if (profile.services.length) options.unshift("bookings");
+  if (profile.services.some((service) => Number.isFinite(service.price_cents))) options.push("prices");
+  const info = String(profile.info ?? "").trim();
+  if (info) options.push("shop details");
+  if (options.length === 1) return options[0];
+  return `${options.slice(0, -1).join(", ")} and ${options[options.length - 1]}`;
+}
+
+/** About the shop: what the owner wrote, the service menu and opening hours. */
+function aboutAnswer(profile: ChatProfile): string {
+  const lines: string[] = [];
+  const info = String(profile.info ?? "").trim();
+  if (info) lines.push(info);
+  if (profile.services.length) {
+    lines.push("Here's what we offer:");
+    profile.services.forEach((service, index) => {
+      lines.push(`${index + 1}. ${service.name}${priceLine(profile, service)}`);
+    });
+  } else {
+    lines.push(`${profile.name} hasn't listed services in the chat yet.`);
+  }
+  lines.push(hoursLine(profile));
+  return lines.join("\n");
 }
 
 function hoursLine(profile: ChatProfile): string {
@@ -494,6 +529,15 @@ function askPhone(state: ChatState): string[] {
 }
 
 function beginBooking(profile: ChatProfile, date?: string): ChatReply {
+  if (!profile.services.length) {
+    return {
+      messages: [
+        `I can't take appointments for ${profile.name} in this chat yet - a team member can help you book.`,
+        hoursLine(profile),
+      ],
+      state: { step: "idle" },
+    };
+  }
   const state: ChatState = { step: "service", ...(date ? { date } : {}) };
   const intro = date ? `Noted — ${dateLabel(date)}.\n\n` : "";
   return { messages: [`${intro}${serviceList(profile)}`], state };
@@ -513,12 +557,8 @@ function answerHours(profile: ChatProfile, state: ChatState, now: number): ChatR
 // ---------------------------------------------------------------------------
 
 export function greeting(profile: ChatProfile): string[] {
-  const first = `Hi! 👋 Welcome to ${profile.name}.`;
-  if (!profile.services.length) {
-    return [`${first}\nI can help with bookings and opening hours. What can I help you with?`];
-  }
   return [
-    `${first}\nI can book an appointment, share prices or opening hours. What can I help you with?`,
+    `Hi! 👋 Welcome to ${profile.name}.\nI can help with ${capabilities(profile)}. What can I help you with?`,
   ];
 }
 
@@ -542,9 +582,12 @@ export function respond(
   }
 
   if (HUMAN_RE.test(value)) {
+    // No staff member can join the web chat, so never promise one will.
+    const info = String(profile.info ?? "").trim();
     return {
       messages: [
-        "Of course — I'll ask a team member to join this chat. They usually reply within a few minutes.",
+        "I can't transfer this chat to a person, but I can take a booking or share our opening hours.",
+        ...(info ? [info] : ["For anything else, please contact the business directly."]),
       ],
       state: { ...state, step: "idle" },
     };
@@ -595,6 +638,25 @@ export function respond(
       ? profile.services.find((item) => item.name === state.service) ?? null
       : null);
     return { messages: [priceAnswer(profile, service)], state };
+  }
+
+  // "What do you offer / sell?", "tell me about the shop", "what is your product".
+  const servicesIntent = SERVICES_RE.test(value);
+  const aboutIntent = ABOUT_RE.test(value);
+  if ((servicesIntent || aboutIntent) && state.step !== "name" && state.step !== "phone") {
+    if (servicesIntent && profile.services.length) {
+      const next: ChatState = state.step === "idle" ? { ...state, step: "service" } : state;
+      return { messages: [serviceList(profile)], state: next };
+    }
+    const lines = aboutAnswer(profile);
+    return {
+      messages: [
+        profile.services.length
+          ? `${lines}\n\nWould you like to book an appointment?`
+          : `${lines}\n\nA team member can help with anything else.`,
+      ],
+      state,
+    };
   }
 
   switch (state.step) {
@@ -835,7 +897,9 @@ export function respond(
 
   return {
     messages: [
-      "I can help with bookings, prices and opening hours. Would you like to book an appointment?",
+      `I can help with ${capabilities(profile)}. ${
+        profile.services.length ? "Would you like to book an appointment?" : "What would you like to know?"
+      }`,
     ],
     state: { step: "idle" },
   };
