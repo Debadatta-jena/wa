@@ -3083,11 +3083,11 @@ app.get('/admin/businesses/:id/broadcasts/audience', authenticate, businessAcces
 });
 
 /** Data-driven audiences for outreach (lapsed, new, top spenders, ...). */
-app.get('/admin/businesses/:id/segments', authenticate, businessAccess, (req, res) => {
+app.get('/admin/businesses/:id/segments', authenticate, businessAccess, wrap(async (req, res) => {
   const business = businessOr404(req.params.id, res);
   if (!business) return;
-  return res.json(segmentCounts(business.id));
-});
+  return res.json(await segmentCounts(business.id));
+}));
 
 app.get('/admin/businesses/:id/broadcasts', authenticate, businessAccess, (req, res) => {
   const business = businessOr404(req.params.id, res);
@@ -3179,7 +3179,7 @@ app.post('/admin/businesses/:id/broadcasts', authenticate, businessAccess, requi
   } else if (hasSegment) {
     const segment = String(req.body.segment).trim();
     if (!isSegment(segment)) return res.status(400).json({ error: 'unknown segment' });
-    const phones = segmentPhones(business.id, segment, { limit: MAX_BROADCAST_RECIPIENTS }) ?? [];
+    const phones = (await segmentPhones(business.id, segment, { limit: MAX_BROADCAST_RECIPIENTS })) ?? [];
     for (const phone of phones) {
       if (seen.has(phone)) continue;
       seen.add(phone);

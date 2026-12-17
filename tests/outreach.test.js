@@ -43,28 +43,28 @@ contact('910000000004', { optedOut: 1 }); // must never be targeted
 booking('910000000004', now - 100 * DAY, 9000);
 contact('910000000005', { inbound: now - 3 * DAY }); // outside the 24h window
 
-test('segments only include reachable, consented contacts', () => {
+test('segments only include reachable, consented contacts', async () => {
   assert.ok(isSegment('lapsed_60'));
   assert.equal(isSegment('nope'), false);
 
-  const lapsed = segmentPhones(businessId, 'lapsed_60', { now });
+  const lapsed = await segmentPhones(businessId, 'lapsed_60', { now });
   assert.ok(lapsed.includes('910000000001'));
   assert.ok(!lapsed.includes('910000000002'), 'recent customers are not lapsed');
   assert.ok(!lapsed.includes('910000000004'), 'opted-out contacts are excluded');
 
-  const fresh = segmentPhones(businessId, 'new_30', { now });
+  const fresh = await segmentPhones(businessId, 'new_30', { now });
   assert.deepEqual(fresh, ['910000000003']);
 
-  const top = segmentPhones(businessId, 'top_spenders', { now });
+  const top = await segmentPhones(businessId, 'top_spenders', { now });
   assert.equal(top[0], '910000000001'); // 5000 cents beats 2000
   assert.ok(!top.includes('910000000004'));
 
-  assert.equal(segmentPhones(businessId, 'unknown'), null);
-  assert.equal(segmentPhones(999999, 'new_30', { now }).length, 0);
+  assert.equal(await segmentPhones(businessId, 'unknown'), null);
+  assert.equal((await segmentPhones(999999, 'new_30', { now })).length, 0);
 });
 
-test('segment counts are returned for the dashboard', () => {
-  const counts = segmentCounts(businessId, { now });
+test('segment counts are returned for the dashboard', async () => {
+  const counts = await segmentCounts(businessId, { now });
   const byKey = Object.fromEntries(counts.map((row) => [row.key, row.count]));
   assert.ok(byKey.lapsed_60 >= 1);
   assert.equal(byKey.new_30, 1);

@@ -4,7 +4,7 @@
 // only returns contacts that may legally receive a marketing template:
 // opted in and known to have messaged the business before. Counts are cheap;
 // the phone list is only materialised when a campaign is created.
-import db from './db.js';
+import db from './db-async.js';
 
 const DAY = 86_400_000;
 
@@ -89,22 +89,24 @@ function segmentQuery(key, now = Date.now()) {
 }
 
 /** Phone numbers for a segment, capped so one campaign cannot fan out forever. */
-export function segmentPhones(businessId, key, { limit = 5000, now = Date.now() } = {}) {
+export async function segmentPhones(businessId, key, { limit = 5000, now = Date.now() } = {}) {
   const query = segmentQuery(key, now);
   if (!query) return null;
-  return db
+  const rows = await db
     .prepare(`select phone from (${query.sql}) limit ?`)
-    .all(businessId, ...query.args, limit)
-    .map((row) => row.phone);
+    .all(businessId, ...query.args, limit);
+  return rows.map((row) => row.phone);
 }
 
 /** Counts for the dashboard, one row per segment. */
-export function segmentCounts(businessId, { now = Date.now() } = {}) {
-  return SEGMENT_KEYS.map((key) => {
+export async function segmentCounts(businessId, { now = Date.now() } = {}) {
+  const counts = [];
+  for (const key of SEGMENT_KEYS) {
     const query = segmentQuery(key, now);
     const row = query
-      ? db.prepare(`select count(*) as c from (${query.sql})`).get(businessId, ...query.args)
+      ? await db.prepare(`select count(*) as c from (${query.sql})`).get(businessId, ...query.args)
       : { c: 0 };
-    return { key, ...SEGMENTS[key], count: Number(row?.c) || 0 };
-  });
+    counts.push({ key, ...SEGMENTS[key], count: Number(row?.c) || 0 });
+  }
+  return counts;
 }
