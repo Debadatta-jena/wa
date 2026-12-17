@@ -54,3 +54,25 @@ to measure that properly.
 | Graceful degradation under overload | Pass: 503 + Retry-After shedding with health/metrics exempt (unit-tested); process survived the 1,500 rps stress run; dashboard degrades to an error card when the API is down |
 | Availability 99.95% multi-AZ | **Not met by design yet** — single VM is ~99.9%; requires the Postgres multi-AZ + replica phase (trigger documented in `docs/risks.md`) |
 | 100k units in 1 second | Accepted only as CDN-cached chat views; not measured end-to-end (closure plan above) |
+
+## Update (2026-12-17): write-path ceiling and analytics cache
+
+Same laptop, isolated API instance on a temporary database, `ROLE=api`,
+`SQLITE_SYNCHRONOUS=FULL`, one process. Tools are committed (`loadtest/write-load.js`,
+`scripts/bench.js` with `BUSINESS_ID`).
+
+| Test | Command | Measured |
+|---|---|---|
+| Write path (full bot turn: contact, session, 2 messages, outbox) | `TEXT="book a haircut" node loadtest/write-load.js`, 8 s per level | concurrency 8: **52 turns/s**, p50 151 ms, p95 159 ms; concurrency 32: **54/s**, p50 587 ms, p95 630 ms; concurrency 64: **53/s**, p50 1,180 ms, p95 1,192 ms - saturated at ~53/s, latency grows linearly |
+| Read bench | `BUSINESS_ID=1 node scripts/bench.js` (1,400+ message rows) | healthz 2,849 rps p95 15.9 ms; bookings list 1,718 rps p95 19.7 ms; counts 2,463 rps p95 14.1 ms; analytics **19 rps**, p95 **865 ms** |
+| Analytics after the 60 s TTL cache | same bench | analytics **1,563 rps**, p95 **33 ms** (~82x throughput) |
+| Local LLM answer | `POST /public/businesses/:slug/chat` with qwen2.5:3b on CPU | **18.6 s** for one generated answer |
+
+Why analytics was slower than the earlier run in this report (547 rps): the
+aggregate scans messages/bookings, and this run had a much larger dataset after the
+write load. The cache comparison above is on the same dataset, so it is like for like.
+
+Interpretation for capacity: one API process sustains ~53 durable write turns/s. A
+100k-user burst with 1% of users sending a message is 1,000 turns/s -> ~19 sharded
+writers or Postgres; bookkeeping reads need a CDN for the public pages. The LLM path
+must be queued (18.6 s per answer cannot be synchronous at burst).

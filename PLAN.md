@@ -24,7 +24,7 @@ source of truth, and `.env.example` lists every supported setting.
   no data written), AI-assisted web chat (the tenant's flows/KB/LLM answer
   free-text questions through a stateless, rate-limited public endpoint), and a
   persisted day/night mode across the dashboard and operator console.
-- **Verified locally**: 321/321 tests, smoke checks, dashboard typecheck and production
+- **Verified locally**: 322/322 tests, smoke checks, dashboard typecheck and production
   build, and a production-mode boot check (valid config serves while `/simulate` is 404 and
   `/metrics` requires the admin key; missing secrets exit before listening).
   CI runs the same checks on GitHub and is green on `main`.
