@@ -36,7 +36,14 @@ function text(value: unknown, max: number): string {
 }
 
 export async function POST(request: Request): Promise<Response> {
-  const forwarded = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim();
+  // Only the last hop is trustworthy: a client can send its own X-Forwarded-For
+  // and the proxy appends the real address after it.
+  const forwarded = request.headers
+    .get("x-forwarded-for")
+    ?.split(",")
+    .map((hop) => hop.trim())
+    .filter(Boolean)
+    .at(-1);
   const client = forwarded || request.headers.get("x-real-ip")?.trim() || "local";
   if (throttled(client)) {
     return Response.json(

@@ -23,6 +23,9 @@ RUN apt-get update \
 COPY --from=deps /app/node_modules ./node_modules
 COPY package.json ./
 COPY src ./src
+# Operator scripts run inside the container per the runbook (owner, reset-2fa,
+# preflight, reencrypt-secrets).
+COPY scripts ./scripts
 
 USER node
 EXPOSE 3000

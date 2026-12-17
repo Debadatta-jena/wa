@@ -3,7 +3,14 @@
 
 export function clientIp(req) {
   const forwarded = req.get?.('x-forwarded-for');
-  if (forwarded) return forwarded.split(',')[0].trim().slice(0, 100) || null;
+  if (forwarded) {
+    // A client can send its own X-Forwarded-For, and the proxy appends the
+    // real peer address to it: only the LAST entry is trustworthy. Taking the
+    // first would let anyone rotate a fake IP past the per-IP rate limits and
+    // poison the audit log. (Single trusted proxy hop, as in docker-compose.)
+    const hops = forwarded.split(',').map((hop) => hop.trim()).filter(Boolean);
+    if (hops.length) return hops[hops.length - 1].slice(0, 100);
+  }
   const ip = req.ip || req.socket?.remoteAddress || null;
   return ip ? String(ip).slice(0, 100) : null;
 }
