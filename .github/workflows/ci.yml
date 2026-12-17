@@ -22,7 +22,10 @@ jobs:
       - run: npm ci
       - run: npm test
       - name: Backup + restore drill
-        run: npm run backup
+        # No .env in CI: db.js creates the schema at DB_PATH (data.db) and the
+        # snapshot goes to backups/, both gitignored. The script verifies the
+        # snapshot by re-opening it and running integrity_check.
+        run: node src/backup.js
       - name: Dependency audit (block on critical)
         # API dependencies are clean; the dashboard has a known build-time
         # postcss advisory inside Next 15 (tracked in docs/risks.md).
