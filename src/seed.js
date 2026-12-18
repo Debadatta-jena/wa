@@ -5,47 +5,47 @@ if (process.env.NODE_ENV === 'production' && process.env.ALLOW_DEMO_SEED !== 'tr
   process.exit(1);
 }
 
-const { default: db } = await import('./db.js');
+const { default: db } = await import('./db-async.js');
 const { uniqueSlug } = await import('./slug.js');
 
 // Idempotent demo tenant for /simulate and local testing: remove the old demo
 // data first so re-seeding leaves no orphaned bookings/messages behind.
-const existing = db.prepare('select id from businesses where phone_number_id=?').get('demo');
+const existing = await db.prepare('select id from businesses where phone_number_id=?').get('demo');
 // Re-seeding recreates the tenant with a new id, so keep the people who belong
 // to it (otherwise the demo owner is locked out after every seed).
 const previousMembers = existing
-  ? db.prepare('select user_id, role, created_at from memberships where business_id=?').all(existing.id)
+  ? await db.prepare('select user_id, role, created_at from memberships where business_id=?').all(existing.id)
   : [];
 if (existing) {
-  db.prepare('delete from bookings where business_id=?').run(existing.id);
-  db.prepare('delete from sessions where business_id=?').run(existing.id);
-  db.prepare('delete from messages where business_id=?').run(existing.id);
-  db.prepare('delete from outbox where business_id=?').run(existing.id);
-  db.prepare(
+  await db.prepare('delete from bookings where business_id=?').run(existing.id);
+  await db.prepare('delete from sessions where business_id=?').run(existing.id);
+  await db.prepare('delete from messages where business_id=?').run(existing.id);
+  await db.prepare('delete from outbox where business_id=?').run(existing.id);
+  await db.prepare(
     'delete from broadcast_recipients where broadcast_id in (select id from broadcasts where business_id=?)',
   ).run(existing.id);
-  db.prepare('delete from broadcasts where business_id=?').run(existing.id);
-  db.prepare('delete from contacts where business_id=?').run(existing.id);
-  db.prepare('delete from conversation_state where business_id=?').run(existing.id);
-  db.prepare('delete from conversation_notes where business_id=?').run(existing.id);
-  db.prepare('delete from canned_responses where business_id=?').run(existing.id);
-  db.prepare('delete from message_templates where business_id=?').run(existing.id);
-  db.prepare('delete from message_costs where business_id=?').run(existing.id);
-db.prepare('delete from billing_events where business_id=?').run(existing.id);
-  db.prepare('delete from knowledge_entries where business_id=?').run(existing.id);
-  db.prepare('delete from bot_flows where business_id=?').run(existing.id);
-  db.prepare('delete from contact_tags where business_id=?').run(existing.id);
-  db.prepare('delete from waitlist where business_id=?').run(existing.id);
-  db.prepare('delete from holidays where business_id=?').run(existing.id);
-  db.prepare('delete from hours where business_id=?').run(existing.id);
-  db.prepare('delete from resources where business_id=?').run(existing.id);
-  db.prepare('delete from invitations where business_id=?').run(existing.id);
-  db.prepare('delete from memberships where business_id=?').run(existing.id);
-  db.prepare('delete from audit_log where business_id=?').run(existing.id);
-  db.prepare('delete from businesses where id=?').run(existing.id);
+  await db.prepare('delete from broadcasts where business_id=?').run(existing.id);
+  await db.prepare('delete from contacts where business_id=?').run(existing.id);
+  await db.prepare('delete from conversation_state where business_id=?').run(existing.id);
+  await db.prepare('delete from conversation_notes where business_id=?').run(existing.id);
+  await db.prepare('delete from canned_responses where business_id=?').run(existing.id);
+  await db.prepare('delete from message_templates where business_id=?').run(existing.id);
+  await db.prepare('delete from message_costs where business_id=?').run(existing.id);
+await db.prepare('delete from billing_events where business_id=?').run(existing.id);
+  await db.prepare('delete from knowledge_entries where business_id=?').run(existing.id);
+  await db.prepare('delete from bot_flows where business_id=?').run(existing.id);
+  await db.prepare('delete from contact_tags where business_id=?').run(existing.id);
+  await db.prepare('delete from waitlist where business_id=?').run(existing.id);
+  await db.prepare('delete from holidays where business_id=?').run(existing.id);
+  await db.prepare('delete from hours where business_id=?').run(existing.id);
+  await db.prepare('delete from resources where business_id=?').run(existing.id);
+  await db.prepare('delete from invitations where business_id=?').run(existing.id);
+  await db.prepare('delete from memberships where business_id=?').run(existing.id);
+  await db.prepare('delete from audit_log where business_id=?').run(existing.id);
+  await db.prepare('delete from businesses where id=?').run(existing.id);
 }
 
-const result = db
+const result = await db
   .prepare(
     "insert into businesses(name,phone_number_id,info,services,open_hour,close_hour,slot_minutes,days,timezone,model,currency,slug,created_at,plan,trial_ends_at) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
   )
@@ -73,25 +73,25 @@ const result = db
 
 // Two staff, business-wide 09:00-18:00 Monday-Saturday, closed Monday next week.
 const businessId = Number(result.lastInsertRowid);
-const insertMember = db.prepare(
+const insertMember = await db.prepare(
   'insert into memberships(user_id,business_id,role,created_at) values(?,?,?,?) on conflict (user_id, business_id) do nothing',
 );
 for (const member of previousMembers) {
-  insertMember.run(member.user_id, businessId, member.role, member.created_at);
+  await insertMember.run(member.user_id, businessId, member.role, member.created_at);
 }
-db.prepare('insert into resources(business_id,name,active,created_at) values(?,?,1,?)').run(
+await db.prepare('insert into resources(business_id,name,active,created_at) values(?,?,1,?)').run(
   businessId,
   'Priya',
   Date.now(),
 );
-db.prepare('insert into resources(business_id,name,active,created_at) values(?,?,1,?)').run(
+await db.prepare('insert into resources(business_id,name,active,created_at) values(?,?,1,?)').run(
   businessId,
   'Sam',
   Date.now(),
 );
-const insertHours = db.prepare('insert into hours(business_id,resource_id,weekday,opens,closes) values(?,?,?,?,?)');
+const insertHours = await db.prepare('insert into hours(business_id,resource_id,weekday,opens,closes) values(?,?,?,?,?)');
 for (const weekday of [1, 2, 3, 4, 5, 6]) {
-  insertHours.run(businessId, null, weekday, 540, 1080);
+  await insertHours.run(businessId, null, weekday, 540, 1080);
 }
 
 // ---------------------------------------------------------------------------
@@ -115,16 +115,16 @@ const contacts = [
   { phone: '919800000005', name: 'Rohan', tags: ['regular'] },
   { phone: '919800000006', name: 'Sara', tags: ['vip'] },
 ];
-const insertContact = db.prepare(
+const insertContact = await db.prepare(
   'insert into contacts(business_id,phone,name,opted_out,last_inbound_at,created_at) values(?,?,?,?,?,?)',
 );
-const insertTag = db.prepare(
+const insertTag = await db.prepare(
   'insert into contact_tags(business_id,phone,tag,created_at) values(?,?,?,?)',
 );
 for (const [index, contact] of contacts.entries()) {
   const createdAt = slot(-(18 - index * 3), 11);
-  insertContact.run(businessId, contact.phone, contact.name, 0, slot(-(index % 4), 10 + index), createdAt);
-  for (const tag of contact.tags) insertTag.run(businessId, contact.phone, tag, createdAt);
+  await insertContact.run(businessId, contact.phone, contact.name, 0, slot(-(index % 4), 10 + index), createdAt);
+  for (const tag of contact.tags) await insertTag.run(businessId, contact.phone, tag, createdAt);
 }
 
 const services = {
@@ -146,7 +146,7 @@ const bookings = [
   { offset: 2, hour: 10, service: 'Massage', customer: 'Rohan', status: 'confirmed' },
   { offset: 4, hour: 14, service: 'Haircut', customer: 'Kabir', status: 'confirmed' },
 ];
-const insertBooking = db.prepare(
+const insertBooking = await db.prepare(
   `insert into bookings(business_id,customer,service,start_ts,end_ts,status,price_cents,resource_id,buffer_minutes)
    values(?,?,?,?,?,?,?,?,0)`,
 );
@@ -154,7 +154,7 @@ for (const [index, booking] of bookings.entries()) {
   const start = slot(booking.offset, booking.hour);
   const minutes = services[booking.service].minutes;
   const phone = contacts.find((contact) => contact.name === booking.customer)?.phone ?? '919800000000';
-  insertBooking.run(
+  await insertBooking.run(
     businessId,
     phone,
     booking.service,
@@ -166,7 +166,7 @@ for (const [index, booking] of bookings.entries()) {
   );
 }
 
-const insertMessage = db.prepare(
+const insertMessage = await db.prepare(
   'insert into messages(business_id,customer,role,body,ts,author,status) values(?,?,?,?,?,?,?)',
 );
 const conversations = [
@@ -218,7 +218,7 @@ const conversations = [
 ];
 for (const conversation of conversations) {
   for (const [role, body, hour] of conversation.turns) {
-    insertMessage.run(
+    await insertMessage.run(
       businessId,
       conversation.phone,
       role,
@@ -231,7 +231,7 @@ for (const conversation of conversations) {
 }
 
 // One finished campaign so the overview and broadcasts page have real data.
-const campaign = db
+const campaign = await db
   .prepare(
     'insert into broadcasts(business_id,name,template_name,template_lang,params,audience,status,total,created_at,started_at,finished_at) values(?,?,?,?,?,?,?,?,?,?,?)',
   )
@@ -248,11 +248,11 @@ const campaign = db
     slot(-5, 18),
     slot(-5, 18),
   );
-const insertRecipient = db.prepare(
+const insertRecipient = await db.prepare(
   'insert into broadcast_recipients(broadcast_id,business_id,phone,status,error,created_at) values(?,?,?,?,?,?)',
 );
 for (const [index, phone] of ['919800000001', '919800000002', '919800000003', '919800000004'].entries()) {
-  insertRecipient.run(
+  await insertRecipient.run(
     campaign.lastInsertRowid,
     businessId,
     phone,
@@ -268,10 +268,10 @@ const canned = [
   ['Directions', 'We are at 12 Main Street, first floor. Free parking is available behind the building.'],
   ['Cancellation policy', 'You can cancel or reschedule any time up to 2 hours before your appointment - just reply "cancel".'],
 ];
-const insertCanned = db.prepare(
+const insertCanned = await db.prepare(
   'insert into canned_responses(business_id,title,body,created_at) values(?,?,?,?)',
 );
-for (const [title, body] of canned) insertCanned.run(businessId, title, body, slot(-10, 9));
+for (const [title, body] of canned) await insertCanned.run(businessId, title, body, slot(-10, 9));
 
 // Template studio examples: one approved campaign template and one draft.
 const seededTemplates = [
@@ -300,12 +300,12 @@ const seededTemplates = [
     meta_template_id: null,
   },
 ];
-const insertTemplateRow = db.prepare(
+const insertTemplateRow = await db.prepare(
   `insert into message_templates(business_id,name,language,category,header_text,body_text,footer_text,buttons,examples,param_count,status,meta_template_id,submitted_at,created_at,updated_at)
    values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 );
 for (const template of seededTemplates) {
-  insertTemplateRow.run(
+  await insertTemplateRow.run(
     businessId,
     template.name,
     template.language,
@@ -331,11 +331,11 @@ const knowledge = [
   ['What services do you offer?', 'We offer haircuts (20 USD), facials (35 USD) and massages (50 USD).', 'services, treatments, menu, price list'],
   ['Can I cancel or reschedule?', 'Yes - reply "cancel" or "reschedule" any time up to 2 hours before your appointment.', 'cancel, reschedule, refund, policy'],
 ];
-const insertKnowledge = db.prepare(
+const insertKnowledge = await db.prepare(
   'insert into knowledge_entries(business_id,question,answer,keywords,created_at,updated_at) values(?,?,?,?,?,?)',
 );
 for (const [question, answer, keywords] of knowledge) {
-  insertKnowledge.run(businessId, question, answer, JSON.stringify(keywords.split(', ')), slot(-8, 10), slot(-8, 10));
+  await insertKnowledge.run(businessId, question, answer, JSON.stringify(keywords.split(', ')), slot(-8, 10), slot(-8, 10));
 }
 
 // Keyword flows: deterministic auto-replies with tappable options.
@@ -354,11 +354,11 @@ const flows = [
     steps: [{ body: 'We offer gift cards in any amount. Reply with the recipient name and amount to arrange one.' }],
   },
 ];
-const insertFlow = db.prepare(
+const insertFlow = await db.prepare(
   'insert into bot_flows(business_id,name,keywords,steps,active,created_at,updated_at) values(?,?,?,?,1,?,?)',
 );
 for (const flow of flows) {
-  insertFlow.run(businessId, flow.name, JSON.stringify(flow.keywords), JSON.stringify(flow.steps), slot(-8, 10), slot(-8, 10));
+  await insertFlow.run(businessId, flow.name, JSON.stringify(flow.keywords), JSON.stringify(flow.steps), slot(-8, 10), slot(-8, 10));
 }
 
 console.log(`Demo business created (id=${businessId}, phone_number_id=demo)`);
