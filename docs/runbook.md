@@ -8,7 +8,7 @@ run from the repository root on the server unless stated otherwise.
 | What | Command |
 |---|---|
 | Deploy / upgrade | `git pull && docker compose up -d --build` |
-| Status | `docker compose ps` (both services have healthchecks) |
+| Status | `docker compose ps` (all services have healthchecks) |
 | Logs | `docker compose logs -f --tail=200 app dashboard` |
 | Health | `curl -fsS http://127.0.0.1:3000/healthz` |
 | Smoke test | `npm run smoke` or `SMOKE_URL=https://DOMAIN npm run smoke` |
@@ -21,8 +21,12 @@ run from the repository root on the server unless stated otherwise.
 ## 1. Deploy and upgrade
 
 1. `git pull` (CI must be green on the commit).
-2. `docker compose up -d --build` — the API container runs schema migrations on start;
-   migrations are additive (`addColumn`, `create index if not exists`).
+2. `docker compose up -d --build` ? the bundled `postgres:18` service creates
+the schema from `db/postgres/schema.sql` on first boot (the file is mounted into
+`/docker-entrypoint-initdb.d/`); on server start the PostgreSQL path also runs
+the legacy repairs (encrypt legacy tenant secrets, backfill public slugs,
+carry the old booking reminder flag). Migrations are additive
+(`addColumn`, `create index if not exists`).
 3. Watch `docker compose ps` until both services are `healthy`.
 4. `SMOKE_URL=https://DOMAIN npm run smoke` must pass (health, webhook handshake,
    auth, analytics, CSV exports, calendar feed, security headers).
@@ -48,9 +52,13 @@ the old image.
 
 ## 3. Backup and restore drill
 
-Backups are produced by `npm run backup` (`src/backup.js`): `VACUUM INTO` a snapshot,
-re-open it, run `pragma integrity_check`, count core tables, prune to `BACKUP_KEEP`,
-and optionally copy off-site with `BACKUP_UPLOAD_CMD` (for example
+Backups are produced by `npm run backup` (`src/backup.js`). Backend depends on
+`DATABASE_URL`: with PostgreSQL set, the script runs `pg_dump --format=custom`,
+checks the archive with `pg_restore --list` (the core tables must be listed), then
+restores into a throwaway database and row-counts the core tables; without it, the
+script runs `VACUUM INTO` a snapshot, re-opens it read-only and runs
+`pragma integrity_check`. In both cases `BACKUP_KEEP` prunes old files and
+`BACKUP_UPLOAD_CMD` can copy each verified file off-site (for example
 `rclone copy {file} remote:wa-bot-backups/`).
 
 Schedule it daily (host cron):
@@ -62,15 +70,24 @@ Schedule it daily (host cron):
 A backup only counts if a restore has been tested. Quarterly (and after any schema
 change):
 
-1. Copy the latest snapshot from object storage to a scratch host.
-2. Start a throwaway stack against it:
-   `DB_PATH=/tmp/restore.db ADMIN_KEY=... VERIFY_TOKEN=... DASHBOARD_SECRET=... PORT=3999 npm start`
-   (Windows: `$env:DB_PATH='C:\\temp\\restore.db'; npm start`).
-3. `SMOKE_URL=http://127.0.0.1:3999 npm run smoke` must pass and `/analytics` must show
-   sensible numbers.
+1. Copy the latest snapshot from object storage to a scratch host: the `.dump`
+   file (PostgreSQL) or the `.db` file (SQLite).
+2. Restore it into a throwaway database on the scratch host and start a
+   throwaway stack against it:
+   - PostgreSQL: `pg_restore --no-owner --no-privileges --dbname=<scratch>
+     wa-bot-<stamp>.dump`, then run the app with
+     `DATABASE_URL=postgres://wa_bot:<pw>@<host>:5432/<scratch>` (the dump
+     already contains the schema).
+   - SQLite: `DB_PATH=/tmp/restore.db ADMIN_KEY=... VERIFY_TOKEN=...
+     DASHBOARD_SECRET=... PORT=3999 npm start`
+     (Windows: `$env:DB_PATH='C:\\temp\\restore.db'; npm start`).
+3. `SMOKE_URL=http://127.0.0.1:3999 npm run smoke` must pass and `/analytics`
+   must show sensible numbers.
 4. Record the date, snapshot name and result in the ops log.
 
-**Restoring into production:**
+**Restoring into production (SQLite/dev deployment only):** this procedure is for the
+SQLite backend; for the PostgreSQL deployment use the backup script's restore drill or
+`pg_restore --no-owner --no-privileges --dbname=<scratch> wa-bot-<stamp>.dump`.
 
 ```bash
 docker compose stop app
@@ -169,3 +186,4 @@ npm run smoke
 Sign in at `http://localhost:3100/login`. There are no users after `npm run seed`; create
 one with `npm run owner -- --email owner@example.com --password "local password" --business 1`
 (or sign up at `/signup`, which also creates a business).
+

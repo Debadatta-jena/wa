@@ -9,13 +9,21 @@ RUN apt-get update \
  && npm cache clean --force
 
 FROM node:24-bookworm-slim AS runtime
+# PostgreSQL client tools for verified backups and restore drills. Keep the
+# major version >= the PostgreSQL server major (compose runs postgres:18).
 ENV NODE_ENV=production \
     PORT=3000 \
     DB_PATH=/data/data.db \
-    BACKUP_DIR=/data/backups
+    BACKUP_DIR=/data/backups \
+    PG_BIN=/usr/lib/postgresql/18/bin
 WORKDIR /app
 RUN apt-get update \
- && apt-get install -y --no-install-recommends curl \
+ && apt-get install -y --no-install-recommends curl ca-certificates gnupg \
+ && install -d /usr/share/postgresql-common/pgdg \
+ && curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
+ && echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt bookworm-pgdg main" > /etc/apt/sources.list.d/pgdg.list \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends postgresql-client-18 \
  && rm -rf /var/lib/apt/lists/* \
  && mkdir -p /data /data/backups \
  && chown -R node:node /data
@@ -24,8 +32,10 @@ COPY --from=deps /app/node_modules ./node_modules
 COPY package.json ./
 COPY src ./src
 # Operator scripts run inside the container per the runbook (owner, reset-2fa,
-# preflight, reencrypt-secrets).
+# preflight, reencrypt-secrets), and `npm run db:postgres` needs the PostgreSQL
+# schema in db/postgres.
 COPY scripts ./scripts
+COPY db ./db
 
 USER node
 EXPOSE 3000

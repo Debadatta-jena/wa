@@ -5,25 +5,25 @@ process.env.LOG_LEVEL = 'silent';
 
 const { test, before } = await import('node:test');
 const assert = (await import('node:assert/strict')).default;
-const db = (await import('../src/db.js')).default;
+const db = (await import('../src/db-async.js')).default;
 const { runTrialEmails, resetTrialEmails } = await import('../src/lifecycle.js');
 
 const DAY = 24 * 3600 * 1000;
 const NOW = 1_800_000_000_000;
 
-function addBusiness(name, { plan = 'trial', status = null, trialEndsAt, ownerEmail = 'owner@example.com' }) {
-  const created = db
-    .prepare('insert into businesses(name, phone_number_id, created_at, plan, subscription_status, trial_ends_at) values(?,?,?,?,?,?)')
+async function addBusiness(name, { plan = 'trial', status = null, trialEndsAt, ownerEmail = 'owner@example.com' }) {
+  const created = await db
+    .prepare('insert into businesses(name, phone_number_id, created_at, plan, subscription_status, trial_ends_at) values(?,?,?,?,?,?) returning id')
     .run(name, `phone_${name}`, NOW - 10 * DAY, plan, status, trialEndsAt);
   const businessId = Number(created.lastInsertRowid);
-  let user = db.prepare('select id from users where email=?').get(ownerEmail);
+  let user = await db.prepare('select id from users where email=?').get(ownerEmail);
   if (!user) {
-    const inserted = db
-      .prepare('insert into users(email, password_hash, created_at) values(?,?,?)')
+    const inserted = await db
+      .prepare('insert into users(email, password_hash, created_at) values(?,?,?) returning id')
       .run(ownerEmail, 'not-a-real-hash', NOW - 10 * DAY);
     user = { id: Number(inserted.lastInsertRowid) };
   }
-  db.prepare('insert into memberships(user_id, business_id, role, created_at) values(?,?,?,?)').run(
+  await db.prepare('insert into memberships(user_id, business_id, role, created_at) values(?,?,?,?)').run(
     user.id,
     businessId,
     'owner',
@@ -41,17 +41,17 @@ function collector() {
   return { sent, mailer };
 }
 
-before(() => {
+before(async () => {
   // 2 days left -> 3-day reminder
-  addBusiness('ThreeDay', { trialEndsAt: NOW + 2 * DAY });
+  await addBusiness('ThreeDay', { trialEndsAt: NOW + 2 * DAY });
   // 12 hours left -> 1-day reminder
-  addBusiness('OneDay', { trialEndsAt: NOW + 12 * 3600 * 1000 });
+  await addBusiness('OneDay', { trialEndsAt: NOW + 12 * 3600 * 1000 });
   // already ended
-  addBusiness('Ended', { trialEndsAt: NOW - DAY });
+  await addBusiness('Ended', { trialEndsAt: NOW - DAY });
   // paying customer - never gets trial mail
-  addBusiness('Paying', { plan: 'pro', status: 'active', trialEndsAt: NOW - 2 * DAY });
+  await addBusiness('Paying', { plan: 'pro', status: 'active', trialEndsAt: NOW - 2 * DAY });
   // owner account without an email is impossible; a business with no members is skipped
-  db.prepare('insert into businesses(name, phone_number_id, created_at, plan, trial_ends_at) values(?,?,?,?,?)').run(
+  await db.prepare('insert into businesses(name, phone_number_id, created_at, plan, trial_ends_at) values(?,?,?,?,?)').run(
     'NoOwner',
     'phone_no_owner',
     NOW - 10 * DAY,
@@ -89,7 +89,7 @@ test('skips silently when mail is not configured', async () => {
 });
 
 test('a provider failure is reported and retried on the next run', async () => {
-  const businessId = addBusiness('Retry', { trialEndsAt: NOW + 2 * DAY, ownerEmail: 'retry@example.com' });
+  const businessId = await addBusiness('Retry', { trialEndsAt: NOW + 2 * DAY, ownerEmail: 'retry@example.com' });
   let attempts = 0;
   const flaky = async () => {
     attempts += 1;
@@ -98,7 +98,7 @@ test('a provider failure is reported and retried on the next run', async () => {
   const first = await runTrialEmails({ now: NOW, mailer: flaky });
   assert.equal(first.failed, 1);
   assert.equal(
-    db.prepare('select 1 from lifecycle_emails where business_id=?').get(businessId),
+    await db.prepare('select 1 from lifecycle_emails where business_id=?').get(businessId),
     undefined,
   );
   const second = await runTrialEmails({ now: NOW, mailer: flaky });
@@ -106,11 +106,11 @@ test('a provider failure is reported and retried on the next run', async () => {
 });
 
 test('resetTrialEmails forgets the reminders so a new trial can send them again', async () => {
-  const business = db.prepare("select business_id from lifecycle_emails where kind='trial_3d' limit 1").get();
+  const business = await db.prepare("select business_id from lifecycle_emails where kind='trial_3d' limit 1").get();
   assert.ok(business);
   assert.ok((await resetTrialEmails(db, business.business_id)) >= 1);
   assert.equal(
-    db.prepare('select count(*) as n from lifecycle_emails where business_id=?').get(business.business_id).n,
+    (await db.prepare('select count(*) as n from lifecycle_emails where business_id=?').get(business.business_id)).n,
     0,
   );
 });

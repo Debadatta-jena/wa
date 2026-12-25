@@ -67,6 +67,18 @@ export default async function SignupPage({ searchParams }: PageProps) {
             Plans & pricing
           </Link>
         </p>
+
+        <p className="text-center text-xs text-muted-foreground">
+          By creating an account you agree to our{" "}
+          <Link href="/terms" className="underline underline-offset-2">
+            Terms of Service
+          </Link>{" "}
+          and{" "}
+          <Link href="/privacy" className="underline underline-offset-2">
+            Privacy Policy
+          </Link>
+          .
+        </p>
       </div>
     </main>
   );

@@ -1,8 +1,5 @@
 import * as chrono from 'chrono-node';
-import db from './db.js';
-// The booking transactions run on the async data layer; the rest of this file
-// is ported module by module.
-import adb from './db-async.js';
+import db from './db-async.js';
 import { chat, classify } from './llm.js';
 import { dateKey, formatInZone, zonedReferenceDate } from './time.js';
 import { notifyWaitlist } from './waitlist.js';
@@ -33,10 +30,10 @@ const fmt = (b, ts) =>
 /** Short label for interactive buttons/lists (WhatsApp caps titles at 20-24 chars). */
 const shortFmt = (b, ts) => formatInZone(tzOf(b), ts, { weekday: 'short', hour: '2-digit', minute: '2-digit' });
 
-function log(b, c, role, body) {
+async function log(b, c, role, body) {
   try {
-    const result = db
-      .prepare('insert into messages(business_id,customer,role,body,ts,author) values(?,?,?,?,?,?)')
+    const result = await db
+      .prepare('insert into messages(business_id,customer,role,body,ts,author) values(?,?,?,?,?,?) returning id')
       .run(b.id, c, role, body, Date.now(), role === 'assistant' ? 'bot' : null);
     return Number(result.lastInsertRowid);
   } catch (err) {
@@ -74,11 +71,11 @@ export function svcs(b) {
 }
 
 // ---------- session ----------
-export function getS(b, c) {
-  const row = db.prepare('select state,updated from sessions where business_id=? and customer=?').get(b.id, c);
+export async function getS(b, c) {
+  const row = await db.prepare('select state,updated from sessions where business_id=? and customer=?').get(b.id, c);
   if (!row) return {};
   if (Date.now() - row.updated >= SESSION_TTL) {
-    db.prepare('delete from sessions where business_id=? and customer=?').run(b.id, c);
+    await db.prepare('delete from sessions where business_id=? and customer=?').run(b.id, c);
     return {};
   }
   try {
@@ -89,10 +86,12 @@ export function getS(b, c) {
   }
 }
 
-export function setS(b, c, state) {
-  db.prepare(
-    'insert into sessions values(?,?,?,?) on conflict(business_id,customer) do update set state=excluded.state, updated=excluded.updated',
-  ).run(b.id, c, JSON.stringify(state), Date.now());
+export async function setS(b, c, state) {
+  await db
+    .prepare(
+      'insert into sessions(business_id,customer,state,updated) values(?,?,?,?) on conflict(business_id,customer) do update set state=excluded.state, updated=excluded.updated',
+    )
+    .run(b.id, c, JSON.stringify(state), Date.now());
 }
 
 // ---------- scheduling (thin, backwards-compatible wrappers) ----------
@@ -148,15 +147,15 @@ export async function detect(b, text) {
 // ---------- booking ----------
 /** Insert a booking only if the slot is still free (immediate transaction = write lock). */
 async function claimSlot(b, customer, service, start, end, resourceId) {
-  const tx = adb.transaction(async () => {
-    await adb.lock(b.id);
+  const tx = db.transaction(async () => {
+    await db.lock(b.id);
     let rid = resourceId;
     if (!(await isSlotOpen(b, service, start, end, { resourceId: rid }))) {
       const retry = await findSlot(b, service, start, end);
       if (!retry.ok) return false;
       rid = retry.resourceId;
     }
-    await adb.prepare(
+    await db.prepare(
       `insert into bookings(business_id,customer,service,start_ts,end_ts,resource_id,buffer_minutes,price_cents,reference,source,status)
        values(?,?,?,?,?,?,?,?,?,'whatsapp','confirmed')`,
     ).run(
@@ -183,9 +182,9 @@ async function claimSlot(b, customer, service, start, end, resourceId) {
 
 /** Move an existing booking, ignoring its own old slot when checking conflicts. */
 async function moveSlot(b, id, service, start, end, resourceId) {
-  const tx = adb.transaction(async () => {
-    await adb.lock(b.id);
-    const row = await adb
+  const tx = db.transaction(async () => {
+    await db.lock(b.id);
+    const row = await db
       .prepare("select start_ts,end_ts from bookings where id=? and business_id=? and status='confirmed'")
       .get(id, b.id);
     if (!row) return 'missing';
@@ -197,7 +196,7 @@ async function moveSlot(b, id, service, start, end, resourceId) {
       rid = retry.resourceId;
     }
 
-    await adb.prepare(
+    await db.prepare(
       `update bookings
        set start_ts=?, end_ts=?, service=?, resource_id=?, buffer_minutes=?, price_cents=?,
            reminded=0, reminded_at=null, remind_attempts=0, reminder_queued_at=null
@@ -221,12 +220,12 @@ async function moveSlot(b, id, service, start, end, resourceId) {
   }
 }
 
-function addToWaitlist(b, c, service) {
-  const existing = db
+async function addToWaitlist(b, c, service) {
+  const existing = await db
     .prepare("select 1 from waitlist where business_id=? and customer=? and service=? and status='waiting'")
     .get(b.id, c, service);
   if (!existing) {
-    db.prepare('insert into waitlist(business_id,customer,service,status,created_at) values(?,?,?,?,?)').run(
+    await db.prepare('insert into waitlist(business_id,customer,service,status,created_at) values(?,?,?,?,?)').run(
       b.id,
       c,
       service,
@@ -258,7 +257,7 @@ function interpretDate(b, text) {
 export async function book(b, c, t, state = {}, ctx = {}) {
   const services = svcs(b);
   if (!services.length) {
-    setS(b, c, {});
+    await setS(b, c, {});
     return "This business hasn't set up any bookable services yet. A team member will get back to you shortly.";
   }
 
@@ -296,18 +295,18 @@ export async function book(b, c, t, state = {}, ctx = {}) {
   Object.assign(p, interpretDate(b, t));
 
   if (!p.service) {
-    setS(b, c, { pending: p });
+    await setS(b, c, { pending: p });
     ctx.quickReplies = services
       .slice(0, 10)
       .map((x) => ({ id: `svc:${x.name}`, title: x.name, description: `${x.minutes} min` }));
     return `Sure! Which service would you like?\n${services.map((x) => `• ${x.name} (${x.minutes} min)`).join('\n')}`;
   }
   if (!p.day) {
-    setS(b, c, { pending: p });
+    await setS(b, c, { pending: p });
     return `Great, ${p.service.name}. Which day works for you?`;
   }
   if (p.minutes == null) {
-    setS(b, c, { pending: p });
+    await setS(b, c, { pending: p });
     return 'And what time? (e.g. 3pm)';
   }
 
@@ -317,9 +316,9 @@ export async function book(b, c, t, state = {}, ctx = {}) {
 
   if (
     excludeId &&
-    !db.prepare("select 1 from bookings where id=? and business_id=? and status='confirmed'").get(excludeId, b.id)
+    !(await db.prepare("select 1 from bookings where id=? and business_id=? and status='confirmed'").get(excludeId, b.id))
   ) {
-    setS(b, c, {});
+    await setS(b, c, {});
     return 'That booking no longer exists. Would you like to book a new time?';
   }
 
@@ -331,13 +330,13 @@ export async function book(b, c, t, state = {}, ctx = {}) {
     : false;
 
   if (result === 'missing') {
-    setS(b, c, {});
+    await setS(b, c, {});
     return 'That booking no longer exists. Would you like to book a new time?';
   }
 
   if (!result) {
     const alt = await nextSlotWindows(b, p.service, { count: 3, excludeId });
-    setS(b, c, { pending: p }); // keep day/time so "what about 4pm?" just works
+    await setS(b, c, { pending: p }); // keep day/time so "what about 4pm?" just works
     if (alt.length) {
       ctx.quickReplies = alt.map(({ ts }) => ({
         id: `time:${ts}`,
@@ -348,11 +347,11 @@ export async function book(b, c, t, state = {}, ctx = {}) {
         .map(({ ts }) => `• ${fmt(b, ts)}`)
         .join('\n')}\nReply with the day and time you prefer.`;
     }
-    addToWaitlist(b, c, p.service.name);
+    await addToWaitlist(b, c, p.service.name);
     return `Sorry, ${fmt(b, start)} isn't available and there are no openings in the next 7 days. I've added you to the waitlist - a team member will contact you if a slot frees up.`;
   }
 
-  setS(b, c, {});
+  await setS(b, c, {});
   return excludeId
     ? `✅ Moved! Your ${p.service.name} is now ${fmt(b, start)} at ${b.name}.`
     : `✅ Booked! ${p.service.name} on ${fmt(b, start)} at ${b.name}. Reply "cancel" to cancel it.`;
@@ -360,21 +359,21 @@ export async function book(b, c, t, state = {}, ctx = {}) {
 
 // ---------- other intents ----------
 export async function cancel(b, c) {
-  const row = db
+  const row = await db
     .prepare(
       "select * from bookings where business_id=? and customer=? and status='confirmed' and start_ts>? order by start_ts limit 1",
     )
     .get(b.id, c, Date.now());
-  setS(b, c, {});
+  await setS(b, c, {});
   if (!row) return "You don't have any upcoming bookings.";
-  db.prepare("update bookings set status='cancelled' where id=?").run(row.id);
+  await db.prepare("update bookings set status='cancelled' where id=?").run(row.id);
   // The freed slot is offered to waiting customers (consent + 24h window checked).
   await notifyWaitlist(b, { service: row.service, freedTs: row.start_ts, excludePhone: c });
   return `Cancelled your ${row.service} on ${fmt(b, row.start_ts)}. Want to book another time?`;
 }
 
-export function list(b, c) {
-  const rows = db
+export async function list(b, c) {
+  const rows = await db
     .prepare(
       "select * from bookings where business_id=? and customer=? and status='confirmed' and start_ts>? order by start_ts",
     )
@@ -384,14 +383,14 @@ export function list(b, c) {
     : "You don't have any upcoming bookings. Want to book one?";
 }
 
-export function reschedule(b, c) {
-  const row = db
+export async function reschedule(b, c) {
+  const row = await db
     .prepare(
       "select * from bookings where business_id=? and customer=? and status='confirmed' and start_ts>? order by start_ts limit 1",
     )
     .get(b.id, c, Date.now());
   if (!row) {
-    setS(b, c, {});
+    await setS(b, c, {});
     return "You don't have an upcoming booking to move. Would you like to book one?";
   }
   const service =
@@ -402,7 +401,7 @@ export function reschedule(b, c) {
       resource_ids: [],
       aliases: [],
     };
-  setS(b, c, { pending: { service, rescheduleId: row.id } });
+  await setS(b, c, { pending: { service, rescheduleId: row.id } });
   return `Sure — moving your ${row.service} (currently ${fmt(b, row.start_ts)}). Which day and time would you prefer?`;
 }
 
@@ -433,13 +432,13 @@ export async function answer(b, c, t, ctx = {}) {
   const kb = await retrieveKnowledge(b.id, t);
   if (kb.best && kb.confidence >= confidenceThreshold()) return kb.best.answer;
 
-  const history = db
+  const history = (await db
     .prepare('select role,body from messages where business_id=? and customer=? order by id desc limit 6')
-    .all(b.id, c)
+    .all(b.id, c))
     .reverse()
     .map((m) => ({ role: m.role, content: m.body }));
 
-  const hours = db
+  const hours = await db
     .prepare('select weekday,opens,closes from hours where business_id=? and resource_id is null order by weekday,opens')
     .all(b.id);
   const hoursText = hours.length
@@ -492,7 +491,7 @@ async function route(intent, b, c, t, state, ctx) {
 async function continuePending(b, c, t, state, ctx) {
   // "stop" is intentionally NOT here: it is a WhatsApp opt-out keyword, handled upstream.
   if (/^(reset|never ?mind|forget it|abort|exit|cancel)$/i.test(t)) {
-    setS(b, c, {});
+    await setS(b, c, {});
     return state.pending?.rescheduleId
       ? "No problem — I've stopped that change. Your existing booking is unchanged."
       : "No problem, I've stopped that request. How else can I help?";
@@ -511,11 +510,11 @@ async function continuePending(b, c, t, state, ctx) {
  */
 export async function handle(b, c, text, ctx = {}) {
   const t = String(text ?? '').trim();
-  const state = getS(b, c);
+  const state = await getS(b, c);
 
   if (!t) return 'Sorry, I did not catch that. Could you type your message again?';
 
-  log(b, c, 'user', t);
+  await log(b, c, 'user', t);
   let reply;
   try {
     reply = state.pending
@@ -525,6 +524,6 @@ export async function handle(b, c, text, ctx = {}) {
     console.error('handle failed:', err);
     reply = 'Sorry, something went wrong on our side. A team member will get back to you shortly.';
   }
-  ctx.replyMessageId = log(b, c, 'assistant', reply);
+  ctx.replyMessageId = await log(b, c, 'assistant', reply);
   return reply;
 }

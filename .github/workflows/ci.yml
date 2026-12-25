@@ -11,24 +11,60 @@ concurrency:
 
 jobs:
   api:
-    name: API tests
+    name: API tests (SQLite + PostgreSQL)
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: wa_bot
+          POSTGRES_PASSWORD: ci_password_0123456789
+          POSTGRES_DB: wa_bot
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U wa_bot -d wa_bot"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
           cache: npm
       - run: npm ci
-      - run: npm test
-      - name: Backup + restore drill
+      - name: API tests (SQLite, default dev/test backend)
+        run: npm test
+      - name: Install PostgreSQL 18 client tools
+        # pg_dump/pg_restore must be at least the server's major version; the
+        # runner's preinstalled client lags postgres:18.
+        run: |
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client-18
+      - name: API tests (PostgreSQL, throwaway schema per test file)
+        env:
+          TEST_DATABASE_URL: postgres://wa_bot:ci_password_0123456789@127.0.0.1:5432/wa_bot
+        run: npm run test:postgres
+      - name: Backup + restore drill (SQLite)
         # No .env in CI: db.js creates the schema at DB_PATH (data.db) and the
-        # snapshot goes to backups/, both gitignored. The script verifies the
-        # snapshot by re-opening it and running integrity_check.
+        # snapshot goes to backups/, both gitignored. The script re-opens the
+        # snapshot and runs integrity_check.
         run: node src/backup.js
+      - name: Backup + restore drill (PostgreSQL)
+        # pg_dump custom archive -> pg_restore --list check -> restore into a
+        # throwaway database and row-count the core tables, then drop it.
+        env:
+          DATABASE_URL: postgres://wa_bot:ci_password_0123456789@127.0.0.1:5432/wa_bot
+          PG_BIN: /usr/lib/postgresql/18/bin
+        run: |
+          /usr/lib/postgresql/18/bin/psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/postgres/schema.sql
+          node src/backup.js
       - name: Dependency audit (block on critical)
-        # API dependencies are clean; the dashboard has a known build-time
-        # the dashboard now runs Next 16 with zero advisories.
+        # API dependencies are clean; the dashboard has zero advisories.
         run: npm audit --audit-level=critical
 
   dashboard:
@@ -45,7 +81,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
           cache: npm
           cache-dependency-path: dashboard/package-lock.json
       - run: npm ci

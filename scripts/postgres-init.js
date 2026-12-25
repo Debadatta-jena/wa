@@ -14,6 +14,7 @@ import Database from 'better-sqlite3';
 import pg from 'pg';
 
 import { DATABASE_URL } from '../src/pg.js';
+import { normalizeLegacyData } from '../src/legacy-migrations.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const sqlitePath = process.env.DB_PATH || 'data.db';
@@ -97,6 +98,10 @@ try {
     await client.query('rollback');
     throw error;
   }
+
+  // Apply the legacy repairs SQLite normally does on boot (encrypt plaintext
+  // tenant secrets, carry the old reminder flag, backfill slugs/timestamps).
+  await normalizeLegacyData(client, { warn: (message) => console.warn(message) });
 
   console.log(`done: schema applied, ${copied} rows now in PostgreSQL (${DATABASE_URL.replace(/:[^:@/]+@/, ':***@')})`);
 } finally {

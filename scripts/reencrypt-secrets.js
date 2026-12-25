@@ -8,7 +8,7 @@
 // The target key is DATA_ENCRYPTION_KEY from the environment (.env). Values that
 // cannot be decrypted abort the run before anything is written - never guess.
 // Output reports counts only, never secret values.
-import db from '../src/db.js';
+import db from '../src/db-async.js';
 import { decryptSecret, encryptSecret, isEncrypted, isValidEncryptionKey } from '../src/secrets.js';
 
 function arg(name) {
@@ -60,7 +60,9 @@ const targets = [
 const plan = [];
 const problems = [];
 for (const { table, column } of targets) {
-  const rows = db.prepare(`select id, ${column} as value from ${table} where ${column} is not null and ${column} <> ''`).all();
+  const rows = await db
+    .prepare(`select id, ${column} as value from ${table} where ${column} is not null and ${column} <> ''`)
+    .all();
   for (const row of rows) {
     if (!isEncrypted(row.value)) continue; // legacy plaintext is handled by db.js on boot
     const plain = decryptSecret(row.value, oldEnv);
@@ -85,11 +87,13 @@ if (!plan.length) {
 }
 
 // --- pass 2: write the re-encrypted values in one transaction --------------
-db.transaction(() => {
+const tx = db.transaction(async () => {
   for (const item of plan) {
-    db.prepare(`update ${item.table} set ${item.column}=? where id=?`).run(item.value, item.id);
+    await db.prepare(`update ${item.table} set ${item.column}=? where id=?`).run(item.value, item.id);
   }
-})();
+});
+await tx();
+await db.close?.();
 
 const counts = {};
 for (const item of plan) {

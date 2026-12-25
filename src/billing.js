@@ -76,12 +76,14 @@ export function limitsFor(business) {
 }
 
 /** Number of campaigns created in the current UTC calendar month. */
-export function broadcastsThisMonth(db, businessId, now = Date.now()) {
+export async function broadcastsThisMonth(db, businessId, now = Date.now()) {
   const date = new Date(now);
   const monthStart = Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1);
-  return db
-    .prepare('select count(*) as c from broadcasts where business_id=? and created_at>=?')
-    .get(businessId, monthStart).c;
+  return (
+    await db
+      .prepare('select count(*) as c from broadcasts where business_id=? and created_at>=?')
+      .get(businessId, monthStart)
+  ).c;
 }
 
 /**
@@ -142,12 +144,12 @@ const BILLING_EVENT_TYPES = new Set([
  * webhook cannot double count an invoice. Amounts come from Stripe itself; we
  * never invent prices.
  */
-function recordBillingEvent(db, event, businessId) {
+async function recordBillingEvent(db, event, businessId) {
   const type = String(event?.type ?? '');
   if (!BILLING_EVENT_TYPES.has(type)) return;
   const object = event?.data?.object ?? {};
   const amount = Number(object.amount_paid ?? object.amount_due ?? object.amount_total);
-  db.prepare(
+  await db.prepare(
     `insert into billing_events(business_id,stripe_event_id,type,object_id,amount_cents,currency,status,created_at)
      values(?,?,?,?,?,?,?,?) on conflict do nothing`,
   ).run(
@@ -166,7 +168,7 @@ function recordBillingEvent(db, event, businessId) {
  * Apply a Stripe event to the database. Unknown events are ignored (Stripe
  * retries on non-2xx, so only signature failures should ever 4xx).
  */
-export function applyStripeEvent(db, event) {
+export async function applyStripeEvent(db, event) {
   const type = String(event?.type ?? '');
   const object = event?.data?.object ?? {};
 
@@ -176,12 +178,14 @@ export function applyStripeEvent(db, event) {
   const byCustomer = (customer) =>
     customer ? db.prepare('select id from businesses where stripe_customer_id=?').get(String(customer)) : null;
 
-  const update = (id, fields) => {
+  const update = async (id, fields) => {
     const keys = Object.keys(fields).filter((key) => fields[key] !== undefined);
     if (!id || !keys.length) return 0;
-    return db
-      .prepare(`update businesses set ${keys.map((k) => `${k}=?`).join(', ')} where id=?`)
-      .run(...keys.map((k) => fields[k]), id).changes;
+    return (
+      await db
+        .prepare(`update businesses set ${keys.map((k) => `${k}=?`).join(', ')} where id=?`)
+        .run(...keys.map((k) => fields[k]), id)
+    ).changes;
   };
 
   let id = null;
@@ -189,7 +193,10 @@ export function applyStripeEvent(db, event) {
 
   switch (type) {
     case 'checkout.session.completed': {
-      id = byBusiness(object.metadata?.business_id)?.id ?? byCustomer(object.customer)?.id ?? null;
+      id =
+        (await byBusiness(object.metadata?.business_id))?.id ??
+        (await byCustomer(object.customer))?.id ??
+        null;
       // Never grant a plan we cannot prove was purchased: without metadata the
       // existing plan is kept (the subscription events carry the real state).
       const purchased = PLANS.includes(object.metadata?.plan) ? object.metadata.plan : null;
@@ -203,7 +210,11 @@ export function applyStripeEvent(db, event) {
     }
     case 'customer.subscription.created':
     case 'customer.subscription.updated': {
-      id = bySubscription(object.id)?.id ?? byCustomer(object.customer)?.id ?? byBusiness(object.metadata?.business_id)?.id ?? null;
+      id =
+        (await bySubscription(object.id))?.id ??
+        (await byCustomer(object.customer))?.id ??
+        (await byBusiness(object.metadata?.business_id))?.id ??
+        null;
       const status = SUBSCRIPTION_STATUSES.includes(object.status) ? object.status : 'active';
       // Never force a plan here: a Starter customer would silently become Pro.
       // Prefer the plan chosen at checkout (subscription metadata); when it is
@@ -219,17 +230,17 @@ export function applyStripeEvent(db, event) {
       break;
     }
     case 'customer.subscription.deleted': {
-      id = bySubscription(object.id)?.id ?? byCustomer(object.customer)?.id ?? null;
+      id = (await bySubscription(object.id))?.id ?? (await byCustomer(object.customer))?.id ?? null;
       fields = { subscription_status: 'canceled', plan: 'free' };
       break;
     }
     case 'invoice.payment_failed': {
-      id = bySubscription(object.subscription)?.id ?? byCustomer(object.customer)?.id ?? null;
+      id = (await bySubscription(object.subscription))?.id ?? (await byCustomer(object.customer))?.id ?? null;
       fields = { subscription_status: 'past_due' };
       break;
     }
     case 'invoice.paid': {
-      id = bySubscription(object.subscription)?.id ?? byCustomer(object.customer)?.id ?? null;
+      id = (await bySubscription(object.subscription))?.id ?? (await byCustomer(object.customer))?.id ?? null;
       fields = { subscription_status: 'active' };
       break;
     }
@@ -237,16 +248,18 @@ export function applyStripeEvent(db, event) {
       return 0;
   }
 
-  const changes = update(id, fields);
+  const changes = await update(id, fields);
   // Track when the account first became past due: the grace window must not be
   // extended by every retried Stripe webhook, and it clears on recovery.
   if (id && fields.subscription_status === 'past_due') {
-    db.prepare(
-      "update businesses set past_due_since=? where id=? and subscription_status='past_due' and past_due_since is null",
-    ).run(Date.now(), id);
+    await db
+      .prepare(
+        "update businesses set past_due_since=? where id=? and subscription_status='past_due' and past_due_since is null",
+      )
+      .run(Date.now(), id);
   } else if (id && fields.subscription_status) {
-    db.prepare('update businesses set past_due_since=null where id=?').run(id);
+    await db.prepare('update businesses set past_due_since=null where id=?').run(id);
   }
-  recordBillingEvent(db, event, id);
+  await recordBillingEvent(db, event, id);
   return changes;
 }

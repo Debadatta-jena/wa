@@ -44,6 +44,20 @@ export function checkEnv(env = {}) {
     warnings.push('DATA_ENCRYPTION_KEY is not set - using the development fallback key (do not use in production)');
   }
 
+  // Production storage is PostgreSQL. SQLite stays the zero-config backend for
+  // local development and the default test run, but must not carry production
+  // data. db-async.js selects PostgreSQL whenever DATABASE_URL is set.
+  if (isProd) {
+    const url = String(env.DATABASE_URL ?? '').trim();
+    if (!url) {
+      errors.push(
+        'DATABASE_URL is required in production - set it to the PostgreSQL connection string (SQLite is for local development and tests only)',
+      );
+    } else if (!/^postgres(?:ql)?:\/\//i.test(url)) {
+      errors.push('DATABASE_URL must be a postgres:// or postgresql:// connection string');
+    }
+  }
+
   return { errors, warnings };
 }
 

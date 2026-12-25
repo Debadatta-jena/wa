@@ -35,8 +35,28 @@ test('production accepts strong secrets', () => {
     APP_SECRET: 'c'.repeat(32),
     WA_TOKEN: 'token',
     DATA_ENCRYPTION_KEY: 'd'.repeat(64),
+    DATABASE_URL: 'postgres://wa_bot:secret@db:5432/wa_bot',
   });
   assert.deepEqual(errors, []);
+});
+
+test('production requires a PostgreSQL DATABASE_URL', () => {
+  const base = {
+    NODE_ENV: 'production',
+    ADMIN_KEY: 'a'.repeat(32),
+    VERIFY_TOKEN: 'b'.repeat(32),
+    APP_SECRET: 'c'.repeat(32),
+    DATA_ENCRYPTION_KEY: 'd'.repeat(64),
+  };
+  const missing = checkEnv(base);
+  assert.ok(missing.errors.some((e) => e.includes('DATABASE_URL')));
+  const sqliteFile = checkEnv({ ...base, DATABASE_URL: 'file:./data.db' });
+  assert.ok(sqliteFile.errors.some((e) => e.includes('postgres://')));
+  const ok = checkEnv({ ...base, DATABASE_URL: 'postgresql://wa_bot:secret@db:5432/wa_bot' });
+  assert.deepEqual(ok.errors, []);
+  // SQLite (DATABASE_URL unset) stays the local development default.
+  const dev = checkEnv({ NODE_ENV: 'development' });
+  assert.deepEqual(dev.errors, []);
 });
 
 test('production requires a valid DATA_ENCRYPTION_KEY', () => {
@@ -45,6 +65,7 @@ test('production requires a valid DATA_ENCRYPTION_KEY', () => {
     ADMIN_KEY: 'a'.repeat(32),
     VERIFY_TOKEN: 'b'.repeat(32),
     APP_SECRET: 'c'.repeat(32),
+    DATABASE_URL: 'postgres://wa_bot:secret@db:5432/wa_bot',
   };
   const missing = checkEnv(base);
   assert.ok(missing.errors.some((e) => e.includes('DATA_ENCRYPTION_KEY')));

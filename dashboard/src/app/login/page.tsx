@@ -70,6 +70,20 @@ export default async function LoginPage({ searchParams }: PageProps) {
         <p className="text-center text-xs text-muted-foreground">
           Staff-only. The dashboard talks to your booking API server-side.
         </p>
+
+        <p className="text-center text-xs text-muted-foreground">
+          <Link href="/terms" className="underline underline-offset-2">
+            Terms
+          </Link>{" "}
+          ·{" "}
+          <Link href="/privacy" className="underline underline-offset-2">
+            Privacy
+          </Link>{" "}
+          ·{" "}
+          <Link href="/refund" className="underline underline-offset-2">
+            Refunds
+          </Link>
+        </p>
       </div>
     </main>
   );

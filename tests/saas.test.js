@@ -285,3 +285,37 @@ test('owners can export their data and close the business', async () => {
   assert.equal(deleted.status, 204);
   assert.equal((await api('GET', `/admin/businesses/${second.businessId}`, undefined, { token: second.token })).status, 404);
 });
+
+test('closing a business removes orphaned logins and their data, keeps users with other businesses', async () => {
+  // Give the Tenant One owner a second business so they keep an account.
+  const extra = await api(
+    'POST',
+    '/admin/businesses',
+    { name: 'Owner Second Salon', phone_number_id: 'owner-second-salon', services: [{ name: 'Haircut', minutes: 30 }] },
+    { token: owner.token },
+  );
+  assert.equal(extra.status, 201, extra.text);
+  const extraBusinessId = extra.json.id;
+
+  // A solo owner loses the login, session and user row with their only business.
+  const solo = await api('POST', '/auth/signup', { email: 'solo@example.com', password: 'solo-password-1', business_name: 'Solo Salon' });
+  assert.equal(solo.status, 201, solo.text);
+  const soloToken = solo.json.token;
+  const soloBusinessId = solo.json.businesses[0].id;
+  const closed = await api('DELETE', `/admin/businesses/${soloBusinessId}`, { confirm: 'Solo Salon' }, { token: soloToken });
+  assert.equal(closed.status, 204, closed.text);
+  assert.equal((await api('GET', '/auth/me', undefined, { token: soloToken })).status, 401);
+  assert.equal((await api('POST', '/auth/login', { email: 'solo@example.com', password: 'solo-password-1' })).status, 401);
+
+  // Deleting one of two businesses leaves the owner signed in to the other.
+  const removed = await api('DELETE', `/admin/businesses/${extraBusinessId}`, { confirm: 'Owner Second Salon' }, { token: owner.token });
+  assert.equal(removed.status, 204, removed.text);
+  const me = await api('GET', '/auth/me', undefined, { token: owner.token });
+  assert.equal(me.status, 200);
+  assert.deepEqual(me.json.businesses.map((b) => b.id), [owner.businessId]);
+
+  // Closing the last business also ends that account.
+  const last = await api('DELETE', `/admin/businesses/${owner.businessId}`, { confirm: 'Tenant One Salon' }, { token: owner.token });
+  assert.equal(last.status, 204, last.text);
+  assert.equal((await api('GET', '/auth/me', undefined, { token: owner.token })).status, 401);
+});

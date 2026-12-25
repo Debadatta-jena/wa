@@ -13,7 +13,7 @@ process.env.STRIPE_API_BASE = 'http://stripe.mock.test';
 const { test, before, after } = await import('node:test');
 const assert = (await import('node:assert/strict')).default;
 const { server } = await import('../src/server.js');
-const db = (await import('../src/db.js')).default;
+const db = (await import('../src/db-async.js')).default;
 const { broadcastsThisMonth, limitExceeded, limitsFor } = await import('../src/billing.js');
 const { importContacts } = await import('../src/contacts-import.js');
 const { metrics } = await import('../src/metrics.js');
@@ -73,7 +73,7 @@ before(async () => {
   owner.businessId = signup.json.businesses[0].id;
 });
 
-after(() => {
+after(async () => {
   globalThis.fetch = realFetch;
   return new Promise((resolve) => server.close(resolve));
 });
@@ -156,7 +156,7 @@ test('users can list their sessions and revoke individual or all other sessions'
   assert.equal((await api('GET', '/auth/sessions', undefined, { key: 'test-admin-key-0123456789' })).status, 403);
 });
 
-test('plan limits are defined per plan and checked with a ready-to-send payload', () => {
+test('plan limits are defined per plan and checked with a ready-to-send payload', async () => {
   const free = limitsFor({ plan: 'free' });
   const pro = limitsFor({ plan: 'pro' });
   assert.ok(pro.contacts > free.contacts);
@@ -181,18 +181,18 @@ test('contact imports stop creating rows at the plan limit and report skipped ro
 
 test('API enforces plan limits on contacts, staff and broadcasts', async () => {
   // Downgrade this business to the free plan for the test.
-  db.prepare("update businesses set plan='free' where id=?").run(owner.businessId);
+  await db.prepare("update businesses set plan='free' where id=?").run(owner.businessId);
   const free = limitsFor({ plan: 'free' });
 
   // Fill contacts to the free limit directly, then an import that only adds must be refused.
-  const existing = db.prepare('select count(*) as c from contacts where business_id=?').get(owner.businessId).c;
+  const existing = (await db.prepare('select count(*) as c from contacts where business_id=?').get(owner.businessId)).c;
   const insert = db.prepare('insert into contacts(business_id, phone, created_at) values(?,?,?)');
-  const fill = db.transaction(() => {
+  const fill = await db.transaction(async () => {
     for (let i = existing; i < free.contacts; i += 1) {
-      insert.run(owner.businessId, `9188${String(i).padStart(8, '0')}`, Date.now());
+      await insert.run(owner.businessId, `9188${String(i).padStart(8, '0')}`, Date.now());
     }
   });
-  fill();
+  await fill();
   const blockedImport = await api(
     'POST',
     `/admin/businesses/${owner.businessId}/contacts/import`,
@@ -214,6 +214,7 @@ test('API enforces plan limits on contacts, staff and broadcasts', async () => {
     return res.json;
   };
   const u2 = await makeUser('member2@example.com');
+  const dbgRow = await db.prepare('select id,email,name,password_hash from users where email=?').get('member2@example.com');
   const u3 = await makeUser('member3@example.com');
   const add2 = await api('POST', `/admin/businesses/${owner.businessId}/staff`, { email: 'member2@example.com', role: 'staff' }, { token: owner.token });
   assert.equal(add2.status, 201, add2.text);
@@ -225,19 +226,19 @@ test('API enforces plan limits on contacts, staff and broadcasts', async () => {
   assert.ok(u2 && u3);
 
   // Broadcasts: usage counts campaigns in the current UTC month.
-  assert.equal(broadcastsThisMonth(db, owner.businessId), 0);
-  db.prepare(
+  assert.equal(await broadcastsThisMonth(db, owner.businessId), 0);
+  await db.prepare(
     "insert into broadcasts(business_id, name, template_name, template_lang, status, created_at) values(?,?,?,?,?,?)",
   ).run(owner.businessId, `Old ${Date.now()}`, 'promo', 'en_US', 'completed', Date.now() - 40 * 24 * 3600 * 1000);
-  assert.equal(broadcastsThisMonth(db, owner.businessId), 0);
+  assert.equal(await broadcastsThisMonth(db, owner.businessId), 0);
   const now = Date.now();
   const insertBroadcast = db.prepare(
     "insert into broadcasts(business_id, name, template_name, template_lang, status, created_at) values(?,?,?,?,?,?)",
   );
   for (let i = 0; i < free.broadcasts_per_month; i += 1) {
-    insertBroadcast.run(owner.businessId, `Campaign ${i}`, 'promo', 'en_US', 'completed', now);
+    await insertBroadcast.run(owner.businessId, `Campaign ${i}`, 'promo', 'en_US', 'completed', now);
   }
-  assert.equal(broadcastsThisMonth(db, owner.businessId), free.broadcasts_per_month);
+  assert.equal(await broadcastsThisMonth(db, owner.businessId), free.broadcasts_per_month);
   const blockedBroadcast = await api(
     'POST',
     `/admin/businesses/${owner.businessId}/broadcasts`,
@@ -267,7 +268,7 @@ test('Stripe customer portal is owner-only, needs a customer and proxies to Stri
   );
   assert.equal(noCustomer.status, 400, noCustomer.text);
 
-  db.prepare('update businesses set stripe_customer_id=? where id=?').run('cus_harden_1', owner.businessId);
+  await db.prepare('update businesses set stripe_customer_id=? where id=?').run('cus_harden_1', owner.businessId);
   const billing = await api('GET', `/admin/businesses/${owner.businessId}/billing`, undefined, { token: owner.token });
   assert.equal(billing.json.portal_available, true);
 
@@ -306,7 +307,7 @@ test('Stripe customer portal is owner-only, needs a customer and proxies to Stri
   assert.equal(asStaff.status, 403);
 
   // Audit trail records the portal open without any Stripe secrets.
-  const audit = db
+  const audit = await db
     .prepare("select * from audit_log where business_id=? and action='billing_portal_opened' order by id desc limit 1")
     .get(owner.businessId);
   assert.ok(audit);

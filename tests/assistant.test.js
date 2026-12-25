@@ -10,7 +10,7 @@ process.env.OLLAMA_HOST = 'http://127.0.0.1:1';
 const { test, before, after } = await import('node:test');
 const assert = (await import('node:assert/strict')).default;
 const { server } = await import('../src/server.js');
-const { default: db } = await import('../src/db.js');
+const { default: db } = await import('../src/db-async.js');
 const bot = await import('../src/bot.js');
 const { retrieveKnowledge, tokenize, confidenceThreshold } = await import('../src/knowledge.js');
 
@@ -54,7 +54,7 @@ before(async () => {
   });
   assert.equal(created.status, 201, created.text);
   businessId = created.json.id;
-  db.prepare(
+  await db.prepare(
     'insert into hours(business_id,resource_id,weekday,opens,closes) values(?,null,1,540,1080)',
   ).run(businessId);
 });
@@ -64,7 +64,7 @@ after(async () => {
   await new Promise((resolve) => server.close(resolve));
 });
 
-test('tokenize and confidence scoring are deterministic', () => {
+test('tokenize and confidence scoring are deterministic', async () => {
   assert.deepEqual(tokenize('What are your opening hours?'), ['open', 'hour']);
   const threshold = confidenceThreshold({ RAG_CONFIDENCE_THRESHOLD: '0.7' });
   assert.equal(threshold, 0.7);
@@ -101,36 +101,36 @@ test('knowledge CRUD validates input', async () => {
 });
 
 test('a confident knowledge answer is returned by the bot without an LLM', async () => {
-  const business = db.prepare('select * from businesses where id=?').get(businessId);
-  db.prepare(
+  const business = await db.prepare('select * from businesses where id=?').get(businessId);
+  await db.prepare(
     "insert into conversation_state(business_id,customer,assigned_user_id,status,created_at,updated_at) values(?,?,?, 'open', ?, ?)",
   ).run(businessId, '919000000030', 7, Date.now(), Date.now());
 
   const reply = await bot.handle(business, '919000000030', 'what are your opening hours?');
   assert.equal(reply, 'Open Mon-Sat, 9 to 6.');
-  const state = db
+  const state = await db
     .prepare('select * from conversation_state where business_id=? and customer=?')
     .get(businessId, '919000000030');
   assert.equal(state.status, 'open', 'confident answer must not hand off');
   assert.equal(state.assigned_user_id, 7);
-  const notes = db.prepare('select * from conversation_notes where business_id=? and customer=?').all(businessId, '919000000030');
+  const notes = await db.prepare('select * from conversation_notes where business_id=? and customer=?').all(businessId, '919000000030');
   assert.equal(notes.length, 0);
 });
 
 test('a low-confidence question hands off to a human and keeps the assignee', async () => {
-  const business = db.prepare('select * from businesses where id=?').get(businessId);
+  const business = await db.prepare('select * from businesses where id=?').get(businessId);
   const reply = await bot.handle(business, '919000000030', 'do you sell unicorns?');
   assert.match(reply, /team member/i);
-  const state = db
+  const state = await db
     .prepare('select * from conversation_state where business_id=? and customer=?')
     .get(businessId, '919000000030');
   assert.equal(state.status, 'pending');
   assert.equal(state.assigned_user_id, 7, 'handoff must not drop the assignee');
-  const notes = db.prepare('select * from conversation_notes where business_id=? and customer=?').all(businessId, '919000000030');
+  const notes = await db.prepare('select * from conversation_notes where business_id=? and customer=?').all(businessId, '919000000030');
   assert.equal(notes.length, 1);
   assert.match(notes[0].body, /^Bot handoff: No confident answer/);
   // The handoff is internal: no customer-facing outbox row was created by bot.handle.
-  const outbox = db.prepare('select count(*) as c from outbox where business_id=?').get(businessId);
+  const outbox = await db.prepare('select count(*) as c from outbox where business_id=?').get(businessId);
   assert.equal(outbox.c, 0);
 });
 
@@ -160,7 +160,7 @@ test('keyword flows reply deterministically with buttons and can be disabled', a
   const flowId = created.json.id;
   assert.equal(created.json.active, true);
 
-  const business = db.prepare('select * from businesses where id=?').get(businessId);
+  const business = await db.prepare('select * from businesses where id=?').get(businessId);
   const ctx = {};
   const reply = await bot.handle(business, '919000000031', 'Can I see the menu please?', ctx);
   assert.match(reply, /Here is our service menu\./);

@@ -11,7 +11,7 @@ process.env.OLLAMA_HOST = 'http://127.0.0.1:1';
 const { test, before, after } = await import('node:test');
 const assert = (await import('node:assert/strict')).default;
 const { server } = await import('../src/server.js');
-const { default: db } = await import('../src/db.js');
+const { default: db } = await import('../src/db-async.js');
 const { config } = await import('../src/config.js');
 
 if (!server.listening) await new Promise((resolve) => server.once('listening', resolve));
@@ -72,7 +72,7 @@ const draft = {
   examples: ['Asha', '20%'],
 };
 
-test('template draft validation rejects malformed input', () => {
+test('template draft validation rejects malformed input', async () => {
   const cases = [
     [{ ...draft, name: 'Bad Name' }, /name/],
     [{ ...draft, category: 'SPAM' }, /category/],
@@ -142,7 +142,7 @@ test('production without Meta credentials fails loudly instead of simulating', a
   const { submitTemplate, syncTemplates } = await import('../src/templates.js');
   const created = await api('POST', `/admin/businesses/${businessId}/templates`, { ...draft, name: 'prod_check' });
   assert.equal(created.status, 201);
-  const business = db.prepare('select * from businesses where id=?').get(businessId);
+  const business = await db.prepare('select * from businesses where id=?').get(businessId);
   const submitted = await submitTemplate(business, created.json.id, { isProd: true });
   assert.equal(submitted.status, 503);
   assert.match(submitted.error, /required/);
@@ -154,7 +154,7 @@ test('production without Meta credentials fails loudly instead of simulating', a
 });
 
 test('submission, sync and webhook update status from Meta', async () => {
-  db.prepare('update businesses set wa_waba_id=?, wa_token=? where id=?').run('waba_123', 'meta-token', businessId);
+  await db.prepare('update businesses set wa_waba_id=?, wa_token=? where id=?').run('waba_123', 'meta-token', businessId);
   const created = await api('POST', `/admin/businesses/${businessId}/templates`, { ...draft, name: 'meta_flow' });
   assert.equal(created.status, 201);
 

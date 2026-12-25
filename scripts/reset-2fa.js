@@ -5,7 +5,7 @@
 // Disables TOTP for that account, deletes pending challenges/recovery codes and
 // revokes all sessions so the user can sign in with their password and re-enroll.
 // Requires shell access to the server/database (never exposed over the API).
-import db from '../src/db.js';
+import db from '../src/db-async.js';
 import { disableTotp } from '../src/mfa.js';
 import { isValidEmail, normalizeEmail, revokeUserSessions } from '../src/auth.js';
 
@@ -20,17 +20,19 @@ if (!isValidEmail(email)) {
   process.exit(1);
 }
 
-const user = db.prepare('select id, email from users where email=?').get(email);
+const user = await db.prepare('select id, email from users where email=?').get(email);
 if (!user) {
   console.error(`no account found for ${email}`);
   process.exit(1);
 }
 
 const now = Date.now();
-db.transaction(() => {
-  disableTotp(db, user.id, { now });
-  db.prepare('delete from mfa_challenges where user_id=?').run(user.id);
-  revokeUserSessions(db, user.id);
-})();
+const tx = db.transaction(async () => {
+  await disableTotp(db, user.id, { now });
+  await db.prepare('delete from mfa_challenges where user_id=?').run(user.id);
+  await revokeUserSessions(db, user.id);
+});
+await tx();
+await db.close?.();
 
 console.log(`2FA reset for ${user.email}: TOTP disabled, recovery codes removed, all sessions revoked.`);

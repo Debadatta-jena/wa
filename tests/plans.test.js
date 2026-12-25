@@ -18,7 +18,7 @@ process.env.STRIPE_PRICE_LABEL_PRO = '$79/mo';
 const { test, before, after } = await import('node:test');
 const assert = (await import('node:assert/strict')).default;
 const { server } = await import('../src/server.js');
-const db = (await import('../src/db.js')).default;
+const db = (await import('../src/db-async.js')).default;
 const { applyStripeEvent } = await import('../src/billing.js');
 
 if (!server.listening) await new Promise((resolve) => server.once('listening', resolve));
@@ -76,7 +76,7 @@ before(async () => {
   owner.businessId = signup.json.businesses[0].id;
 });
 
-after(() => {
+after(async () => {
   globalThis.fetch = realFetch;
   return new Promise((resolve) => server.close(resolve));
 });
@@ -144,31 +144,31 @@ test('checkout is owner-only and uses the Stripe price + metadata of the chosen 
   assert.equal(proParams.get('metadata[plan]'), 'pro');
 });
 
-test('a subscription update never silently upgrades a Starter customer to Pro', () => {
-  db.prepare("update businesses set plan='starter', subscription_status='active', stripe_subscription_id='sub_keep' where id=?").run(owner.businessId);
+test('a subscription update never silently upgrades a Starter customer to Pro', async () => {
+  await db.prepare("update businesses set plan='starter', subscription_status='active', stripe_subscription_id='sub_keep' where id=?").run(owner.businessId);
 
-  applyStripeEvent(db, {
+  await applyStripeEvent(db, {
     id: 'evt_keep_1',
     type: 'customer.subscription.updated',
     data: { object: { id: 'sub_keep', customer: 'cus_keep', status: 'active' } },
   });
-  assert.equal(db.prepare('select plan from businesses where id=?').get(owner.businessId).plan, 'starter');
+  assert.equal((await db.prepare('select plan from businesses where id=?').get(owner.businessId)).plan, 'starter');
 
   // Checkout metadata (copied to the subscription) wins when present.
-  applyStripeEvent(db, {
+  await applyStripeEvent(db, {
     id: 'evt_keep_2',
     type: 'customer.subscription.updated',
     data: { object: { id: 'sub_keep', customer: 'cus_keep', status: 'active', metadata: { plan: 'pro' } } },
   });
-  assert.equal(db.prepare('select plan from businesses where id=?').get(owner.businessId).plan, 'pro');
+  assert.equal((await db.prepare('select plan from businesses where id=?').get(owner.businessId)).plan, 'pro');
 
   // Cancellation still drops back to free.
-  applyStripeEvent(db, {
+  await applyStripeEvent(db, {
     id: 'evt_keep_3',
     type: 'customer.subscription.deleted',
     data: { object: { id: 'sub_keep', customer: 'cus_keep', status: 'canceled' } },
   });
-  const row = db.prepare('select plan, subscription_status from businesses where id=?').get(owner.businessId);
+  const row = await db.prepare('select plan, subscription_status from businesses where id=?').get(owner.businessId);
   assert.equal(row.plan, 'free');
   assert.equal(row.subscription_status, 'canceled');
 });
@@ -203,7 +203,7 @@ test('the operator can set a plan, comp access and extend a trial; tenants canno
   assert.equal(setPlan.json.plan, 'pro');
   assert.equal(setPlan.json.subscription_status, 'active');
 
-  const audit = db
+  const audit = await db
     .prepare("select detail from audit_log where business_id=? and action='tenant_subscription_updated' order by id desc limit 1")
     .get(owner.businessId);
   assert.ok(audit);
@@ -212,8 +212,8 @@ test('the operator can set a plan, comp access and extend a trial; tenants canno
   // Extending a trial on a free account makes it a trial and clears the old
   // reminder log so the 3-day/1-day emails can go out again.
   const now = Date.now();
-  db.prepare("update businesses set plan='free', subscription_status=null, trial_ends_at=? where id=?").run(now - 1000, owner.businessId);
-  db.prepare("insert into lifecycle_emails(business_id, kind, sent_at) values(?, 'trial_ended', ?)").run(owner.businessId, now);
+  await db.prepare("update businesses set plan='free', subscription_status=null, trial_ends_at=? where id=?").run(now - 1000, owner.businessId);
+  await db.prepare("insert into lifecycle_emails(business_id, kind, sent_at) values(?, 'trial_ended', ?)").run(owner.businessId, now);
   const extended = await api(
     'PATCH',
     `/admin/platform/tenants/${owner.businessId}/subscription`,
@@ -224,7 +224,7 @@ test('the operator can set a plan, comp access and extend a trial; tenants canno
   assert.equal(extended.json.plan, 'trial');
   assert.ok(extended.json.trial_ends_at > now + 13 * 86400000);
   assert.equal(
-    db.prepare("select count(*) as n from lifecycle_emails where business_id=? and kind like 'trial_%'").get(owner.businessId).n,
+    (await db.prepare("select count(*) as n from lifecycle_emails where business_id=? and kind like 'trial_%'").get(owner.businessId)).n,
     0,
   );
 });

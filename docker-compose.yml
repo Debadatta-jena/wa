@@ -1,6 +1,29 @@
-# Single-VPS deployment. The app runs as one container (ROLE=all: API + worker).
-# Put real secrets in .env next to this file; never commit that file.
+# Single-VPS deployment. The app runs as one container (ROLE=all: API + worker)
+# backed by the bundled PostgreSQL service. Put real secrets in .env next to
+# this file; never commit that file.
 services:
+  postgres:
+    image: postgres:18
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: wa_bot
+      POSTGRES_DB: wa_bot
+      # Embedded in DATABASE_URL below, so use a URL-safe random value
+      # (letters/digits, e.g. `openssl rand -hex 24`).
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env (URL-safe random string)}
+    volumes:
+      # PostgreSQL 18 images keep PGDATA under /var/lib/postgresql/18/docker.
+      - pg-data:/var/lib/postgresql
+      # Applied once, on an empty data directory, by the postgres entrypoint.
+      - ./db/postgres/schema.sql:/docker-entrypoint-initdb.d/10-schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U wa_bot -d wa_bot"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    stop_grace_period: 30s
+
   app:
     build: .
     restart: unless-stopped
@@ -11,10 +34,16 @@ services:
       BACKUP_DIR: /data/backups
       ROLE: all
       TZ: ${TZ:-Asia/Kolkata}
+      # Always the bundled PostgreSQL, whatever DATABASE_URL says in .env.
+      DATABASE_URL: postgres://wa_bot:${POSTGRES_PASSWORD}@postgres:5432/wa_bot
     volumes:
+      # Backups and (only when migrating an old SQLite volume) data.db.
       - wa-data:/data
     ports:
       - "127.0.0.1:3000:3000"   # only reachable by the proxy / SSH tunnel
+    depends_on:
+      postgres:
+        condition: service_healthy
     stop_grace_period: 15s
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
@@ -43,6 +72,12 @@ services:
       PLATFORM_ADMIN_EMAILS: ${PLATFORM_ADMIN_EMAILS:-}
       # Shown on /pricing as the "Talk to us" contact. Optional.
       SALES_EMAIL: ${SALES_EMAIL:-}
+      # Legal pages (/terms, /privacy, /refund): who operates the service and
+      # where to send legal/privacy requests. Set these for your business.
+      LEGAL_ENTITY_NAME: ${LEGAL_ENTITY_NAME:-}
+      LEGAL_CONTACT_EMAIL: ${LEGAL_CONTACT_EMAIL:-}
+      LEGAL_ADDRESS: ${LEGAL_ADDRESS:-}
+      LEGAL_JURISDICTION: ${LEGAL_JURISDICTION:-}
     ports:
       - "127.0.0.1:3100:3100"   # only reachable by the proxy / SSH tunnel
     stop_grace_period: 15s
@@ -75,5 +110,6 @@ services:
 
 volumes:
   wa-data:
+  pg-data:
   caddy-data:
   caddy-config:

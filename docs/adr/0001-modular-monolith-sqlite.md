@@ -20,6 +20,13 @@ dashboard, both deployable with Docker Compose. SQLite in WAL mode with
 one API replica or sustained >30 booking writes/s** (measured SQLite ceiling is ~59/s
 with a p95 of 117 ms, which is already too close).
 
+> **Superseded for production storage by ADR 0016.** The modular monolith
+> decision is unchanged: one Express process (API + bot + outbox worker) and
+> one Next.js dashboard. Production now runs PostgreSQL (selected by
+> `DATABASE_URL`); SQLite remains the default for local development and the
+> default test run. The single-VPS Compose stack now includes a `postgres:18`
+> service.
+
 ## Consequences
 - Zero extra infrastructure; backups are `VACUUM INTO` snapshots, verified on write.
 - No horizontal scaling until Postgres lands; availability is capped by single-VM

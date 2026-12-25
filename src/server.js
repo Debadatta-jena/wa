@@ -1,8 +1,7 @@
 import express from 'express';
 import crypto from 'node:crypto';
-import db from './db.js';
-// Ported modules use the async data layer (SQLite in dev/tests, Postgres in production).
-import adb from './db-async.js';
+import db from './db-async.js';
+const adb = db;
 import { answer, handle, svcs } from './bot.js';
 import { serial } from './queue.js';
 import { config, assertConfig } from './config.js';
@@ -233,7 +232,7 @@ const authenticate = wrap(async (req, res, next) => {
 });
 
 const membershipFor = (userId, businessId) =>
-  db.prepare('select role from memberships where user_id=? and business_id=?').get(userId, businessId) || null;
+  db.prepare('select role from memberships where user_id=? and business_id=?').get(userId, businessId);
 
 /**
  * WhatsApp credentials (encrypted token, app secret, verify token) are never
@@ -256,7 +255,7 @@ const businessVerifyToken = (business) => (business?.webhook_verify_token ? decr
 const encryptOrNull = (value) => (value === null || value === undefined || value === '' ? null : encryptSecret(String(value)));
 
 /** Resolve membership for `/admin/businesses/:id/...` routes. Non-members get 404. */
-const businessAccess = (req, res, next) => {
+const businessAccess = wrap(async (req, res, next) => {
   if (req.auth?.kind === 'admin') {
     req.businessRole = 'admin';
     return next();
@@ -264,11 +263,11 @@ const businessAccess = (req, res, next) => {
   if (req.auth?.kind !== 'user') return res.status(401).json({ error: 'unauthorized' });
   const id = parseId(req.params.id);
   if (!id) return next(); // routes answer 400 for malformed ids
-  const membership = membershipFor(req.auth.user.id, id);
+  const membership = await membershipFor(req.auth.user.id, id);
   if (!membership) return res.status(404).json({ error: 'not found' });
   req.businessRole = membership.role;
   return next();
-};
+});
 
 /** Owner-only operations (settings, staff, broadcasts, audit, billing). */
 const requireOwner = (req, res, next) => {
@@ -279,10 +278,10 @@ const requireOwner = (req, res, next) => {
 /** Any signed-in user or admin may continue; handlers scope by membership. */
 const anyAuth = authenticate;
 
-function canAccessBusiness(req, businessId) {
+async function canAccessBusiness(req, businessId) {
   if (req.auth?.kind === 'admin') return true;
   if (req.auth?.kind !== 'user') return false;
-  return Boolean(membershipFor(req.auth.user.id, businessId));
+  return Boolean(await membershipFor(req.auth.user.id, businessId));
 }
 
 // Small in-memory sliding-window limiters for unauthenticated auth endpoints.
@@ -332,6 +331,14 @@ const page = (query) => ({
   offset: Math.max(Number(query?.offset) || 0, 0),
 });
 
+// Legacy repairs that SQLite performs in src/db.js on boot (plaintext tenant
+// secret encryption, slug/timestamp backfill, old reminder flag) also apply to
+// a copied PostgreSQL database. Run them before the worker can claim any job.
+if (process.env.DATABASE_URL) {
+  const { normalizeLegacyData } = await import('./legacy-migrations.js');
+  await normalizeLegacyData(db.pool, { warn: (message) => logger.warn(message) });
+}
+
 // ---------------------------------------------------------------------------
 // Outbound: every reply goes through the durable outbox so a Graph outage or a
 // restart cannot lose it. The worker sends it and records the wamid.
@@ -373,13 +380,13 @@ async function queueReply(business, to, reply, ctx = {}) {
 // ---------------------------------------------------------------------------
 // WhatsApp webhook
 // ---------------------------------------------------------------------------
-function verifyTokenMatches(incoming, scopedBusiness = null) {
+async function verifyTokenMatches(incoming, scopedBusiness = null) {
   if (config.verifyToken && safeEqual(String(incoming ?? ''), config.verifyToken)) return true;
   if (scopedBusiness) {
     const tenantToken = businessVerifyToken(scopedBusiness);
     return Boolean(tenantToken && safeEqual(String(incoming ?? ''), tenantToken));
   }
-  const rows = db
+  const rows = await db
     .prepare("select webhook_verify_token from businesses where webhook_verify_token is not null and webhook_verify_token <> ''")
     .all();
   for (const row of rows) {
@@ -389,11 +396,11 @@ function verifyTokenMatches(incoming, scopedBusiness = null) {
   return false;
 }
 
-function handleChallenge(req, res, scopedBusiness = null) {
+async function handleChallenge(req, res, scopedBusiness = null) {
   const mode = req.query['hub.mode'];
   const token = req.query['hub.verify_token'];
   const challenge = req.query['hub.challenge'];
-  if (mode === 'subscribe' && verifyTokenMatches(token, scopedBusiness)) {
+  if (mode === 'subscribe' && (await verifyTokenMatches(token, scopedBusiness))) {
     return res.status(200).type('text/plain').send(String(challenge ?? ''));
   }
   return res.sendStatus(403);
@@ -423,7 +430,7 @@ function signatureMatches(raw, header, secret) {
  * fallback when a business has not configured its own. Development tolerates a
  * completely unconfigured secret (warned at boot); production fails closed.
  */
-function verifySignature(req, scopedBusiness = null) {
+async function verifySignature(req, scopedBusiness = null) {
   const raw = req.raw ?? Buffer.alloc(0);
   const header = req.get('x-hub-signature-256') || '';
 
@@ -433,7 +440,7 @@ function verifySignature(req, scopedBusiness = null) {
     return signatureMatches(raw, header, secret);
   }
 
-  const targeted = [...webhookPhoneIds(req.body)].map((id) => bizByPhone(id)).filter(Boolean);
+  const targeted = (await Promise.all([...webhookPhoneIds(req.body)].map((id) => bizByPhone(id)))).filter(Boolean);
   if (targeted.length) {
     let unconfigured = false;
     for (const business of targeted) {
@@ -451,7 +458,7 @@ function verifySignature(req, scopedBusiness = null) {
   // a signature made with the platform secret or any tenant's app secret.
   const secrets = [];
   if (config.appSecret) secrets.push(config.appSecret);
-  const rows = db
+  const rows = await db
     .prepare("select app_secret_enc from businesses where app_secret_enc is not null and app_secret_enc <> ''")
     .all();
   for (const row of rows) {
@@ -470,7 +477,7 @@ async function processMessage(business, message, profileName) {
   // outbox always agree on one phone format (no "+", spaces or dashes).
   const from = normalizePhone(message.from) || String(message.from);
   const contact = await touchContact(business.id, from, profileName);
-  markInboundConversation(business.id, from);
+  await markInboundConversation(business.id, from);
   const text = extractInboundText(message, business.timezone);
 
   // opt-out / opt-in keywords are handled before the bot ever sees the message
@@ -500,7 +507,7 @@ async function processMessage(business, message, profileName) {
 
   // A human took over: record the message for the dashboard but do not auto-reply.
   if (automationPaused(contact)) {
-    db.prepare('insert into messages(business_id,customer,role,body,ts) values(?,?,?,?,?)').run(
+    await db.prepare('insert into messages(business_id,customer,role,body,ts) values(?,?,?,?,?)').run(
       business.id,
       from,
       'user',
@@ -514,7 +521,7 @@ async function processMessage(business, message, profileName) {
 
   if (!text) {
     // Keep the inbound media visible to staff even though the bot cannot read it.
-    db.prepare('insert into messages(business_id,customer,role,body,ts) values(?,?,?,?,?)').run(
+    await db.prepare('insert into messages(business_id,customer,role,body,ts) values(?,?,?,?,?)').run(
       business.id,
       from,
       'user',
@@ -522,7 +529,7 @@ async function processMessage(business, message, profileName) {
       Date.now(),
     );
     const notice = 'Sorry, I can only read text messages for now. Please type your message.';
-    const stored = db
+    const stored = await db
       .prepare('insert into messages(business_id,customer,role,body,ts,author) values(?,?,?,?,?,?)')
       .run(business.id, from, 'assistant', notice, Date.now(), 'bot');
     await queueReply(business, from, notice, { replyMessageId: Number(stored.lastInsertRowid) });
@@ -535,18 +542,18 @@ async function processMessage(business, message, profileName) {
   await queueReply(business, from, reply, ctx);
 }
 
-app.get('/webhook', (req, res) => handleChallenge(req, res));
-app.get('/webhook/:businessId', (req, res) => {
+app.get('/webhook', wrap(async (req, res) => handleChallenge(req, res)));
+app.get('/webhook/:businessId', wrap(async (req, res) => {
   const id = Number(req.params.businessId);
   if (!Number.isInteger(id) || id <= 0) return res.sendStatus(404);
-  const business = db.prepare('select * from businesses where id=?').get(id);
+  const business = await db.prepare('select * from businesses where id=?').get(id);
   if (!business) return res.sendStatus(404);
   return handleChallenge(req, res, business);
-});
+}));
 
 function webhookHandler(scopedBusiness = null) {
   return async (req, res) => {
-    if (!verifySignature(req, scopedBusiness)) {
+    if (!(await verifySignature(req, scopedBusiness))) {
       metrics.inc('webhook_bad_signature');
       return res.sendStatus(401);
     }
@@ -566,7 +573,7 @@ function webhookHandler(scopedBusiness = null) {
             }
             continue;
           }
-          const business = bizByPhone(value?.metadata?.phone_number_id);
+          const business = await bizByPhone(value?.metadata?.phone_number_id);
           if (!business) continue;
           if (scopedBusiness && business.id !== scopedBusiness.id) continue;
 
@@ -574,7 +581,7 @@ function webhookHandler(scopedBusiness = null) {
         for (const raw of value.statuses || []) {
           const update = statusUpdate(raw);
           if (!update) continue;
-          updateMessageStatus.run(update.status, update.errorCode, update.wamid);
+          await updateMessageStatus.run(update.status, update.errorCode, update.wamid);
           metrics.inc(`status_${update.status}`);
         }
 
@@ -583,7 +590,7 @@ function webhookHandler(scopedBusiness = null) {
         for (const message of value.messages || []) {
           if (!message?.id) continue;
           // durable dedupe: survives restarts, unlike the old in-memory Set
-          if (claimEvent.run(message.id, Date.now()).changes === 0) {
+          if ((await claimEvent.run(message.id, Date.now())).changes === 0) {
             metrics.inc('webhook_duplicates');
             continue;
           }
@@ -602,13 +609,13 @@ function webhookHandler(scopedBusiness = null) {
 }
 
 app.post('/webhook', webhookHandler());
-app.post('/webhook/:businessId', (req, res, next) => {
+app.post('/webhook/:businessId', wrap(async (req, res, next) => {
   const id = Number(req.params.businessId);
   if (!Number.isInteger(id) || id <= 0) return res.status(404).json({ error: 'not found' });
-  const business = db.prepare('select * from businesses where id=?').get(id);
+  const business = await db.prepare('select * from businesses where id=?').get(id);
   if (!business) return res.status(404).json({ error: 'not found' });
   return webhookHandler(business)(req, res, next);
-});
+}));
 
 // ---------------------------------------------------------------------------
 // Local testing without WhatsApp. Disabled in production (even for admins):
@@ -621,11 +628,11 @@ app.post(
     const { phone_number_id = 'demo', text } = req.body ?? {};
     if (typeof text !== 'string' || !text.trim()) return res.status(400).json({ error: 'text is required' });
     const from = normalizePhone(req.body?.from) || '910000000000';
-    const business = bizByPhone(phone_number_id);
+    const business = await bizByPhone(phone_number_id);
     if (!business) return res.status(404).json({ error: 'unknown business' });
 
     await touchContact(business.id, from);
-    markInboundConversation(business.id, from);
+    await markInboundConversation(business.id, from);
     const opt = classifyOptOut(text);
     if (opt === 'out') {
       await setOptOut(business.id, from, true);
@@ -639,7 +646,7 @@ app.post(
       return res.json({ reply: null, ignored: 'opted_out' });
     }
     if (automationPaused(await getContact(business.id, from))) {
-      db.prepare('insert into messages(business_id,customer,role,body,ts) values(?,?,?,?,?)').run(
+      await db.prepare('insert into messages(business_id,customer,role,body,ts) values(?,?,?,?,?)').run(
         business.id,
         from,
         'user',
@@ -709,7 +716,7 @@ app.post('/auth/signup', wrap(async (req, res) => {
   const problem = passwordProblem(req.body?.password);
   if (problem) return res.status(400).json({ error: problem });
   const name = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 120) : '';
-  if (db.prepare('select 1 from users where email=?').get(email)) {
+  if (await db.prepare('select 1 from users where email=?').get(email)) {
     return res.status(409).json({ error: 'an account with this email already exists' });
   }
 
@@ -721,14 +728,14 @@ app.post('/auth/signup', wrap(async (req, res) => {
   const slug = await uniqueSlug(adb, businessName);
   let businessId;
   try {
-    const tx = db.transaction(() => {
-      const user = db
-        .prepare('insert into users(email, password_hash, name, created_at) values(?,?,?,?)')
+    const tx = db.transaction(async () => {
+      const user = await db
+        .prepare('insert into users(email, password_hash, name, created_at) values(?,?,?,?) returning id')
         .run(email, passwordHash, name || null, now);
       const userId = Number(user.lastInsertRowid);
-      const biz = db
+      const biz = await db
         .prepare(
-          "insert into businesses(name, phone_number_id, info, services, open_hour, close_hour, slot_minutes, days, currency, slug, created_at, plan, trial_ends_at) values(?,?,?,?,?,?,?,?,?,?,?,'trial',?)",
+          "insert into businesses(name, phone_number_id, info, services, open_hour, close_hour, slot_minutes, days, currency, slug, created_at, plan, trial_ends_at) values(?,?,?,?,?,?,?,?,?,?,?,'trial',?) returning id",
         )
         .run(
           businessName.slice(0, 120),
@@ -745,12 +752,12 @@ app.post('/auth/signup', wrap(async (req, res) => {
           now + 14 * 24 * 3600 * 1000,
         );
       businessId = Number(biz.lastInsertRowid);
-      db.prepare('insert into memberships(user_id, business_id, role, created_at) values(?,?,?,?)').run(userId, businessId, 'owner', now);
+      await db.prepare('insert into memberships(user_id, business_id, role, created_at) values(?,?,?,?)').run(userId, businessId, 'owner', now);
       return userId;
     });
-    const userId = tx();
-    const user = db.prepare('select * from users where id=?').get(userId);
-    logAudit(db, req, { businessId, action: 'signup', entity: 'user', entityId: userId, actor: { actorType: 'user', actorId: userId } });
+    const userId = await tx();
+    const user = await db.prepare('select * from users where id=?').get(userId);
+    await logAudit(db, req, { businessId, action: 'signup', entity: 'user', entityId: userId, actor: { actorType: 'user', actorId: userId } });
     return res.status(201).json(await startSession(adb, req, userId, user));
   } catch (err) {
     if (err.code === 'SQLITE_CONSTRAINT_UNIQUE' || err.code === '23505') return res.status(409).json({ error: 'an account with this email already exists' });
@@ -770,7 +777,7 @@ app.post('/auth/login', wrap(async (req, res) => {
     return res.status(429).json({ error: 'too many login attempts, try again in a few minutes' });
   }
 
-  const user = db.prepare('select * from users where email=?').get(email);
+  const user = await db.prepare('select * from users where email=?').get(email);
   const ok = user && !user.disabled_at
     ? await verifyPassword(password, user.password_hash)
     : await verifyPassword(password, await dummyPasswordHash());
@@ -782,7 +789,7 @@ app.post('/auth/login', wrap(async (req, res) => {
   if (mfaEnabled(user)) {
     const challenge = await createMfaChallenge(adb, user.id);
     metrics.inc('mfa_challenges');
-    logAudit(db, req, {
+    await logAudit(db, req, {
       action: 'login_2fa_challenge',
       entity: 'user',
       entityId: user.id,
@@ -808,8 +815,8 @@ app.post('/auth/2fa/verify', wrap(async (req, res) => {
     return res.status(result.status).json({ error: result.error });
   }
   metrics.inc('mfa_verified');
-  const user = db.prepare('select * from users where id=?').get(result.user.id);
-  logAudit(db, req, {
+  const user = await db.prepare('select * from users where id=?').get(result.user.id);
+  await logAudit(db, req, {
     action: 'login',
     entity: 'user',
     entityId: user.id,
@@ -834,7 +841,7 @@ app.post('/auth/refresh', wrap(async (req, res) => {
     metrics.inc('refresh_token_rejected');
     if (rotated.reused) {
       metrics.inc('refresh_token_reuse_detected');
-      logAudit(db, req, { action: 'refresh_token_reuse', entity: 'user', detail: { family: 'revoked' } });
+      await logAudit(db, req, { action: 'refresh_token_reuse', entity: 'user', detail: { family: 'revoked' } });
     }
     return res.status(rotated.status).json({ error: rotated.error });
   }
@@ -863,13 +870,13 @@ app.post('/auth/password', authenticate, wrap(async (req, res) => {
   if (req.auth.kind !== 'user') return res.status(403).json({ error: 'not available for the platform key' });
   const problem = passwordProblem(req.body?.new_password);
   if (problem) return res.status(400).json({ error: problem });
-  const user = db.prepare('select * from users where id=?').get(req.auth.user.id);
+  const user = await db.prepare('select * from users where id=?').get(req.auth.user.id);
   if (!(await verifyPassword(String(req.body?.current_password ?? ''), user.password_hash))) {
     return res.status(401).json({ error: 'current password is incorrect' });
   }
-  db.prepare('update users set password_hash=? where id=?').run(await hashPassword(req.body.new_password), user.id);
+  await db.prepare('update users set password_hash=? where id=?').run(await hashPassword(req.body.new_password), user.id);
   await revokeUserSessions(adb, user.id, req.auth.tokenHash);
-  logAudit(db, req, { action: 'password_changed', entity: 'user', entityId: user.id });
+  await logAudit(db, req, { action: 'password_changed', entity: 'user', entityId: user.id });
   return res.json({ ok: true });
 }));
 
@@ -886,14 +893,14 @@ app.delete('/auth/sessions/:sessionId', authenticate, wrap(async (req, res) => {
   if (!/^[0-9a-f]{16}$/.test(id)) return res.status(400).json({ error: 'invalid session id' });
   const removed = await revokeUserSessionById(adb, req.auth.user.id, id);
   if (!removed) return res.status(404).json({ error: 'session not found' });
-  logAudit(db, req, { action: 'session_revoked', entity: 'user_session', entityId: id });
+  await logAudit(db, req, { action: 'session_revoked', entity: 'user_session', entityId: id });
   return res.json({ ok: true });
 }));
 
 app.post('/auth/sessions/revoke-others', authenticate, wrap(async (req, res) => {
   if (req.auth.kind !== 'user') return res.status(403).json({ error: 'not available for the platform key' });
   const removed = await revokeUserSessions(adb, req.auth.user.id, req.auth.tokenHash);
-  logAudit(db, req, { action: 'sessions_revoked_others', entity: 'user', entityId: req.auth.user.id, detail: { count: removed } });
+  await logAudit(db, req, { action: 'sessions_revoked_others', entity: 'user', entityId: req.auth.user.id, detail: { count: removed } });
   return res.json({ ok: true, revoked: removed });
 }));
 
@@ -924,7 +931,7 @@ app.post('/auth/2fa/setup', authenticate, wrap(async (req, res) => {
   if (!user) return;
   const result = await setupTotp(adb, user);
   if (result.error) return res.status(result.status).json({ error: result.error });
-  logAudit(db, req, { action: '2fa_setup_started', entity: 'user', entityId: user.id });
+  await logAudit(db, req, { action: '2fa_setup_started', entity: 'user', entityId: user.id });
   return res.json({ secret: result.secret, otpauth_url: result.otpauth_url, issuer: result.issuer });
 }));
 
@@ -935,7 +942,7 @@ app.post('/auth/2fa/enable', authenticate, wrap(async (req, res) => {
   const result = await enableTotp(adb, user, req.body?.code);
   if (result.error) return res.status(result.status).json({ error: result.error });
   await revokeUserSessions(adb, user.id, req.auth.tokenHash);
-  logAudit(db, req, { action: '2fa_enabled', entity: 'user', entityId: user.id });
+  await logAudit(db, req, { action: '2fa_enabled', entity: 'user', entityId: user.id });
   return res.json({ ok: true, recovery_codes: result.recovery_codes });
 }));
 
@@ -947,7 +954,7 @@ app.post('/auth/2fa/disable', authenticate, wrap(async (req, res) => {
   const result = await disableWithSecondFactor(adb, user, req.body?.code);
   if (result.error) return res.status(result.status).json({ error: result.error });
   await revokeUserSessions(adb, user.id, req.auth.tokenHash);
-  logAudit(db, req, { action: '2fa_disabled', entity: 'user', entityId: user.id, detail: { method: result.method } });
+  await logAudit(db, req, { action: '2fa_disabled', entity: 'user', entityId: user.id, detail: { method: result.method } });
   return res.json({ ok: true });
 }));
 
@@ -958,53 +965,53 @@ app.post('/auth/2fa/recovery-codes', authenticate, wrap(async (req, res) => {
   if (!mfaEnabled(user)) return res.status(409).json({ error: 'two-factor authentication is not enabled' });
   const result = await regenerateWithSecondFactor(adb, user, req.body?.code);
   if (result.error) return res.status(result.status).json({ error: result.error });
-  logAudit(db, req, { action: '2fa_recovery_codes_regenerated', entity: 'user', entityId: user.id, detail: { method: result.method } });
+  await logAudit(db, req, { action: '2fa_recovery_codes_regenerated', entity: 'user', entityId: user.id, detail: { method: result.method } });
   return res.json({ ok: true, recovery_codes: result.recovery_codes });
 }));
 
 /** Staff for one business (owner only). Emails are hashed until a user exists. */
-app.get('/admin/businesses/:id/staff', authenticate, businessAccess, requireOwner, (req, res) => {
-  const business = businessOr404(req.params.id, res);
+app.get('/admin/businesses/:id/staff', authenticate, businessAccess, requireOwner, wrap(async (req, res) => {
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
-  const rows = db
+  const rows = await db
     .prepare(
       `select u.id, u.email, u.name, m.role, m.created_at
        from memberships m join users u on u.id = m.user_id
        where m.business_id=? order by m.created_at, u.id`,
     )
     .all(business.id);
-  const invitations = db
+  const invitations = await db
     .prepare('select id, email, role, created_at from invitations where business_id=? order by id desc limit 100')
     .all(business.id);
   return res.json({ members: rows, invitations });
-});
+}));
 
 app.post('/admin/businesses/:id/staff', authenticate, businessAccess, requireOwner, wrap(async (req, res) => {
-  const business = businessOr404(req.params.id, res);
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
   const email = normalizeEmail(req.body?.email);
   const role = req.body?.role === 'owner' ? 'owner' : 'staff';
   if (!isValidEmail(email)) return res.status(400).json({ error: 'a valid email is required' });
 
-  const memberCount = db.prepare('select count(*) as c from memberships where business_id=?').get(business.id).c;
+  const memberCount = (await db.prepare('select count(*) as c from memberships where business_id=?').get(business.id)).c;
   const staffLimit = limitExceeded(business, 'staff', memberCount);
   if (staffLimit) return res.status(402).json(staffLimit);
 
-  const user = db.prepare('select * from users where email=?').get(email);
+  const user = await db.prepare('select * from users where email=?').get(email);
   if (user) {
-    const existing = membershipFor(user.id, business.id);
+    const existing = await membershipFor(user.id, business.id);
     if (existing) return res.status(409).json({ error: 'this person is already a member' });
-    db.prepare('insert into memberships(user_id, business_id, role, created_at) values(?,?,?,?)').run(user.id, business.id, role, Date.now());
-    logAudit(db, req, { businessId: business.id, action: 'staff_added', entity: 'user', entityId: user.id, detail: { role } });
+    await db.prepare('insert into memberships(user_id, business_id, role, created_at) values(?,?,?,?)').run(user.id, business.id, role, Date.now());
+    await logAudit(db, req, { businessId: business.id, action: 'staff_added', entity: 'user', entityId: user.id, detail: { role } });
     return res.status(201).json({ member: { id: user.id, email: user.email, name: user.name ?? null, role } });
   }
 
   const rawToken = newSessionToken();
   const expiresAt = Date.now() + 7 * 24 * 3600 * 1000;
-  const inserted = db
-    .prepare('insert into invitations(business_id, email, role, token_hash, invited_by, created_at, expires_at) values(?,?,?,?,?,?,?)')
+  const inserted = await db
+    .prepare('insert into invitations(business_id, email, role, token_hash, invited_by, created_at, expires_at) values(?,?,?,?,?,?,?) returning id')
     .run(business.id, email, role, hashToken(rawToken), req.auth.user?.id ?? null, Date.now(), expiresAt);
-  logAudit(db, req, { businessId: business.id, action: 'staff_invited', entity: 'invitation', entityId: inserted.lastInsertRowid, detail: { role } });
+  await logAudit(db, req, { businessId: business.id, action: 'staff_invited', entity: 'invitation', entityId: inserted.lastInsertRowid, detail: { role } });
   // The raw token is returned once; it is stored only as a hash.
   return res.status(201).json({
     invitation: { id: Number(inserted.lastInsertRowid), email, role, expires_at: expiresAt },
@@ -1013,30 +1020,30 @@ app.post('/admin/businesses/:id/staff', authenticate, businessAccess, requireOwn
   });
 }));
 
-app.post('/admin/businesses/:id/staff/:userId/remove', authenticate, businessAccess, requireOwner, (req, res) => {
-  const business = businessOr404(req.params.id, res);
+app.post('/admin/businesses/:id/staff/:userId/remove', authenticate, businessAccess, requireOwner, wrap(async (req, res) => {
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
   const userId = parseId(req.params.userId);
   if (!userId) return res.status(400).json({ error: 'invalid user id' });
-  const membership = membershipFor(userId, business.id);
+  const membership = await membershipFor(userId, business.id);
   if (!membership) return res.status(404).json({ error: 'not found' });
   if (membership.role === 'owner') {
-    const owners = db.prepare("select count(*) as c from memberships where business_id=? and role='owner'").get(business.id).c;
+    const owners = (await db.prepare("select count(*) as c from memberships where business_id=? and role='owner'").get(business.id)).c;
     if (owners <= 1) return res.status(409).json({ error: 'a business must keep at least one owner' });
   }
-  db.prepare('delete from memberships where user_id=? and business_id=?').run(userId, business.id);
-  logAudit(db, req, { businessId: business.id, action: 'staff_removed', entity: 'user', entityId: userId });
+  await db.prepare('delete from memberships where user_id=? and business_id=?').run(userId, business.id);
+  await logAudit(db, req, { businessId: business.id, action: 'staff_removed', entity: 'user', entityId: userId });
   return res.json({ ok: true });
-});
+}));
 
-app.get('/admin/businesses/:id/audit', authenticate, businessAccess, requireOwner, (req, res) => {
-  const business = businessOr404(req.params.id, res);
+app.get('/admin/businesses/:id/audit', authenticate, businessAccess, requireOwner, wrap(async (req, res) => {
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
   const { limit, offset } = page(req.query);
   return res.json(
-    db.prepare('select * from audit_log where business_id=? order by id desc limit ? offset ?').all(business.id, limit, offset),
+    await db.prepare('select * from audit_log where business_id=? order by id desc limit ? offset ?').all(business.id, limit, offset),
   );
-});
+}));
 
 // Data portability and account closure (GDPR/DPDP style): owners can export
 // everything for one business and delete it after typing its name.
@@ -1064,16 +1071,17 @@ const BUSINESS_DATA_TABLES = [
   'billing_events',
   'knowledge_entries',
   'bot_flows',
+  'lifecycle_emails',
 ];
 
-app.get('/admin/businesses/:id/export', authenticate, businessAccess, requireOwner, (req, res) => {
-  const business = businessOr404(req.params.id, res);
+app.get('/admin/businesses/:id/export', authenticate, businessAccess, requireOwner, wrap(async (req, res) => {
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
   const data = {};
   for (const table of BUSINESS_DATA_TABLES) {
-    data[table] = db.prepare(`select * from ${table} where business_id=?`).all(business.id);
+    data[table] = await db.prepare(`select * from ${table} where business_id=?`).all(business.id);
   }
-  data.staff = db
+  data.staff = await db
     .prepare('select u.email, u.name, m.role, m.created_at from memberships m join users u on u.id=m.user_id where m.business_id=?')
     .all(business.id);
   // Secrets (WhatsApp tokens, app secret) are excluded from exports: they stay
@@ -1091,22 +1099,43 @@ app.get('/admin/businesses/:id/export', authenticate, businessAccess, requireOwn
   );
   res.setHeader('Cache-Control', 'no-store');
   return res.send(JSON.stringify(payload, null, 2));
-});
+}));
 
-app.delete('/admin/businesses/:id', authenticate, businessAccess, requireOwner, (req, res) => {
-  const business = businessOr404(req.params.id, res);
+app.delete('/admin/businesses/:id', authenticate, businessAccess, requireOwner, wrap(async (req, res) => {
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
   if (String(req.body?.confirm ?? '').trim() !== business.name) {
     return res.status(400).json({ error: 'confirm must exactly match the business name' });
   }
-  const tx = db.transaction(() => {
+  const tx = db.transaction(async () => {
+    // Remember who could only reach this business before its memberships go.
+    const members = await db
+      .prepare('select user_id from memberships where business_id=?')
+      .all(business.id);
     for (const table of BUSINESS_DATA_TABLES) {
-      db.prepare(`delete from ${table} where business_id=?`).run(business.id);
+      await db.prepare(`delete from ${table} where business_id=?`).run(business.id);
     }
-    db.prepare('delete from businesses where id=?').run(business.id);
+    await db.prepare('delete from businesses where id=?').run(business.id);
+    // Account closure must not leave orphaned logins behind: a user whose last
+    // membership just went loses their account and all session/2FA/reset state.
+    // Users who still belong to another business keep their account untouched.
+    for (const { user_id: userId } of members) {
+      const remaining = await db.prepare('select 1 from memberships where user_id=? limit 1').get(userId);
+      if (remaining) continue;
+      for (const table of [
+        'user_sessions',
+        'refresh_tokens',
+        'user_recovery_codes',
+        'mfa_challenges',
+        'password_resets',
+      ]) {
+        await db.prepare(`delete from ${table} where user_id=?`).run(userId);
+      }
+      await db.prepare('delete from users where id=?').run(userId);
+    }
   });
-  tx();
-  logAudit(db, req, {
+  await tx();
+  await logAudit(db, req, {
     action: 'business_deleted',
     entity: 'business',
     entityId: business.id,
@@ -1114,12 +1143,12 @@ app.delete('/admin/businesses/:id', authenticate, businessAccess, requireOwner, 
   });
   logger.warn('business deleted', { businessId: business.id, by: req.auth.user?.id ?? 'admin-key' });
   return res.status(204).end();
-});
+}));
 
 // Billing: Stripe is optional. The webhook below is the only writer of plan and
 // subscription status; the dashboard only displays the resulting entitlement.
-app.get('/admin/businesses/:id/billing', authenticate, businessAccess, requireOwner, (req, res) => {
-  const business = businessOr404(req.params.id, res);
+app.get('/admin/businesses/:id/billing', authenticate, businessAccess, requireOwner, wrap(async (req, res) => {
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
   return res.json({
     plan: business.plan || 'free',
@@ -1133,15 +1162,15 @@ app.get('/admin/businesses/:id/billing', authenticate, businessAccess, requireOw
     portal_available: Boolean(business.stripe_customer_id),
     limits: limitsFor(business),
     usage: {
-      staff: db.prepare('select count(*) as c from memberships where business_id=?').get(business.id).c,
-      contacts: db.prepare('select count(*) as c from contacts where business_id=?').get(business.id).c,
-      broadcasts_this_month: broadcastsThisMonth(db, business.id),
+      staff: (await db.prepare('select count(*) as c from memberships where business_id=?').get(business.id)).c,
+      contacts: (await db.prepare('select count(*) as c from contacts where business_id=?').get(business.id)).c,
+      broadcasts_this_month: await broadcastsThisMonth(db, business.id),
     },
   });
-});
+}));
 
 app.post('/admin/businesses/:id/billing/checkout', authenticate, businessAccess, requireOwner, wrap(async (req, res) => {
-  const business = businessOr404(req.params.id, res);
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
   const requested = req.body?.plan === undefined || req.body?.plan === null ? null : String(req.body.plan);
   if (requested !== null && !['starter', 'pro'].includes(requested)) {
@@ -1196,14 +1225,14 @@ app.post('/admin/businesses/:id/billing/checkout', authenticate, businessAccess,
     logger.error('stripe checkout failed', data?.error?.message || 'network error');
     return res.status(502).json({ error: 'could not start checkout, try again later' });
   }
-  logAudit(db, req, { businessId: business.id, action: 'billing_checkout_started', entity: 'business', entityId: business.id });
+  await logAudit(db, req, { businessId: business.id, action: 'billing_checkout_started', entity: 'business', entityId: business.id });
   return res.json({ url: data.url });
 }));
 
 // Stripe Customer Portal: lets an owner update payment method, download
 // invoices and cancel from Stripe's hosted page.
 app.post('/admin/businesses/:id/billing/portal', authenticate, businessAccess, requireOwner, wrap(async (req, res) => {
-  const business = businessOr404(req.params.id, res);
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
   if (!config.stripeSecretKey) {
     return res.status(503).json({ error: 'billing is not configured: set STRIPE_SECRET_KEY' });
@@ -1231,11 +1260,11 @@ app.post('/admin/businesses/:id/billing/portal', authenticate, businessAccess, r
     logger.error('stripe portal failed', data?.error?.message || 'network error');
     return res.status(502).json({ error: 'could not open the billing portal, try again later' });
   }
-  logAudit(db, req, { businessId: business.id, action: 'billing_portal_opened', entity: 'business', entityId: business.id });
+  await logAudit(db, req, { businessId: business.id, action: 'billing_portal_opened', entity: 'business', entityId: business.id });
   return res.json({ url: data.url });
 }));
 
-app.post('/webhooks/stripe', (req, res) => {
+app.post('/webhooks/stripe', wrap(async (req, res) => {
   if (!config.stripeWebhookSecret) return res.status(503).json({ error: 'stripe webhook is not configured' });
   const check = verifyStripeSignature(req.raw ?? Buffer.alloc(0), req.get('stripe-signature'), config.stripeWebhookSecret);
   if (!check.ok) {
@@ -1249,20 +1278,20 @@ app.post('/webhooks/stripe', (req, res) => {
     return res.status(400).json({ error: 'invalid payload' });
   }
   // Stripe may deliver the same event more than once; every handler is idempotent.
-  const claimed = db
+  const claimed = await db
     .prepare('insert into webhook_events(id, ts) values(?, ?) on conflict(id) do nothing')
     .run(`stripe:${event.id}`, Date.now());
   if (claimed.changes === 0) return res.json({ received: true, duplicate: true });
-  const changed = applyStripeEvent(db, event);
+  const changed = await applyStripeEvent(db, event);
   logger.info('stripe event', { type: event.type, changed });
   return res.json({ received: true });
-});
+}));
 
 // Public invitation details for the signup page (no secrets beyond the token).
-app.get('/auth/invitations', (req, res) => {
+app.get('/auth/invitations', wrap(async (req, res) => {
   const token = String(req.query.token ?? '').trim();
   if (!token) return res.status(400).json({ error: 'token is required' });
-  const invite = db
+  const invite = await db
     .prepare(
       `select i.id, i.email, i.role, i.expires_at, b.name as business_name
        from invitations i join businesses b on b.id = i.business_id
@@ -1271,14 +1300,14 @@ app.get('/auth/invitations', (req, res) => {
     .get(hashToken(token));
   if (!invite || invite.expires_at <= Date.now()) return res.status(404).json({ error: 'invitation not found or expired' });
   return res.json(invite);
-});
+}));
 
 app.post('/auth/invitations/accept', wrap(async (req, res) => {
   const token = String(req.body?.token ?? '').trim();
   if (!token) return res.status(400).json({ error: 'token is required' });
   if (!signupLimiter(authIp(req))) return res.status(429).json({ error: 'too many attempts, try again later' });
 
-  const invite = db.prepare('select * from invitations where token_hash=?').get(hashToken(token));
+  const invite = await db.prepare('select * from invitations where token_hash=?').get(hashToken(token));
   if (!invite || invite.expires_at <= Date.now()) return res.status(404).json({ error: 'invitation not found or expired' });
 
   const name = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 120) : '';
@@ -1286,30 +1315,30 @@ app.post('/auth/invitations/accept', wrap(async (req, res) => {
   const problem = passwordProblem(password);
   if (problem) return res.status(400).json({ error: problem });
 
-  let existing = db.prepare('select * from users where email=?').get(invite.email);
+  let existing = await db.prepare('select * from users where email=?').get(invite.email);
   if (existing) {
     if (!(await verifyPassword(password, existing.password_hash))) {
       return res.status(401).json({ error: 'an account with this email exists; enter its password to join' });
     }
   } else {
-    const created = db
-      .prepare('insert into users(email, password_hash, name, created_at) values(?,?,?,?)')
+    const created = await db
+      .prepare('insert into users(email, password_hash, name, created_at) values(?,?,?,?) returning id')
       .run(invite.email, await hashPassword(password), name || null, Date.now());
-    existing = db.prepare('select * from users where id=?').get(Number(created.lastInsertRowid));
+    existing = await db.prepare('select * from users where id=?').get(Number(created.lastInsertRowid));
   }
 
-  const tx = db.transaction(() => {
-    db.prepare('insert into memberships(user_id, business_id, role, created_at) values(?,?,?,?) on conflict(user_id, business_id) do update set role=excluded.role').run(
+  const tx = db.transaction(async () => {
+    await db.prepare('insert into memberships(user_id, business_id, role, created_at) values(?,?,?,?) on conflict(user_id, business_id) do update set role=excluded.role').run(
       existing.id,
       invite.business_id,
       invite.role,
       Date.now(),
     );
-    db.prepare('delete from invitations where id=?').run(invite.id);
+    await db.prepare('delete from invitations where id=?').run(invite.id);
   });
-  tx();
+  await tx();
 
-  logAudit(db, req, { businessId: invite.business_id, action: 'invitation_accepted', entity: 'user', entityId: existing.id, actor: { actorType: 'user', actorId: existing.id } });
+  await logAudit(db, req, { businessId: invite.business_id, action: 'invitation_accepted', entity: 'user', entityId: existing.id, actor: { actorType: 'user', actorId: existing.id } });
   return res.json(await startSession(adb, req, existing.id, existing));
 }));
 
@@ -1329,11 +1358,11 @@ app.post('/auth/password/reset-request', wrap(async (req, res) => {
   const email = normalizeEmail(req.body?.email);
   if (!isValidEmail(email)) return res.status(400).json({ error: 'a valid email is required' });
   const generic = { ok: true, message: 'If that email has an account, a reset link has been sent.' };
-  const user = db.prepare('select * from users where email=? and disabled_at is null').get(email);
+  const user = await db.prepare('select * from users where email=? and disabled_at is null').get(email);
   if (!user) return res.json(generic);
 
   const raw = newSessionToken();
-  db.prepare('insert into password_resets(token_hash, user_id, created_at, expires_at) values(?,?,?,?)').run(
+  await db.prepare('insert into password_resets(token_hash, user_id, created_at, expires_at) values(?,?,?,?)').run(
     hashToken(raw),
     user.id,
     Date.now(),
@@ -1359,9 +1388,9 @@ app.post('/auth/password/reset', wrap(async (req, res) => {
   if (!token) return res.status(400).json({ error: 'token is required' });
   const problem = passwordProblem(req.body?.password);
   if (problem) return res.status(400).json({ error: problem });
-  const row = db.prepare('select * from password_resets where token_hash=?').get(hashToken(token));
+  const row = await db.prepare('select * from password_resets where token_hash=?').get(hashToken(token));
   if (!row || row.expires_at <= Date.now()) return res.status(404).json({ error: 'this reset link is invalid or expired' });
-  const user = db.prepare('select * from users where id=? and disabled_at is null').get(row.user_id);
+  const user = await db.prepare('select * from users where id=? and disabled_at is null').get(row.user_id);
   if (!user) return res.status(404).json({ error: 'this reset link is invalid or expired' });
 
   const passwordHash = await hashPassword(req.body.password);
@@ -1371,7 +1400,7 @@ app.post('/auth/password/reset', wrap(async (req, res) => {
     await revokeUserSessions(adb, user.id);
   });
   await tx();
-  logAudit(db, req, { action: 'password_reset', entity: 'user', entityId: user.id, actor: { actorType: 'user', actorId: user.id } });
+  await logAudit(db, req, { action: 'password_reset', entity: 'user', entityId: user.id, actor: { actorType: 'user', actorId: user.id } });
   return res.json({ ok: true });
 }));
 
@@ -1414,9 +1443,9 @@ app.get('/public/plans', (req, res) => {
   });
 });
 
-app.get('/public/businesses/:slug', (req, res) => {
+app.get('/public/businesses/:slug', wrap(async (req, res) => {
   const slug = String(req.params.slug ?? '').trim().slice(0, 80);
-  const business = db.prepare('select * from businesses where slug=?').get(slug);
+  const business = await db.prepare('select * from businesses where slug=?').get(slug);
   if (!business) return res.status(404).json({ error: 'not found' });
   // Only fields the customer chat needs; credentials never leave the server.
   const services = svcs(business).map((service) => ({
@@ -1438,11 +1467,11 @@ app.get('/public/businesses/:slug', (req, res) => {
     days: business.days,
     services,
   });
-});
+}));
 
 app.post('/public/businesses/:slug/bookings', wrap(async (req, res) => {
   const slug = String(req.params.slug ?? '').trim().slice(0, 80);
-  const business = db.prepare('select * from businesses where slug=?').get(slug);
+  const business = await db.prepare('select * from businesses where slug=?').get(slug);
   if (!business) return res.status(404).json({ error: 'not found' });
   if (!publicBookingIpLimiter(`${authIp(req)}:${slug}`) || !publicBookingBusinessLimiter(slug)) {
     res.setHeader('Retry-After', '60');
@@ -1452,7 +1481,7 @@ app.post('/public/businesses/:slug/bookings', wrap(async (req, res) => {
   if (!result.ok) {
     return res.status(result.status).json({ error: result.error, ...(result.slots ? { slots: result.slots } : {}) });
   }
-  logAudit(db, req, {
+  await logAudit(db, req, {
     businessId: business.id,
     action: 'booking_created',
     entity: 'booking',
@@ -1468,7 +1497,7 @@ app.post('/public/businesses/:slug/bookings', wrap(async (req, res) => {
 // notes or handoffs into the tenant's inbox (allowHandoff: false).
 app.post('/public/businesses/:slug/chat', wrap(async (req, res) => {
   const slug = String(req.params.slug ?? '').trim().slice(0, 80);
-  const business = db.prepare('select * from businesses where slug=?').get(slug);
+  const business = await db.prepare('select * from businesses where slug=?').get(slug);
   if (!business) return res.status(404).json({ error: 'not found' });
   if (!publicChatIpLimiter(`${authIp(req)}:${slug}`)) {
     res.setHeader('Retry-After', '60');
@@ -1495,16 +1524,16 @@ setInterval(async () => {
 // ---------------------------------------------------------------------------
 // Admin API (one customer business = one row)
 // ---------------------------------------------------------------------------
-app.get('/admin/businesses', authenticate, (req, res) => {
+app.get('/admin/businesses', authenticate, wrap(async (req, res) => {
   const { limit, offset } = page(req.query);
   const slug = typeof req.query.slug === 'string' ? req.query.slug.trim() : '';
   if (req.auth.kind === 'admin') {
     const rows = slug
-      ? db.prepare('select * from businesses where slug=? limit ? offset ?').all(slug, limit, offset)
-      : db.prepare('select * from businesses order by id limit ? offset ?').all(limit, offset);
+      ? await db.prepare('select * from businesses where slug=? limit ? offset ?').all(slug, limit, offset)
+      : await db.prepare('select * from businesses order by id limit ? offset ?').all(limit, offset);
     return res.json(rows.map((row) => redactBusiness(row)));
   }
-  const rows = db
+  const rows = await db
     .prepare(
       `select b.*, m.role as membership_role
        from memberships m join businesses b on b.id = m.business_id
@@ -1513,7 +1542,7 @@ app.get('/admin/businesses', authenticate, (req, res) => {
     )
     .all(...(slug ? [req.auth.user.id, slug, limit, offset] : [req.auth.user.id, limit, offset]));
   return res.json(rows.map((row) => redactBusiness(row, row.membership_role)));
-});
+}));
 
 // ---------------------------------------------------------------------------
 // Platform operator API: the SaaS owner's console (admin key only). Every
@@ -1586,7 +1615,7 @@ app.patch('/admin/platform/tenants/:id/subscription', authenticate, wrap(async (
   if (!requirePlatformAdmin(req, res)) return;
   const id = parseId(req.params.id);
   if (!id) return res.status(400).json({ error: 'invalid business id' });
-  const business = db
+  const business = await db
     .prepare('select id, plan, subscription_status, trial_ends_at from businesses where id=?')
     .get(id);
   if (!business) return res.status(404).json({ error: 'not found' });
@@ -1637,7 +1666,7 @@ app.patch('/admin/platform/tenants/:id/subscription', authenticate, wrap(async (
   }
 
   const reason = typeof body.reason === 'string' ? body.reason.trim().slice(0, 200) : '';
-  db.prepare(`update businesses set ${keys.map((key) => `${key}=?`).join(', ')} where id=?`).run(
+  await db.prepare(`update businesses set ${keys.map((key) => `${key}=?`).join(', ')} where id=?`).run(
     ...keys.map((key) => updates[key]),
     id,
   );
@@ -1645,7 +1674,7 @@ app.patch('/admin/platform/tenants/:id/subscription', authenticate, wrap(async (
   if (updates.plan !== undefined || (updates.trial_ends_at !== undefined && updates.trial_ends_at > Date.now())) {
     await resetTrialEmails(adb, id);
   }
-  logAudit(db, req, {
+  await logAudit(db, req, {
     businessId: id,
     action: 'tenant_subscription_updated',
     entity: 'business',
@@ -1661,24 +1690,24 @@ app.patch('/admin/platform/tenants/:id/subscription', authenticate, wrap(async (
     },
   });
   return res.json(
-    db.prepare('select id, plan, subscription_status, trial_ends_at from businesses where id=?').get(id),
+    await db.prepare('select id, plan, subscription_status, trial_ends_at from businesses where id=?').get(id),
   );
 }));
 
-app.get('/admin/businesses/:id', authenticate, businessAccess, (req, res) => {
+app.get('/admin/businesses/:id', authenticate, businessAccess, wrap(async (req, res) => {
   const id = parseId(req.params.id);
   if (!id) return res.status(400).json({ error: 'invalid business id' });
-  const business = db.prepare('select * from businesses where id=?').get(id);
+  const business = await db.prepare('select * from businesses where id=?').get(id);
   if (!business) return res.status(404).json({ error: 'not found' });
   return res.json(redactBusiness(business, req.businessRole));
-});
+}));
 
 /**
  * Signed, read-only calendar feed URL. The token is derived from the server
  * secret, so staff can subscribe without sharing the admin key.
  */
-app.get('/admin/businesses/:id/calendar', authenticate, businessAccess, (req, res) => {
-  const business = businessOr404(req.params.id, res);
+app.get('/admin/businesses/:id/calendar', authenticate, businessAccess, wrap(async (req, res) => {
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
   const secret = config.appSecret || config.adminKey;
   if (!secret) return res.status(503).json({ error: 'calendar feed needs APP_SECRET or ADMIN_KEY' });
@@ -1688,7 +1717,7 @@ app.get('/admin/businesses/:id/calendar', authenticate, businessAccess, (req, re
     token,
     path: `/calendar/${business.id}.ics?token=${token}`,
   });
-});
+}));
 
 app.post('/admin/businesses', authenticate, wrap(async (req, res) => {
   const { errors, value } = validateBusinessInput(req.body ?? {});
@@ -1700,10 +1729,10 @@ app.post('/admin/businesses', authenticate, wrap(async (req, res) => {
     const waTokenEnc = encryptOrNull(value.wa_token);
     const appSecretEnc = encryptOrNull(value.app_secret);
     const verifyTokenEnc = encryptOrNull(value.webhook_verify_token);
-    const tx = db.transaction(() => {
-      const result = db
+    const tx = db.transaction(async () => {
+      const result = await db
         .prepare(
-          'insert into businesses(name,phone_number_id,wa_token,info,services,open_hour,close_hour,slot_minutes,days,model,timezone,wa_waba_id,reminder_template_name,reminder_template_lang,currency,slug,created_at,plan,trial_ends_at,app_secret_enc,webhook_verify_token) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+          'insert into businesses(name,phone_number_id,wa_token,info,services,open_hour,close_hour,slot_minutes,days,model,timezone,wa_waba_id,reminder_template_name,reminder_template_lang,currency,slug,created_at,plan,trial_ends_at,app_secret_enc,webhook_verify_token) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) returning id',
         )
         .run(
           value.name,
@@ -1730,7 +1759,7 @@ app.post('/admin/businesses', authenticate, wrap(async (req, res) => {
         );
       const businessId = Number(result.lastInsertRowid);
       if (req.auth.kind === 'user') {
-        db.prepare('insert into memberships(user_id, business_id, role, created_at) values(?,?,?,?)').run(
+        await db.prepare('insert into memberships(user_id, business_id, role, created_at) values(?,?,?,?)').run(
           req.auth.user.id,
           businessId,
           'owner',
@@ -1739,8 +1768,8 @@ app.post('/admin/businesses', authenticate, wrap(async (req, res) => {
       }
       return businessId;
     });
-    const id = tx();
-    logAudit(db, req, { businessId: id, action: 'business_created', entity: 'business', entityId: id });
+    const id = await tx();
+    await logAudit(db, req, { businessId: id, action: 'business_created', entity: 'business', entityId: id });
     return res.status(201).json({ id });
   } catch (err) {
     if (err.code === 'SQLITE_CONSTRAINT_UNIQUE' || err.code === '23505') return res.status(409).json({ error: 'phone_number_id already exists' });
@@ -1748,10 +1777,10 @@ app.post('/admin/businesses', authenticate, wrap(async (req, res) => {
   }
 }));
 
-app.patch('/admin/businesses/:id', authenticate, businessAccess, requireOwner, (req, res) => {
+app.patch('/admin/businesses/:id', authenticate, businessAccess, requireOwner, wrap(async (req, res) => {
   const id = parseId(req.params.id);
   if (!id) return res.status(400).json({ error: 'invalid business id' });
-  if (!db.prepare('select 1 from businesses where id=?').get(id)) return res.status(404).json({ error: 'not found' });
+  if (!(await db.prepare('select 1 from businesses where id=?').get(id))) return res.status(404).json({ error: 'not found' });
 
   const { errors, value } = validateBusinessInput(req.body ?? {}, { partial: true, requireServices: false });
   if (errors.length) return res.status(400).json({ error: 'validation failed', details: errors });
@@ -1768,26 +1797,26 @@ app.patch('/admin/businesses/:id', authenticate, businessAccess, requireOwner, (
   if (!keys.length) return res.status(400).json({ error: 'nothing to update' });
 
   try {
-    db.prepare(`update businesses set ${keys.map((k) => `${k}=?`).join(', ')} where id=?`).run(...keys.map((k) => value[k]), id);
-    return res.json(redactBusiness(db.prepare('select * from businesses where id=?').get(id)));
+    await db.prepare(`update businesses set ${keys.map((k) => `${k}=?`).join(', ')} where id=?`).run(...keys.map((k) => value[k]), id);
+    return res.json(redactBusiness(await db.prepare('select * from businesses where id=?').get(id)));
   } catch (err) {
     if (err.code === 'SQLITE_CONSTRAINT_UNIQUE' || err.code === '23505') return res.status(409).json({ error: 'phone_number_id already exists' });
     throw err;
   }
-});
+}));
 
 // ---------------------------------------------------------------------------
 // WhatsApp channel onboarding: per-tenant Meta credentials, connection test and
 // app subscription. Secrets are write-only; responses only expose hints.
 // ---------------------------------------------------------------------------
-function channelStatus(req, business) {
+async function channelStatus(req, business) {
   const hasOwnToken = Boolean(business.wa_token);
   const placeholderPhone = String(business.phone_number_id || '').startsWith('b_');
   const decrypted = hasOwnToken ? decryptSecret(business.wa_token) : null;
-  const lastInbound = db
+  const lastInbound = await db
     .prepare("select max(ts) as ts from messages where business_id=? and role='user'")
     .get(business.id);
-  const lastOutbound = db
+  const lastOutbound = await db
     .prepare("select max(sent_at) as ts from outbox where business_id=? and status='sent'")
     .get(business.id);
   const base = appBaseUrl(req);
@@ -1811,14 +1840,14 @@ function channelStatus(req, business) {
   };
 }
 
-app.get('/admin/businesses/:id/channel', authenticate, businessAccess, requireOwner, (req, res) => {
-  const business = businessOr404(req.params.id, res);
+app.get('/admin/businesses/:id/channel', authenticate, businessAccess, requireOwner, wrap(async (req, res) => {
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
-  return res.json(channelStatus(req, business));
-});
+  return res.json(await channelStatus(req, business));
+}));
 
-app.put('/admin/businesses/:id/channel', authenticate, businessAccess, requireOwner, (req, res) => {
-  const business = businessOr404(req.params.id, res);
+app.put('/admin/businesses/:id/channel', authenticate, businessAccess, requireOwner, wrap(async (req, res) => {
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
   const CHANNEL_FIELDS = ['phone_number_id', 'wa_waba_id', 'wa_token', 'app_secret', 'webhook_verify_token'];
   const body = req.body && typeof req.body === 'object' ? req.body : {};
@@ -1852,20 +1881,20 @@ app.put('/admin/businesses/:id/channel', authenticate, businessAccess, requireOw
   const keys = Object.keys(value);
   if (!keys.length) return res.status(400).json({ error: 'nothing to update' });
   try {
-    db.prepare(`update businesses set ${keys.map((k) => `${k}=?`).join(', ')} where id=?`).run(...keys.map((k) => value[k]), business.id);
+    await db.prepare(`update businesses set ${keys.map((k) => `${k}=?`).join(', ')} where id=?`).run(...keys.map((k) => value[k]), business.id);
   } catch (err) {
     if (err.code === 'SQLITE_CONSTRAINT_UNIQUE' || err.code === '23505') return res.status(409).json({ error: 'phone_number_id already exists' });
     throw err;
   }
-  logAudit(db, req, {
+  await logAudit(db, req, {
     businessId: business.id,
     action: 'channel_updated',
     entity: 'business',
     entityId: business.id,
     detail: { fields: provided, cleared: provided.filter((k) => value[k] === null || value[`${k}_enc`] === null) },
   });
-  return res.json(channelStatus(req, db.prepare('select * from businesses where id=?').get(business.id)));
-});
+  return res.json(await channelStatus(req, await db.prepare('select * from businesses where id=?').get(business.id)));
+}));
 
 /** Small Graph API helper for onboarding checks (never throws). */
 async function graphJson(url, { method = 'GET', token, timeoutMs = 10_000, body } = {}) {
@@ -1897,7 +1926,7 @@ async function graphJson(url, { method = 'GET', token, timeoutMs = 10_000, body 
 }
 
 app.post('/admin/businesses/:id/channel/test', authenticate, businessAccess, requireOwner, wrap(async (req, res) => {
-  const business = businessOr404(req.params.id, res);
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
   const token = businessToken(business);
   if (!token) return res.status(400).json({ error: 'configure a WhatsApp access token first' });
@@ -1930,18 +1959,18 @@ app.post('/admin/businesses/:id/channel/test', authenticate, businessAccess, req
 }));
 
 app.post('/admin/businesses/:id/channel/subscribe', authenticate, businessAccess, requireOwner, wrap(async (req, res) => {
-  const business = businessOr404(req.params.id, res);
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
   if (!business.wa_waba_id) return res.status(400).json({ error: 'configure wa_waba_id first' });
   const token = businessToken(business);
   if (!token) return res.status(400).json({ error: 'configure a WhatsApp access token first' });
   const result = await graphJson(`${config.waBaseUrl}/${business.wa_waba_id}/subscribed_apps`, { method: 'POST', token });
   if (!result.ok) return res.status(502).json({ error: `Subscribing app to WABA failed: ${result.error}` });
-  logAudit(db, req, { businessId: business.id, action: 'channel_subscribed', entity: 'business', entityId: business.id });
+  await logAudit(db, req, { businessId: business.id, action: 'channel_subscribed', entity: 'business', entityId: business.id });
   return res.json({ ok: true, success: result.data?.success !== false });
 }));
 
-app.get('/admin/businesses/:id/bookings', authenticate, businessAccess, (req, res) => {
+app.get('/admin/businesses/:id/bookings', authenticate, businessAccess, wrap(async (req, res) => {
   const id = parseId(req.params.id);
   if (!id) return res.status(400).json({ error: 'invalid business id' });
   const { limit, offset } = page(req.query);
@@ -1960,9 +1989,9 @@ app.get('/admin/businesses/:id/bookings', authenticate, businessAccess, (req, re
   }
   const order = upcoming ? 'start_ts asc, id asc' : 'start_ts desc, id desc';
   return res.json(
-    db.prepare(`select * from bookings where ${where.join(' and ')} order by ${order} limit ? offset ?`).all(...args, limit, offset),
+    await db.prepare(`select * from bookings where ${where.join(' and ')} order by ${order} limit ? offset ?`).all(...args, limit, offset),
   );
-});
+}));
 
 /** Create a confirmed booking. Used by the dashboard for public web-chat bookings. */
 app.post(
@@ -1970,7 +1999,7 @@ app.post(
   authenticate,
   businessAccess,
   wrap(async (req, res) => {
-    const business = businessOr404(req.params.id, res);
+    const business = await businessOr404(req.params.id, res);
     if (!business) return;
     const result = await createBooking(business, req.body ?? {});
     if (!result.ok) {
@@ -1979,7 +2008,7 @@ app.post(
         ...(result.slots ? { slots: result.slots } : {}),
       });
     }
-    logAudit(db, req, {
+    await logAudit(db, req, {
       businessId: business.id,
       action: 'booking_created',
       entity: 'booking',
@@ -1991,8 +2020,8 @@ app.post(
 );
 
 /** CSV export of the same filtered bookings the dashboard shows (no paging). */
-app.get('/admin/businesses/:id/bookings.csv', authenticate, businessAccess, (req, res) => {
-  const business = businessOr404(req.params.id, res);
+app.get('/admin/businesses/:id/bookings.csv', authenticate, businessAccess, wrap(async (req, res) => {
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
   const status = req.query.status === 'confirmed' || req.query.status === 'cancelled' ? req.query.status : null;
   const upcoming = req.query.upcoming === '1' || req.query.upcoming === 'true';
@@ -2008,7 +2037,7 @@ app.get('/admin/businesses/:id/bookings.csv', authenticate, businessAccess, (req
     args.push(Date.now());
   }
   const order = upcoming ? 'start_ts asc, id asc' : 'start_ts desc, id desc';
-  const rows = db
+  const rows = await db
     .prepare(`select * from bookings where ${where.join(' and ')} order by ${order} limit 10000`)
     .all(...args);
 
@@ -2062,13 +2091,13 @@ app.get('/admin/businesses/:id/bookings.csv', authenticate, businessAccess, (req
   res.setHeader('Content-Type', 'text/csv; charset=utf-8');
   res.setHeader('Content-Disposition', `attachment; filename="bookings-${new Date().toISOString().slice(0, 10)}.csv"`);
   return res.send(csv);
-});
+}));
 
 /** Counts for the dashboard tabs, so pagination never hides the totals. */
-app.get('/admin/businesses/:id/bookings/counts', authenticate, businessAccess, (req, res) => {
+app.get('/admin/businesses/:id/bookings/counts', authenticate, businessAccess, wrap(async (req, res) => {
   const id = parseId(req.params.id);
   if (!id) return res.status(400).json({ error: 'invalid business id' });
-  const row = db
+  const row = await db
     .prepare(
       `select count(*) as all_count,
               sum(case when status='confirmed' then 1 else 0 end) as confirmed_count,
@@ -2083,7 +2112,7 @@ app.get('/admin/businesses/:id/bookings/counts', authenticate, businessAccess, (
     cancelled: Number(row?.cancelled_count) || 0,
     upcoming: Number(row?.upcoming_count) || 0,
   });
-});
+}));
 
 /** Dashboard KPI/overview: one call returns every number the owner needs. */
 // Analytics is an expensive aggregate; a short cached window keeps a dashboard
@@ -2093,25 +2122,25 @@ const analyticsCache = createAnalyticsCache();
 app.get('/admin/businesses/:id/analytics', authenticate, businessAccess, wrap(async (req, res) => {
   const id = parseId(req.params.id);
   if (!id) return res.status(400).json({ error: 'invalid business id' });
-  const business = db.prepare('select * from businesses where id=?').get(id);
+  const business = await db.prepare('select * from businesses where id=?').get(id);
   if (!business) return res.status(404).json({ error: 'not found' });
   const days = req.query.days === undefined ? undefined : normalizeDays(req.query.days);
   return res.json(await analyticsCache.get(business, { days }));
 }));
 
-app.get('/admin/businesses/:id/messages', authenticate, businessAccess, (req, res) => {
+app.get('/admin/businesses/:id/messages', authenticate, businessAccess, wrap(async (req, res) => {
   const id = parseId(req.params.id);
   if (!id) return res.status(400).json({ error: 'invalid business id' });
   const { limit, offset } = page(req.query);
   const customer = req.query.customer ? String(req.query.customer) : null;
   return customer
     ? res.json(
-        db
+        await db
           .prepare('select * from messages where business_id=? and customer=? order by id desc limit ? offset ?')
           .all(id, customer, limit, offset),
       )
-    : res.json(db.prepare('select * from messages where business_id=? order by id desc limit ? offset ?').all(id, limit, offset));
-});
+    : res.json(await db.prepare('select * from messages where business_id=? order by id desc limit ? offset ?').all(id, limit, offset));
+}));
 
 // ---------------------------------------------------------------------------
 // Shared team inbox: conversation ownership, status, internal notes and canned
@@ -2123,17 +2152,17 @@ const MAX_NOTE_LENGTH = 4000;
 const MAX_CANNED_TITLE = 80;
 const MAX_CANNED_BODY = 4096;
 
-function conversationState(businessId, customer) {
+async function conversationState(businessId, customer) {
   return (
-    db
+    (await db
       .prepare('select * from conversation_state where business_id=? and customer=?')
-      .get(businessId, String(customer)) || null
+      .get(businessId, String(customer))) || null
   );
 }
 
-function ensureConversationState(businessId, customer) {
+async function ensureConversationState(businessId, customer) {
   const now = Date.now();
-  db.prepare(
+  await db.prepare(
     `insert into conversation_state(business_id,customer,status,created_at,updated_at) values(?,?,'open',?,?)
      on conflict(business_id, customer) do nothing`,
   ).run(businessId, String(customer), now, now);
@@ -2141,17 +2170,17 @@ function ensureConversationState(businessId, customer) {
 }
 
 /** Inbound messages (re)open a conversation so it surfaces in the team queue. */
-function markInboundConversation(businessId, customer) {
-  ensureConversationState(businessId, customer);
-  db.prepare(
+async function markInboundConversation(businessId, customer) {
+  await ensureConversationState(businessId, customer);
+  await db.prepare(
     "update conversation_state set status='open', updated_at=? where business_id=? and customer=?",
   ).run(Date.now(), businessId, String(customer));
 }
 
 /** A staff reply moves the thread to 'pending' and claims it when unassigned. */
-function markStaffReply(businessId, customer, userId) {
-  ensureConversationState(businessId, customer);
-  db.prepare(
+async function markStaffReply(businessId, customer, userId) {
+  await ensureConversationState(businessId, customer);
+  await db.prepare(
     `update conversation_state set
        status='pending',
        assigned_user_id=coalesce(assigned_user_id, ?),
@@ -2174,28 +2203,27 @@ function teamMembers(businessId) {
 }
 
 function assigneeFor(businessId, userId) {
-  if (!userId) return null;
-  return (
-    db
-      .prepare(
-        `select u.id, u.name, u.email, m.role
-         from users u join memberships m on m.user_id = u.id
-         where u.id=? and m.business_id=?`,
-      )
-      .get(userId, businessId) || null
-  );
+  if (!userId) return Promise.resolve(null);
+  return db
+    .prepare(
+      `select u.id, u.name, u.email, m.role
+       from users u join memberships m on m.user_id = u.id
+       where u.id=? and m.business_id=?`,
+    )
+    .get(userId, businessId)
+    .then((row) => row || null);
 }
 
 /** Resolve a conversation URL param to a customer that actually has history. */
-function conversationOr404(req, res) {
-  const business = businessOr404(req.params.id, res);
+async function conversationOr404(req, res) {
+  const business = await businessOr404(req.params.id, res);
   if (!business) return null;
   const customer = normalizePhone(req.params.customer);
   if (!/^\d{6,32}$/.test(customer)) {
     res.status(400).json({ error: 'invalid customer phone' });
     return null;
   }
-  const exists = db
+  const exists = await db
     .prepare('select 1 from messages where business_id=? and customer=? limit 1')
     .get(business.id, customer);
   if (!exists) {
@@ -2212,8 +2240,8 @@ function conversationOr404(req, res) {
  *
  * Filters: `status=open|pending|resolved`, `assigned=me|unassigned|<user id>`.
  */
-app.get('/admin/businesses/:id/conversations', authenticate, businessAccess, (req, res) => {
-  const business = businessOr404(req.params.id, res);
+app.get('/admin/businesses/:id/conversations', authenticate, businessAccess, wrap(async (req, res) => {
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
   const { limit, offset } = page(req.query);
 
@@ -2257,18 +2285,20 @@ app.get('/admin/businesses/:id/conversations', authenticate, businessAccess, (re
 
   const total =
     Number(
-      db
-        .prepare(
-          `select count(distinct m.customer) as c
-           from messages m
-           left join conversation_state s
-             on s.business_id = m.business_id and s.customer = m.customer
-           where ${whereSql}`,
-        )
-        .get(...args)?.c,
+      (
+        await db
+          .prepare(
+            `select count(distinct m.customer) as c
+             from messages m
+             left join conversation_state s
+               on s.business_id = m.business_id and s.customer = m.customer
+             where ${whereSql}`,
+          )
+          .get(...args)
+      )?.c,
     ) || 0;
 
-  const items = db
+  const items = await db
     .prepare(
       `select m.customer,
               c.name,
@@ -2304,25 +2334,25 @@ app.get('/admin/businesses/:id/conversations', authenticate, businessAccess, (re
     .all(WINDOW_MS, business.id, ...args, limit, offset);
 
   return res.json({ items, total, limit, offset });
-});
+}));
 
 /** Members available in the assignment picker (no passwords, no WhatsApp tokens). */
-app.get('/admin/businesses/:id/team', authenticate, businessAccess, (req, res) => {
-  const business = businessOr404(req.params.id, res);
+app.get('/admin/businesses/:id/team', authenticate, businessAccess, wrap(async (req, res) => {
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
   const me = req.auth?.kind === 'user' ? req.auth.user.id : null;
-  return res.json(teamMembers(business.id).map((member) => ({ ...member, is_me: member.id === me })));
-});
+  return res.json((await teamMembers(business.id)).map((member) => ({ ...member, is_me: member.id === me })));
+}));
 
 /** One conversation's inbox state plus its internal notes. */
 app.get('/admin/businesses/:id/conversations/:customer', authenticate, businessAccess, wrap(async (req, res) => {
-  const ctx = conversationOr404(req, res);
+  const ctx = await conversationOr404(req, res);
   if (!ctx) return;
   const { business, customer } = ctx;
-  const state = ensureConversationState(business.id, customer);
+  const state = await ensureConversationState(business.id, customer);
   const contact = await getContact(business.id, customer);
-  const assignee = assigneeFor(business.id, state.assigned_user_id);
-  const notes = db
+  const assignee = await assigneeFor(business.id, state.assigned_user_id);
+  const notes = await db
     .prepare(
       `select n.*, u.name as user_name, u.email as user_email
        from conversation_notes n left join users u on u.id = n.user_id
@@ -2332,9 +2362,11 @@ app.get('/admin/businesses/:id/conversations/:customer', authenticate, businessA
     .all(business.id, customer);
   const messageCount =
     Number(
-      db
-        .prepare('select count(*) as c from messages where business_id=? and customer=?')
-        .get(business.id, customer)?.c,
+      (
+        await db
+          .prepare('select count(*) as c from messages where business_id=? and customer=?')
+          .get(business.id, customer)
+      )?.c,
     ) || 0;
 
   return res.json({
@@ -2352,11 +2384,11 @@ app.get('/admin/businesses/:id/conversations/:customer', authenticate, businessA
 }));
 
 /** Assign a conversation and/or move it between open, pending and resolved. */
-app.patch('/admin/businesses/:id/conversations/:customer', authenticate, businessAccess, (req, res) => {
-  const ctx = conversationOr404(req, res);
+app.patch('/admin/businesses/:id/conversations/:customer', authenticate, businessAccess, wrap(async (req, res) => {
+  const ctx = await conversationOr404(req, res);
   if (!ctx) return;
   const { business, customer } = ctx;
-  ensureConversationState(business.id, customer);
+  await ensureConversationState(business.id, customer);
 
   const updates = {};
   if (req.body?.status !== undefined) {
@@ -2373,7 +2405,7 @@ app.patch('/admin/businesses/:id/conversations/:customer', authenticate, busines
     } else {
       const userId = parseId(raw);
       if (!userId) return res.status(400).json({ error: 'assigned_user_id must be a member id or null' });
-      if (!assigneeFor(business.id, userId)) {
+      if (!(await assigneeFor(business.id, userId))) {
         return res.status(400).json({ error: 'assignee is not a member of this business' });
       }
       updates.assigned_user_id = userId;
@@ -2384,12 +2416,12 @@ app.patch('/admin/businesses/:id/conversations/:customer', authenticate, busines
 
   updates.updated_at = Date.now();
   const columns = Object.keys(updates);
-  db.prepare(
+  await db.prepare(
     `update conversation_state set ${columns.map((column) => `${column}=?`).join(', ')}
      where business_id=? and customer=?`,
   ).run(...columns.map((column) => updates[column]), business.id, customer);
 
-  logAudit(db, req, {
+  await logAudit(db, req, {
     businessId: business.id,
     action: 'conversation_updated',
     entity: 'conversation',
@@ -2397,17 +2429,17 @@ app.patch('/admin/businesses/:id/conversations/:customer', authenticate, busines
     detail: updates,
   });
 
-  const state = conversationState(business.id, customer);
-  const assignee = assigneeFor(business.id, state.assigned_user_id);
+  const state = await conversationState(business.id, customer);
+  const assignee = await assigneeFor(business.id, state.assigned_user_id);
   return res.json({ customer, state: { ...state, assignee_name: assignee?.name || assignee?.email || null }, assignee });
-});
+}));
 
 /** Internal notes: visible to the team, never sent to the customer. */
-app.get('/admin/businesses/:id/conversations/:customer/notes', authenticate, businessAccess, (req, res) => {
-  const ctx = conversationOr404(req, res);
+app.get('/admin/businesses/:id/conversations/:customer/notes', authenticate, businessAccess, wrap(async (req, res) => {
+  const ctx = await conversationOr404(req, res);
   if (!ctx) return;
   return res.json(
-    db
+    await db
       .prepare(
         `select n.*, u.name as user_name, u.email as user_email
          from conversation_notes n left join users u on u.id = n.user_id
@@ -2415,10 +2447,10 @@ app.get('/admin/businesses/:id/conversations/:customer/notes', authenticate, bus
       )
       .all(ctx.business.id, ctx.customer),
   );
-});
+}));
 
-app.post('/admin/businesses/:id/conversations/:customer/notes', authenticate, businessAccess, (req, res) => {
-  const ctx = conversationOr404(req, res);
+app.post('/admin/businesses/:id/conversations/:customer/notes', authenticate, businessAccess, wrap(async (req, res) => {
+  const ctx = await conversationOr404(req, res);
   if (!ctx) return;
   const body = typeof req.body?.body === 'string' ? req.body.body.trim() : '';
   if (!body) return res.status(400).json({ error: 'note body is required' });
@@ -2427,10 +2459,10 @@ app.post('/admin/businesses/:id/conversations/:customer/notes', authenticate, bu
   }
 
   const userId = req.auth?.kind === 'user' ? req.auth.user.id : null;
-  const result = db
-    .prepare('insert into conversation_notes(business_id,customer,user_id,body,created_at) values(?,?,?,?,?)')
+  const result = await db
+    .prepare('insert into conversation_notes(business_id,customer,user_id,body,created_at) values(?,?,?,?,?) returning id')
     .run(ctx.business.id, ctx.customer, userId, body, Date.now());
-  const note = db
+  const note = await db
     .prepare(
       `select n.*, u.name as user_name, u.email as user_email
        from conversation_notes n left join users u on u.id = n.user_id
@@ -2438,7 +2470,7 @@ app.post('/admin/businesses/:id/conversations/:customer/notes', authenticate, bu
     )
     .get(result.lastInsertRowid);
   return res.status(201).json(note);
-});
+}));
 
 // Reusable replies, managed by any team member and inserted into the composer.
 const cannedSelect = `
@@ -2446,11 +2478,11 @@ const cannedSelect = `
   from canned_responses
 `;
 
-app.get('/admin/businesses/:id/canned-responses', authenticate, businessAccess, (req, res) => {
-  const business = businessOr404(req.params.id, res);
+app.get('/admin/businesses/:id/canned-responses', authenticate, businessAccess, wrap(async (req, res) => {
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
-  return res.json(db.prepare(`${cannedSelect} where business_id=? order by title`).all(business.id));
-});
+  return res.json(await db.prepare(`${cannedSelect} where business_id=? order by title`).all(business.id));
+}));
 
 function parseCannedInput(body, res, { partial = false } = {}) {
   const updates = {};
@@ -2481,57 +2513,57 @@ function parseCannedInput(body, res, { partial = false } = {}) {
   return updates;
 }
 
-app.post('/admin/businesses/:id/canned-responses', authenticate, businessAccess, (req, res) => {
-  const business = businessOr404(req.params.id, res);
+app.post('/admin/businesses/:id/canned-responses', authenticate, businessAccess, wrap(async (req, res) => {
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
   const input = parseCannedInput(req.body, res);
   if (!input) return;
-  const result = db
-    .prepare('insert into canned_responses(business_id,title,body,created_at) values(?,?,?,?)')
+  const result = await db
+    .prepare('insert into canned_responses(business_id,title,body,created_at) values(?,?,?,?) returning id')
     .run(business.id, input.title, input.body, Date.now());
-  return res.status(201).json(db.prepare('select * from canned_responses where id=?').get(result.lastInsertRowid));
-});
+  return res.status(201).json(await db.prepare('select * from canned_responses where id=?').get(result.lastInsertRowid));
+}));
 
-app.patch('/admin/businesses/:id/canned-responses/:cannedId', authenticate, businessAccess, (req, res) => {
-  const business = businessOr404(req.params.id, res);
+app.patch('/admin/businesses/:id/canned-responses/:cannedId', authenticate, businessAccess, wrap(async (req, res) => {
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
   const cannedId = parseId(req.params.cannedId);
   if (!cannedId) return res.status(400).json({ error: 'invalid canned response id' });
-  const row = db
+  const row = await db
     .prepare('select * from canned_responses where id=? and business_id=?')
     .get(cannedId, business.id);
   if (!row) return res.status(404).json({ error: 'not found' });
   const input = parseCannedInput(req.body, res, { partial: true });
   if (!input) return;
   const columns = Object.keys(input);
-  db.prepare(
+  await db.prepare(
     `update canned_responses set ${columns.map((column) => `${column}=?`).join(', ')} where id=?`,
   ).run(...columns.map((column) => input[column]), cannedId);
-  return res.json(db.prepare('select * from canned_responses where id=?').get(cannedId));
-});
+  return res.json(await db.prepare('select * from canned_responses where id=?').get(cannedId));
+}));
 
-app.delete('/admin/businesses/:id/canned-responses/:cannedId', authenticate, businessAccess, (req, res) => {
-  const business = businessOr404(req.params.id, res);
+app.delete('/admin/businesses/:id/canned-responses/:cannedId', authenticate, businessAccess, wrap(async (req, res) => {
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
   const cannedId = parseId(req.params.cannedId);
   if (!cannedId) return res.status(400).json({ error: 'invalid canned response id' });
-  const result = db
+  const result = await db
     .prepare('delete from canned_responses where id=? and business_id=?')
     .run(cannedId, business.id);
   if (result.changes === 0) return res.status(404).json({ error: 'not found' });
   return res.status(204).end();
-});
+}));
 
 // ---------------------------------------------------------------------------
 // Scheduling setup: resources, opening hours, holidays, waitlist.
 // ---------------------------------------------------------------------------
-function businessOr404(raw, res) {
+async function businessOr404(raw, res) {
   const id = parseId(raw);
   if (!id) {
     res.status(400).json({ error: 'invalid business id' });
     return null;
   }
-  const business = db.prepare('select * from businesses where id=?').get(id);
+  const business = await db.prepare('select * from businesses where id=?').get(id);
   if (!business) {
     res.status(404).json({ error: 'not found' });
     return null;
@@ -2552,13 +2584,13 @@ async function withTags(businessId, rows) {
 
 /** CSV import: creates/updates contacts, tags and per-contact campaign attributes. */
 app.post('/admin/businesses/:id/contacts/import', authenticate, businessAccess, wrap(async (req, res) => {
-  const business = businessOr404(req.params.id, res);
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
   const csv = typeof req.body?.csv === 'string' ? req.body.csv : '';
   if (!csv.trim()) return res.status(400).json({ error: 'csv is required' });
   if (csv.length > 2_000_000) return res.status(413).json({ error: 'CSV must be 2 MB or smaller' });
 
-  const existingContacts = db.prepare('select count(*) as c from contacts where business_id=?').get(business.id).c;
+  const existingContacts = (await db.prepare('select count(*) as c from contacts where business_id=?').get(business.id)).c;
   const contactLimit = limitsFor(business).contacts;
   const remaining = Math.max(0, contactLimit - existingContacts);
   const report = await importContacts(business.id, csv, { maxCreate: remaining });
@@ -2572,7 +2604,7 @@ app.post('/admin/businesses/:id/contacts/import', authenticate, businessAccess, 
       plan: planName(business),
     });
   }
-  logAudit(db, req, {
+  await logAudit(db, req, {
     businessId: business.id,
     action: 'contacts_imported',
     entity: 'contact',
@@ -2582,13 +2614,13 @@ app.post('/admin/businesses/:id/contacts/import', authenticate, businessAccess, 
 }));
 
 app.get('/admin/businesses/:id/contacts', authenticate, businessAccess, wrap(async (req, res) => {
-  const business = businessOr404(req.params.id, res);
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
   const { limit, offset } = page(req.query);
   const tag = req.query.tag ? normalizeTag(req.query.tag) : '';
 
   const rows = tag
-    ? db
+    ? await db
         .prepare(
           `select c.phone,c.name,c.opted_out,c.last_inbound_at,c.automation_paused_until,c.created_at
            from contacts c
@@ -2597,7 +2629,7 @@ app.get('/admin/businesses/:id/contacts', authenticate, businessAccess, wrap(asy
            order by coalesce(c.last_inbound_at, c.created_at) desc limit ? offset ?`,
         )
         .all(business.id, tag, limit, offset)
-    : db
+    : await db
         .prepare(
           'select phone,name,opted_out,last_inbound_at,automation_paused_until,created_at from contacts where business_id=? order by coalesce(last_inbound_at, created_at) desc limit ? offset ?',
         )
@@ -2608,12 +2640,12 @@ app.get('/admin/businesses/:id/contacts', authenticate, businessAccess, wrap(asy
 
 /** CSV export of contacts, honouring the same tag filter as the dashboard. */
 app.get('/admin/businesses/:id/contacts.csv', authenticate, businessAccess, wrap(async (req, res) => {
-  const business = businessOr404(req.params.id, res);
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
   const tag = req.query.tag ? normalizeTag(req.query.tag) : '';
 
   const rows = tag
-    ? db
+    ? await db
         .prepare(
           `select c.phone,c.name,c.opted_out,c.last_inbound_at,c.automation_paused_until,c.created_at
            from contacts c
@@ -2622,7 +2654,7 @@ app.get('/admin/businesses/:id/contacts.csv', authenticate, businessAccess, wrap
            order by coalesce(c.last_inbound_at, c.created_at) desc limit 10000`,
         )
         .all(business.id, tag)
-    : db
+    : await db
         .prepare(
           'select phone,name,opted_out,last_inbound_at,automation_paused_until,created_at from contacts where business_id=? order by coalesce(last_inbound_at, created_at) desc limit 10000',
         )
@@ -2649,7 +2681,7 @@ app.get('/admin/businesses/:id/contacts.csv', authenticate, businessAccess, wrap
 
 /** One contact, for the selected conversation header and composer. */
 app.get('/admin/businesses/:id/contacts/:phone', authenticate, businessAccess, wrap(async (req, res) => {
-  const business = businessOr404(req.params.id, res);
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
   const contact = await getContact(business.id, normalizePhone(req.params.phone));
   if (!contact) return res.status(404).json({ error: 'not found' });
@@ -2661,13 +2693,13 @@ app.get('/admin/businesses/:id/contacts/:phone', authenticate, businessAccess, w
 }));
 
 app.get('/admin/businesses/:id/tags', authenticate, businessAccess, wrap(async (req, res) => {
-  const business = businessOr404(req.params.id, res);
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
   return res.json(await listTags(business.id));
 }));
 
 app.put('/admin/businesses/:id/contacts/:phone/tags', authenticate, businessAccess, wrap(async (req, res) => {
-  const business = businessOr404(req.params.id, res);
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
   const phone = normalizePhone(req.params.phone);
   const contact = await getContact(business.id, phone);
@@ -2681,7 +2713,7 @@ app.put('/admin/businesses/:id/contacts/:phone/tags', authenticate, businessAcce
 }));
 
 app.post('/admin/businesses/:id/contacts/:phone/opt-out', authenticate, businessAccess, wrap(async (req, res) => {
-  const business = businessOr404(req.params.id, res);
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
   if (typeof req.body?.opted_out !== 'boolean') return res.status(400).json({ error: 'opted_out must be a boolean' });
   const contact = await setOptOut(business.id, normalizePhone(req.params.phone), req.body.opted_out);
@@ -2689,36 +2721,36 @@ app.post('/admin/businesses/:id/contacts/:phone/opt-out', authenticate, business
 }));
 
 app.post('/admin/businesses/:id/contacts/:phone/resume-bot', authenticate, businessAccess, wrap(async (req, res) => {
-  const business = businessOr404(req.params.id, res);
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
   const contact = await resumeAutomation(business.id, normalizePhone(req.params.phone));
   return res.json(contact);
 }));
 
-app.get('/admin/businesses/:id/resources', authenticate, businessAccess, (req, res) => {
-  const business = businessOr404(req.params.id, res);
+app.get('/admin/businesses/:id/resources', authenticate, businessAccess, wrap(async (req, res) => {
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
-  return res.json(db.prepare('select * from resources where business_id=? order by id').all(business.id));
-});
+  return res.json(await db.prepare('select * from resources where business_id=? order by id').all(business.id));
+}));
 
-app.post('/admin/businesses/:id/resources', authenticate, businessAccess, (req, res) => {
-  const business = businessOr404(req.params.id, res);
+app.post('/admin/businesses/:id/resources', authenticate, businessAccess, wrap(async (req, res) => {
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
   const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
   if (!name || name.length > 80) return res.status(400).json({ error: 'name is required (max 80 chars)' });
   const active = req.body?.active === false ? 0 : 1;
-  const result = db
-    .prepare('insert into resources(business_id,name,active,created_at) values(?,?,?,?)')
+  const result = await db
+    .prepare('insert into resources(business_id,name,active,created_at) values(?,?,?,?) returning id')
     .run(business.id, name, active, Date.now());
-  return res.status(201).json(db.prepare('select * from resources where id=?').get(result.lastInsertRowid));
-});
+  return res.status(201).json(await db.prepare('select * from resources where id=?').get(result.lastInsertRowid));
+}));
 
-app.patch('/admin/businesses/:id/resources/:resourceId', authenticate, businessAccess, (req, res) => {
-  const business = businessOr404(req.params.id, res);
+app.patch('/admin/businesses/:id/resources/:resourceId', authenticate, businessAccess, wrap(async (req, res) => {
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
   const resourceId = parseId(req.params.resourceId);
   if (!resourceId) return res.status(400).json({ error: 'invalid resource id' });
-  const row = db.prepare('select * from resources where id=? and business_id=?').get(resourceId, business.id);
+  const row = await db.prepare('select * from resources where id=? and business_id=?').get(resourceId, business.id);
   if (!row) return res.status(404).json({ error: 'not found' });
 
   const updates = {};
@@ -2730,35 +2762,35 @@ app.patch('/admin/businesses/:id/resources/:resourceId', authenticate, businessA
   if (req.body?.active !== undefined) updates.active = req.body.active ? 1 : 0;
   const keys = Object.keys(updates);
   if (!keys.length) return res.status(400).json({ error: 'nothing to update' });
-  db.prepare(`update resources set ${keys.map((k) => `${k}=?`).join(', ')} where id=?`).run(
+  await db.prepare(`update resources set ${keys.map((k) => `${k}=?`).join(', ')} where id=?`).run(
     ...keys.map((k) => updates[k]),
     resourceId,
   );
-  return res.json(db.prepare('select * from resources where id=?').get(resourceId));
-});
+  return res.json(await db.prepare('select * from resources where id=?').get(resourceId));
+}));
 
 const validMinutes = (n, max) => Number.isInteger(n) && n >= 0 && n <= max;
 
-app.get('/admin/businesses/:id/hours', authenticate, businessAccess, (req, res) => {
-  const business = businessOr404(req.params.id, res);
+app.get('/admin/businesses/:id/hours', authenticate, businessAccess, wrap(async (req, res) => {
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
   return res.json(
-    db
+    await db
       .prepare(
         'select * from hours where business_id=? order by weekday, resource_id is not null, resource_id, opens',
       )
       .all(business.id),
   );
-});
+}));
 
 /** Replace the opening windows for one scope (business-wide or one resource). */
-function replaceHours(business, body, res) {
+async function replaceHours(business, body, res) {
   const resourceId = body?.resource_id === undefined || body?.resource_id === null ? null : parseId(body.resource_id);
   if (body?.resource_id !== undefined && body?.resource_id !== null && !resourceId) {
     res.status(400).json({ error: 'invalid resource_id' });
     return;
   }
-  if (resourceId != null && !db.prepare('select 1 from resources where id=? and business_id=?').get(resourceId, business.id)) {
+  if (resourceId != null && !(await db.prepare('select 1 from resources where id=? and business_id=?').get(resourceId, business.id))) {
     res.status(404).json({ error: 'resource not found' });
     return;
   }
@@ -2785,27 +2817,27 @@ function replaceHours(business, body, res) {
     clean.push({ weekday, opens, closes });
   }
 
-  const tx = db.transaction(() => {
+  const tx = db.transaction(async () => {
     if (resourceId == null) {
-      db.prepare('delete from hours where business_id=? and resource_id is null').run(business.id);
+      await db.prepare('delete from hours where business_id=? and resource_id is null').run(business.id);
     } else {
-      db.prepare('delete from hours where business_id=? and resource_id=?').run(business.id, resourceId);
+      await db.prepare('delete from hours where business_id=? and resource_id=?').run(business.id, resourceId);
     }
     const insert = db.prepare('insert into hours(business_id,resource_id,weekday,opens,closes) values(?,?,?,?,?)');
-    for (const row of clean) insert.run(business.id, resourceId, row.weekday, row.opens, row.closes);
+    for (const row of clean) await insert.run(business.id, resourceId, row.weekday, row.opens, row.closes);
   });
-  tx();
+  await tx();
 
   res.json(
-    db
+    await db
       .prepare('select * from hours where business_id=? and resource_id is not distinct from ? order by weekday,opens')
       .all(business.id, resourceId),
   );
 }
 
 /** Append one opening window, or replace a whole scope when `hours[]` is supplied. */
-app.post('/admin/businesses/:id/hours', authenticate, businessAccess, (req, res) => {
-  const business = businessOr404(req.params.id, res);
+app.post('/admin/businesses/:id/hours', authenticate, businessAccess, wrap(async (req, res) => {
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
   if (Array.isArray(req.body?.hours)) return replaceHours(business, req.body, res);
   const weekday = Number(req.body?.weekday);
@@ -2818,74 +2850,74 @@ app.post('/admin/businesses/:id/hours', authenticate, businessAccess, (req, res)
   const resourceId =
     req.body?.resource_id === undefined || req.body?.resource_id === null ? null : parseId(req.body.resource_id);
   if (req.body?.resource_id != null && !resourceId) return res.status(400).json({ error: 'invalid resource_id' });
-  if (resourceId != null && !db.prepare('select 1 from resources where id=? and business_id=?').get(resourceId, business.id))
+  if (resourceId != null && !(await db.prepare('select 1 from resources where id=? and business_id=?').get(resourceId, business.id)))
     return res.status(404).json({ error: 'resource not found' });
-  const result = db
-    .prepare('insert into hours(business_id,resource_id,weekday,opens,closes) values(?,?,?,?,?)')
+  const result = await db
+    .prepare('insert into hours(business_id,resource_id,weekday,opens,closes) values(?,?,?,?,?) returning id')
     .run(business.id, resourceId, weekday, opens, closes);
-  return res.status(201).json(db.prepare('select * from hours where id=?').get(result.lastInsertRowid));
-});
+  return res.status(201).json(await db.prepare('select * from hours where id=?').get(result.lastInsertRowid));
+}));
 
 /** Replace the opening windows for one scope (business-wide or one resource). */
-app.put('/admin/businesses/:id/hours', authenticate, businessAccess, (req, res) => {
-  const business = businessOr404(req.params.id, res);
+app.put('/admin/businesses/:id/hours', authenticate, businessAccess, wrap(async (req, res) => {
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
   return replaceHours(business, req.body, res);
-});
+}));
 
-app.get('/admin/businesses/:id/holidays', authenticate, businessAccess, (req, res) => {
-  const business = businessOr404(req.params.id, res);
+app.get('/admin/businesses/:id/holidays', authenticate, businessAccess, wrap(async (req, res) => {
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
-  return res.json(db.prepare('select * from holidays where business_id=? order by date').all(business.id));
-});
+  return res.json(await db.prepare('select * from holidays where business_id=? order by date').all(business.id));
+}));
 
-app.post('/admin/businesses/:id/holidays', authenticate, businessAccess, (req, res) => {
-  const business = businessOr404(req.params.id, res);
+app.post('/admin/businesses/:id/holidays', authenticate, businessAccess, wrap(async (req, res) => {
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
   const date = typeof req.body?.date === 'string' ? req.body.date.trim() : '';
   if (!isRealDate(date)) return res.status(400).json({ error: 'date must be a real date in YYYY-MM-DD format' });
   const resourceId =
     req.body?.resource_id === undefined || req.body?.resource_id === null ? null : parseId(req.body.resource_id);
   if (req.body?.resource_id != null && !resourceId) return res.status(400).json({ error: 'invalid resource_id' });
-  if (resourceId != null && !db.prepare('select 1 from resources where id=? and business_id=?').get(resourceId, business.id))
+  if (resourceId != null && !(await db.prepare('select 1 from resources where id=? and business_id=?').get(resourceId, business.id)))
     return res.status(404).json({ error: 'resource not found' });
   const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim().slice(0, 120) : null;
-  const result = db
-    .prepare('insert into holidays(business_id,resource_id,date,reason) values(?,?,?,?)')
+  const result = await db
+    .prepare('insert into holidays(business_id,resource_id,date,reason) values(?,?,?,?) returning id')
     .run(business.id, resourceId, date, reason);
-  return res.status(201).json(db.prepare('select * from holidays where id=?').get(result.lastInsertRowid));
-});
+  return res.status(201).json(await db.prepare('select * from holidays where id=?').get(result.lastInsertRowid));
+}));
 
-app.delete('/admin/businesses/:id/holidays/:holidayId', authenticate, businessAccess, (req, res) => {
-  const business = businessOr404(req.params.id, res);
+app.delete('/admin/businesses/:id/holidays/:holidayId', authenticate, businessAccess, wrap(async (req, res) => {
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
   const holidayId = parseId(req.params.holidayId);
   if (!holidayId) return res.status(400).json({ error: 'invalid holiday id' });
-  const changed = db.prepare('delete from holidays where id=? and business_id=?').run(holidayId, business.id).changes;
+  const changed = (await db.prepare('delete from holidays where id=? and business_id=?').run(holidayId, business.id)).changes;
   if (!changed) return res.status(404).json({ error: 'not found' });
   return res.sendStatus(204);
-});
+}));
 
-app.get('/admin/businesses/:id/waitlist', authenticate, businessAccess, (req, res) => {
-  const business = businessOr404(req.params.id, res);
+app.get('/admin/businesses/:id/waitlist', authenticate, businessAccess, wrap(async (req, res) => {
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
   const status = req.query.status ? String(req.query.status) : null;
   return status
     ? res.json(
-        db.prepare('select * from waitlist where business_id=? and status=? order by created_at').all(business.id, status),
+        await db.prepare('select * from waitlist where business_id=? and status=? order by created_at').all(business.id, status),
       )
-    : res.json(db.prepare('select * from waitlist where business_id=? order by created_at').all(business.id));
-});
+    : res.json(await db.prepare('select * from waitlist where business_id=? order by created_at').all(business.id));
+}));
 
 // Staff-initiated cancellation from the dashboard.
 app.post('/admin/bookings/:id/cancel', authenticate, wrap(async (req, res) => {
   const id = parseId(req.params.id);
   if (!id) return res.status(400).json({ error: 'invalid booking id' });
-  const booking = db.prepare('select * from bookings where id=?').get(id);
-  if (!booking || !canAccessBusiness(req, booking.business_id)) return res.status(404).json({ error: 'not found' });
+  const booking = await db.prepare('select * from bookings where id=?').get(id);
+  if (!booking || !(await canAccessBusiness(req, booking.business_id))) return res.status(404).json({ error: 'not found' });
   if (booking.status === 'cancelled') return res.status(409).json({ error: 'booking is already cancelled' });
-  db.prepare("update bookings set status='cancelled', reminder_queued_at=null where id=?").run(id);
-  const business = db.prepare('select * from businesses where id=?').get(booking.business_id);
+  await db.prepare("update bookings set status='cancelled', reminder_queued_at=null where id=?").run(id);
+  const business = await db.prepare('select * from businesses where id=?').get(booking.business_id);
   const outreach = business
     ? await notifyWaitlist(business, {
         service: booking.service,
@@ -2894,8 +2926,8 @@ app.post('/admin/bookings/:id/cancel', authenticate, wrap(async (req, res) => {
       })
     : { notified: 0 };
   worker?.kick();
-  logAudit(db, req, { businessId: booking.business_id, action: 'booking_cancelled', entity: 'booking', entityId: id });
-  return res.json({ ...db.prepare('select * from bookings where id=?').get(id), waitlist_notified: outreach.notified });
+  await logAudit(db, req, { businessId: booking.business_id, action: 'booking_cancelled', entity: 'booking', entityId: id });
+  return res.json({ ...(await db.prepare('select * from bookings where id=?').get(id)), waitlist_notified: outreach.notified });
 }));
 
 // Staff reply from the dashboard. Text and media obey Meta's 24-hour rule;
@@ -2942,7 +2974,7 @@ function parseTemplateInput(template, res) {
 }
 
 app.post('/admin/businesses/:id/messages', authenticate, businessAccess, wrap(async (req, res) => {
-  const business = businessOr404(req.params.id, res);
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
 
   const to = normalizePhone(req.body?.to ?? '');
@@ -3027,14 +3059,14 @@ app.post('/admin/businesses/:id/messages', authenticate, businessAccess, wrap(as
   }
 
   const ts = Date.now();
-  const inserted = db
-    .prepare("insert into messages(business_id,customer,role,body,ts,author) values(?,?,?,?,?,?)")
+  const inserted = await db
+    .prepare("insert into messages(business_id,customer,role,body,ts,author) values(?,?,?,?,?,?) returning id")
     .run(business.id, to, 'assistant', logBody, ts, 'human');
   const messageId = Number(inserted.lastInsertRowid);
   // Inbox bookkeeping: replying claims the conversation if unowned and marks it
   // pending (waiting on the customer). Only a signed-in user can be assigned.
   const replyingUserId = req.auth?.kind === 'user' ? req.auth.user.id : null;
-  markStaffReply(business.id, to, replyingUserId);
+  await markStaffReply(business.id, to, replyingUserId);
 
   const jobId = await enqueue({
     businessId: business.id,
@@ -3047,7 +3079,7 @@ app.post('/admin/businesses/:id/messages', authenticate, businessAccess, wrap(as
   metrics.inc(`human_${kind}_queued`);
   const pausedUntil = (await pauseAutomation(business.id, to))?.automation_paused_until ?? null;
   worker?.kick();
-  logAudit(db, req, {
+  await logAudit(db, req, {
     businessId: business.id,
     action: 'staff_reply',
     entity: 'conversation',
@@ -3077,75 +3109,75 @@ const broadcastSelect = `
 `;
 
 /** How many contacts could receive a campaign right now. */
-app.get('/admin/businesses/:id/broadcasts/audience', authenticate, businessAccess, (req, res) => {
-  const business = businessOr404(req.params.id, res);
+app.get('/admin/businesses/:id/broadcasts/audience', authenticate, businessAccess, wrap(async (req, res) => {
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
-  const row = db
+  const row = await db
     .prepare(
       'select count(*) as total from contacts where business_id=? and opted_out=0 and last_inbound_at is not null',
     )
     .get(business.id);
   return res.json({ total: Number(row?.total) || 0 });
-});
+}));
 
 /** Data-driven audiences for outreach (lapsed, new, top spenders, ...). */
 app.get('/admin/businesses/:id/segments', authenticate, businessAccess, wrap(async (req, res) => {
-  const business = businessOr404(req.params.id, res);
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
   return res.json(await segmentCounts(business.id));
 }));
 
-app.get('/admin/businesses/:id/broadcasts', authenticate, businessAccess, (req, res) => {
-  const business = businessOr404(req.params.id, res);
+app.get('/admin/businesses/:id/broadcasts', authenticate, businessAccess, wrap(async (req, res) => {
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
   const { limit, offset } = page(req.query);
   return res.json(
-    db
+    await db
       .prepare(`${broadcastSelect} where b.business_id=? order by b.id desc limit ? offset ?`)
       .all(business.id, limit, offset),
   );
-});
+}));
 
-app.get('/admin/businesses/:id/broadcasts/:broadcastId', authenticate, businessAccess, (req, res) => {
-  const business = businessOr404(req.params.id, res);
+app.get('/admin/businesses/:id/broadcasts/:broadcastId', authenticate, businessAccess, wrap(async (req, res) => {
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
   const id = parseId(req.params.broadcastId);
   if (!id) return res.status(400).json({ error: 'invalid broadcast id' });
-  const broadcast = db
+  const broadcast = await db
     .prepare(`${broadcastSelect} where b.id=? and b.business_id=?`)
     .get(id, business.id);
   if (!broadcast) return res.status(404).json({ error: 'not found' });
   return res.json(broadcast);
-});
+}));
 
-app.get('/admin/businesses/:id/broadcasts/:broadcastId/recipients', authenticate, businessAccess, (req, res) => {
-  const business = businessOr404(req.params.id, res);
+app.get('/admin/businesses/:id/broadcasts/:broadcastId/recipients', authenticate, businessAccess, wrap(async (req, res) => {
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
   const id = parseId(req.params.broadcastId);
   if (!id) return res.status(400).json({ error: 'invalid broadcast id' });
-  const broadcast = db.prepare('select id from broadcasts where id=? and business_id=?').get(id, business.id);
+  const broadcast = await db.prepare('select id from broadcasts where id=? and business_id=?').get(id, business.id);
   if (!broadcast) return res.status(404).json({ error: 'not found' });
   const { limit, offset } = page(req.query);
   const status = req.query.status ? String(req.query.status) : null;
   return status
     ? res.json(
-        db
+        await db
           .prepare(
             'select * from broadcast_recipients where broadcast_id=? and status=? order by id limit ? offset ?',
           )
           .all(id, status, limit, offset),
       )
     : res.json(
-        db
+        await db
           .prepare('select * from broadcast_recipients where broadcast_id=? order by id limit ? offset ?')
           .all(id, limit, offset),
       );
-});
+}));
 
 app.post('/admin/businesses/:id/broadcasts', authenticate, businessAccess, requireOwner, wrap(async (req, res) => {
-  const business = businessOr404(req.params.id, res);
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
-  const broadcastLimit = limitExceeded(business, 'broadcasts_per_month', broadcastsThisMonth(db, business.id));
+  const broadcastLimit = limitExceeded(business, 'broadcasts_per_month', await broadcastsThisMonth(db, business.id));
   if (broadcastLimit) return res.status(402).json(broadcastLimit);
 
   const parsed = parseTemplateInput(req.body?.template, res);
@@ -3193,7 +3225,7 @@ app.post('/admin/businesses/:id/broadcasts', authenticate, businessAccess, requi
     }
     audience = { type: 'segment', segment, count: recipients.length };
   } else {
-    const rows = db
+    const rows = await db
       .prepare(
         'select phone from contacts where business_id=? and opted_out=0 and last_inbound_at is not null order by id',
       )
@@ -3307,52 +3339,52 @@ app.post('/admin/businesses/:id/broadcasts', authenticate, businessAccess, requi
     .json(await adb.prepare(`${broadcastSelect} where b.id=? and b.business_id=?`).get(broadcastId, business.id));
 }));
 
-app.post('/admin/businesses/:id/broadcasts/:broadcastId/cancel', authenticate, businessAccess, requireOwner, (req, res) => {
-  const business = businessOr404(req.params.id, res);
+app.post('/admin/businesses/:id/broadcasts/:broadcastId/cancel', authenticate, businessAccess, requireOwner, wrap(async (req, res) => {
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
   const id = parseId(req.params.broadcastId);
   if (!id) return res.status(400).json({ error: 'invalid broadcast id' });
-  const broadcast = db.prepare('select * from broadcasts where id=? and business_id=?').get(id, business.id);
+  const broadcast = await db.prepare('select * from broadcasts where id=? and business_id=?').get(id, business.id);
   if (!broadcast) return res.status(404).json({ error: 'not found' });
   if (broadcast.status === 'cancelled') {
     return res.status(409).json({ error: 'broadcast is already cancelled' });
   }
 
   const now = Date.now();
-  const tx = db.transaction(() => {
+  const tx = db.transaction(async () => {
     // Only jobs still waiting can be stopped; a message already handed to the
     // Graph API cannot be unsent.
-    db.prepare(
+    await db.prepare(
       "update outbox set status='dead', last_error='broadcast cancelled' where id in (select outbox_id from broadcast_recipients where broadcast_id=? and status='queued' and outbox_id is not null) and status='pending'",
     ).run(id);
-    db.prepare(
+    await db.prepare(
       "update broadcast_recipients set status='skipped', error='broadcast cancelled' where broadcast_id=? and status='queued' and outbox_id in (select id from outbox where status='dead')",
     ).run(id);
-    db.prepare("update broadcasts set status='cancelled', finished_at=? where id=?").run(now, id);
+    await db.prepare("update broadcasts set status='cancelled', finished_at=? where id=?").run(now, id);
   });
-  tx();
+  await tx();
 
   metrics.inc('broadcasts_cancelled');
-  return res.json(db.prepare(`${broadcastSelect} where b.id=?`).get(id));
-});
+  return res.json(await db.prepare(`${broadcastSelect} where b.id=?`).get(id));
+}));
 
 // ---------------------------------------------------------------------------
 // Template studio: local drafts, Meta submission and approval-status sync.
 // ---------------------------------------------------------------------------
 app.get('/admin/businesses/:id/templates', authenticate, businessAccess, requireOwner, wrap(async (req, res) => {
-  const business = businessOr404(req.params.id, res);
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
   return res.json(await listTemplates(business.id));
 }));
 
 app.post('/admin/businesses/:id/templates', authenticate, businessAccess, requireOwner, wrap(async (req, res) => {
-  const business = businessOr404(req.params.id, res);
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
   const parsed = validateTemplate(req.body ?? {});
   if (parsed.error) return res.status(400).json({ error: parsed.error });
   const created = await insertTemplate(business.id, parsed.value, req.auth?.user?.id ?? null);
   if (created.error) return res.status(409).json({ error: created.error });
-  logAudit(db, req, {
+  await logAudit(db, req, {
     businessId: business.id,
     action: 'template_created',
     entity: 'template',
@@ -3363,7 +3395,7 @@ app.post('/admin/businesses/:id/templates', authenticate, businessAccess, requir
 }));
 
 app.patch('/admin/businesses/:id/templates/:templateId', authenticate, businessAccess, requireOwner, wrap(async (req, res) => {
-  const business = businessOr404(req.params.id, res);
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
   const id = parseId(req.params.templateId);
   if (!id) return res.status(400).json({ error: 'invalid template id' });
@@ -3372,7 +3404,7 @@ app.patch('/admin/businesses/:id/templates/:templateId', authenticate, businessA
   const result = await updateTemplate(business.id, id, parsed.value);
   if (result.notFound) return res.status(404).json({ error: 'not found' });
   if (result.error) return res.status(409).json({ error: result.error });
-  logAudit(db, req, {
+  await logAudit(db, req, {
     businessId: business.id,
     action: 'template_updated',
     entity: 'template',
@@ -3382,14 +3414,14 @@ app.patch('/admin/businesses/:id/templates/:templateId', authenticate, businessA
 }));
 
 app.delete('/admin/businesses/:id/templates/:templateId', authenticate, businessAccess, requireOwner, wrap(async (req, res) => {
-  const business = businessOr404(req.params.id, res);
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
   const id = parseId(req.params.templateId);
   if (!id) return res.status(400).json({ error: 'invalid template id' });
   const result = await deleteTemplate(business.id, id);
   if (result.notFound) return res.status(404).json({ error: 'not found' });
   if (result.error) return res.status(409).json({ error: result.error });
-  logAudit(db, req, {
+  await logAudit(db, req, {
     businessId: business.id,
     action: 'template_deleted',
     entity: 'template',
@@ -3399,13 +3431,13 @@ app.delete('/admin/businesses/:id/templates/:templateId', authenticate, business
 }));
 
 app.post('/admin/businesses/:id/templates/:templateId/submit', authenticate, businessAccess, requireOwner, wrap(async (req, res) => {
-  const business = businessOr404(req.params.id, res);
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
   const id = parseId(req.params.templateId);
   if (!id) return res.status(400).json({ error: 'invalid template id' });
   const result = await submitTemplate(business, id);
   if (result.error) return res.status(result.status || 502).json({ error: result.error });
-  logAudit(db, req, {
+  await logAudit(db, req, {
     businessId: business.id,
     action: 'template_submitted',
     entity: 'template',
@@ -3416,11 +3448,11 @@ app.post('/admin/businesses/:id/templates/:templateId/submit', authenticate, bus
 }));
 
 app.post('/admin/businesses/:id/templates/sync', authenticate, businessAccess, requireOwner, wrap(async (req, res) => {
-  const business = businessOr404(req.params.id, res);
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
   const result = await syncTemplates(business);
   if (result.error) return res.status(result.status || 502).json({ error: result.error });
-  logAudit(db, req, {
+  await logAudit(db, req, {
     businessId: business.id,
     action: 'templates_synced',
     entity: 'template',
@@ -3433,18 +3465,18 @@ app.post('/admin/businesses/:id/templates/sync', authenticate, businessAccess, r
 // RAG knowledge base: curated Q&A answered by the bot without an LLM.
 // ---------------------------------------------------------------------------
 app.get('/admin/businesses/:id/knowledge', authenticate, businessAccess, requireOwner, wrap(async (req, res) => {
-  const business = businessOr404(req.params.id, res);
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
   return res.json(await listKnowledge(business.id));
 }));
 
 app.post('/admin/businesses/:id/knowledge', authenticate, businessAccess, requireOwner, wrap(async (req, res) => {
-  const business = businessOr404(req.params.id, res);
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
   const parsed = validateKnowledge(req.body ?? {});
   if (parsed.error) return res.status(400).json({ error: parsed.error });
   const id = await createKnowledge(business.id, parsed.value);
-  logAudit(db, req, {
+  await logAudit(db, req, {
     businessId: business.id,
     action: 'knowledge_created',
     entity: 'knowledge',
@@ -3455,7 +3487,7 @@ app.post('/admin/businesses/:id/knowledge', authenticate, businessAccess, requir
 }));
 
 app.patch('/admin/businesses/:id/knowledge/:entryId', authenticate, businessAccess, requireOwner, wrap(async (req, res) => {
-  const business = businessOr404(req.params.id, res);
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
   const id = parseId(req.params.entryId);
   if (!id) return res.status(400).json({ error: 'invalid entry id' });
@@ -3463,7 +3495,7 @@ app.patch('/admin/businesses/:id/knowledge/:entryId', authenticate, businessAcce
   if (parsed.error) return res.status(400).json({ error: parsed.error });
   const result = await updateKnowledge(business.id, id, parsed.value);
   if (result.notFound) return res.status(404).json({ error: 'not found' });
-  logAudit(db, req, {
+  await logAudit(db, req, {
     businessId: business.id,
     action: 'knowledge_updated',
     entity: 'knowledge',
@@ -3473,12 +3505,12 @@ app.patch('/admin/businesses/:id/knowledge/:entryId', authenticate, businessAcce
 }));
 
 app.delete('/admin/businesses/:id/knowledge/:entryId', authenticate, businessAccess, requireOwner, wrap(async (req, res) => {
-  const business = businessOr404(req.params.id, res);
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
   const id = parseId(req.params.entryId);
   if (!id) return res.status(400).json({ error: 'invalid entry id' });
   if (!(await deleteKnowledge(business.id, id))) return res.status(404).json({ error: 'not found' });
-  logAudit(db, req, {
+  await logAudit(db, req, {
     businessId: business.id,
     action: 'knowledge_deleted',
     entity: 'knowledge',
@@ -3491,18 +3523,18 @@ app.delete('/admin/businesses/:id/knowledge/:entryId', authenticate, businessAcc
 // Keyword flows: deterministic auto-replies with optional quick-reply buttons.
 // ---------------------------------------------------------------------------
 app.get('/admin/businesses/:id/flows', authenticate, businessAccess, requireOwner, wrap(async (req, res) => {
-  const business = businessOr404(req.params.id, res);
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
   return res.json(await listFlows(business.id));
 }));
 
 app.post('/admin/businesses/:id/flows', authenticate, businessAccess, requireOwner, wrap(async (req, res) => {
-  const business = businessOr404(req.params.id, res);
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
   const parsed = validateFlow(req.body ?? {});
   if (parsed.error) return res.status(400).json({ error: parsed.error });
   const id = await createFlow(business.id, parsed.value);
-  logAudit(db, req, {
+  await logAudit(db, req, {
     businessId: business.id,
     action: 'flow_created',
     entity: 'flow',
@@ -3513,7 +3545,7 @@ app.post('/admin/businesses/:id/flows', authenticate, businessAccess, requireOwn
 }));
 
 app.patch('/admin/businesses/:id/flows/:flowId', authenticate, businessAccess, requireOwner, wrap(async (req, res) => {
-  const business = businessOr404(req.params.id, res);
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
   const id = parseId(req.params.flowId);
   if (!id) return res.status(400).json({ error: 'invalid flow id' });
@@ -3521,7 +3553,7 @@ app.patch('/admin/businesses/:id/flows/:flowId', authenticate, businessAccess, r
   if (parsed.error) return res.status(400).json({ error: parsed.error });
   const result = await updateFlow(business.id, id, parsed.value);
   if (result.notFound) return res.status(404).json({ error: 'not found' });
-  logAudit(db, req, {
+  await logAudit(db, req, {
     businessId: business.id,
     action: 'flow_updated',
     entity: 'flow',
@@ -3531,12 +3563,12 @@ app.patch('/admin/businesses/:id/flows/:flowId', authenticate, businessAccess, r
 }));
 
 app.delete('/admin/businesses/:id/flows/:flowId', authenticate, businessAccess, requireOwner, wrap(async (req, res) => {
-  const business = businessOr404(req.params.id, res);
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
   const id = parseId(req.params.flowId);
   if (!id) return res.status(400).json({ error: 'invalid flow id' });
   if (!(await deleteFlow(business.id, id))) return res.status(404).json({ error: 'not found' });
-  logAudit(db, req, {
+  await logAudit(db, req, {
     businessId: business.id,
     action: 'flow_deleted',
     entity: 'flow',
@@ -3547,7 +3579,7 @@ app.delete('/admin/businesses/:id/flows/:flowId', authenticate, businessAccess, 
 
 // Meta usage and estimated cost report (rates configured via META_RATE_* env).
 app.get('/admin/businesses/:id/usage', authenticate, businessAccess, requireOwner, wrap(async (req, res) => {
-  const business = businessOr404(req.params.id, res);
+  const business = await businessOr404(req.params.id, res);
   if (!business) return;
   const from = req.query.from !== undefined ? Number(req.query.from) : undefined;
   const to = req.query.to !== undefined ? Number(req.query.to) : undefined;
@@ -3558,44 +3590,46 @@ app.get('/admin/businesses/:id/usage', authenticate, businessAccess, requireOwne
 }));
 
 // outbox observability + manual retry for dead jobs (scoped to the caller's businesses)
-app.get('/admin/outbox', authenticate, (req, res) => {
+app.get('/admin/outbox', authenticate, wrap(async (req, res) => {
   const { limit, offset } = page(req.query);
   const status = req.query.status ? String(req.query.status) : null;
   if (req.auth.kind === 'admin') {
     return status
-      ? res.json(db.prepare('select * from outbox where status=? order by id desc limit ? offset ?').all(status, limit, offset))
-      : res.json(db.prepare('select * from outbox order by id desc limit ? offset ?').all(limit, offset));
+      ? res.json(await db.prepare('select * from outbox where status=? order by id desc limit ? offset ?').all(status, limit, offset))
+      : res.json(await db.prepare('select * from outbox order by id desc limit ? offset ?').all(limit, offset));
   }
   const scope = 'business_id in (select business_id from memberships where user_id=?)';
   return status
     ? res.json(
-        db
+        await db
           .prepare(`select * from outbox where ${scope} and status=? order by id desc limit ? offset ?`)
           .all(req.auth.user.id, status, limit, offset),
       )
     : res.json(
-        db
+        await db
           .prepare(`select * from outbox where ${scope} order by id desc limit ? offset ?`)
           .all(req.auth.user.id, limit, offset),
       );
-});
+}));
 
-app.post('/admin/outbox/:id/retry', authenticate, (req, res) => {
+app.post('/admin/outbox/:id/retry', authenticate, wrap(async (req, res) => {
   const id = parseId(req.params.id);
   if (!id) return res.status(400).json({ error: 'invalid job id' });
-  const job = db.prepare('select id, business_id from outbox where id=?').get(id);
-  if (!job || !canAccessBusiness(req, job.business_id)) return res.status(404).json({ error: 'not found' });
-  const changed = db
-    .prepare("update outbox set status='pending', attempts=0, next_attempt_at=? where id=? and status='dead'")
-    .run(Date.now(), id).changes;
+  const job = await db.prepare('select id, business_id from outbox where id=?').get(id);
+  if (!job || !(await canAccessBusiness(req, job.business_id))) return res.status(404).json({ error: 'not found' });
+  const changed = (
+    await db
+      .prepare("update outbox set status='pending', attempts=0, next_attempt_at=? where id=? and status='dead'")
+      .run(Date.now(), id)
+  ).changes;
   if (!changed) return res.status(404).json({ error: 'no dead job with that id' });
   worker?.kick();
   return res.json({ retried: id });
-});
+}));
 
-app.get('/healthz', (req, res) => {
+app.get('/healthz', async (req, res) => {
   try {
-    db.prepare('select 1').get();
+    await db.prepare('select 1').get();
     res.json({ ok: true, uptime: Math.round(process.uptime()) });
   } catch {
     res.status(503).json({ ok: false });
@@ -3606,18 +3640,18 @@ app.get('/healthz', (req, res) => {
  * Public, read-only iCalendar feed. Staff paste this URL into Google Calendar,
  * Outlook or Apple Calendar; the signed token scopes it to one business.
  */
-app.get('/calendar/:id.ics', (req, res) => {
+app.get('/calendar/:id.ics', wrap(async (req, res) => {
   const id = parseId(req.params.id);
   if (!id) return res.status(400).json({ error: 'invalid business id' });
   const secret = config.appSecret || config.adminKey;
   if (!secret || !verifyCalendarToken(secret, id, req.query.token)) {
     return res.status(401).json({ error: 'invalid calendar token' });
   }
-  const business = db.prepare('select * from businesses where id=?').get(id);
+  const business = await db.prepare('select * from businesses where id=?').get(id);
   if (!business) return res.status(404).json({ error: 'not found' });
 
   const now = Date.now();
-  const bookings = db
+  const bookings = await db
     .prepare(
       `select id, customer, service, start_ts, end_ts, status
        from bookings
@@ -3630,7 +3664,7 @@ app.get('/calendar/:id.ics', (req, res) => {
   res.setHeader('Content-Disposition', `inline; filename="bookings-${id}.ics"`);
   res.setHeader('Cache-Control', 'private, max-age=60');
   return res.send(buildCalendar({ business, bookings, now }));
-});
+}));
 
 app.get('/metrics', ...(config.isProd ? [admin] : []), wrap(async (req, res) => {
   res.type('text/plain').send(await renderMetrics());
@@ -3663,7 +3697,12 @@ process.on('uncaughtException', (err) => {
 // ---------------------------------------------------------------------------
 // Start / stop
 // ---------------------------------------------------------------------------
-const server = app.listen(config.port, () => logger.info(`listening on :${config.port}`, { role: process.env.ROLE || 'all' }));
+const server = app.listen(config.port, () =>
+  logger.info(`listening on :${config.port}`, {
+    role: process.env.ROLE || 'all',
+    storage: process.env.DATABASE_URL ? 'postgres' : 'sqlite',
+  }),
+);
 
 // Slow clients and half-open sockets must not pin memory. keepAliveTimeout is
 // deliberately longer than Caddy's so the proxy, not the origin, closes idle
@@ -3679,12 +3718,12 @@ function shutdown(signal) {
   logger.info('shutting down', { signal });
   worker?.stop();
   server.close(() => {
-    try {
-      db.close();
-    } catch {
-      /* already closed */
-    }
-    process.exit(0);
+    Promise.resolve()
+      .then(() => db.close?.())
+      .catch(() => {
+        /* already closed */
+      })
+      .finally(() => process.exit(0));
   });
   setTimeout(() => process.exit(1), 10_000).unref();
 }

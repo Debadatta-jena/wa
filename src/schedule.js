@@ -90,7 +90,7 @@ export async function conflicts(b, resourceId, start, end, bufferMinutes = 0, ex
         `select 1 from bookings
          where business_id=? and status='confirmed'
            and id <> coalesce(?, -1)
-           and (? is null or resource_id is null or resource_id = ?)
+           and (cast(? as bigint) is null or resource_id is null or resource_id = ?)
            and start_ts < ?
            and end_ts + coalesce(buffer_minutes,0) * 60000 > ?
          limit 1`,

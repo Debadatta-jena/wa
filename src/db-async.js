@@ -1,22 +1,22 @@
-// Async data API used by ported modules during the SQLite -> PostgreSQL port.
+// Async data API used by every module.
 //
 //   DATABASE_URL set   -> PostgreSQL (src/db-pg.js, production)
 //   DATABASE_URL unset -> promise wrapper over the SQLite instance (dev/tests)
 //
-// The SQLite wrapper reuses the *same* better-sqlite3 connection as the
-// unported modules, so a half-ported process still sees one database, and it
-// executes statements eagerly (they are synchronous anyway) so ordering stays
-// identical for callers that have not been ported yet. Postgres gets real
-// isolation from separate connections.
+// SQLite is still the zero-config default for local development and tests: the
+// wrapper reuses the same better-sqlite3 connection as src/db.js and executes
+// statements eagerly (they are synchronous anyway) before resolving, so callers
+// that forget an `await` behave the same as they always did. PostgreSQL gets
+// real async I/O and transaction isolation from pooled connections.
 import { AsyncLocalStorage } from 'node:async_hooks';
 
 function wrapSqlite(sqlite) {
   const transactionDepth = new AsyncLocalStorage();
 
   // better-sqlite3 is synchronous, so each statement runs *eagerly* and the
-  // promise is already settled. That preserves the ordering of not-yet-ported
-  // synchronous callers (a queued promise would let a later sync statement run
-  // first) while ported code simply awaits the same result.
+  // promise is already settled. That keeps the synchronous data-layer
+  // semantics for any fire-and-forget caller (a queued promise would let a
+  // later sync statement run first) while awaited code sees the same result.
   // `async` wrappers still run the statement eagerly (no await inside), but a
   // thrown SQLite error becomes a rejected promise like the Postgres driver.
   const prepare = (sql) => {
@@ -59,20 +59,13 @@ function wrapSqlite(sqlite) {
   // The immediate transaction already takes the write lock; same contract as
   // the Postgres advisory lock.
   const lock = async () => {};
+  const close = async () => sqlite.close();
 
-  return { prepare, exec, transaction, lock };
+  return { prepare, exec, transaction, lock, close };
 }
 
 async function createDb() {
   if (process.env.DATABASE_URL) {
-    // The port is not finished: half the modules still write to SQLite, so
-    // running on Postgres now would split state across two databases.
-    // Flip PG_PORT_COMPLETE=1 at cutover (and remove this guard).
-    if (process.env.PG_PORT_COMPLETE !== '1') {
-      throw new Error(
-        'DATABASE_URL is set but the PostgreSQL port is incomplete. Unset DATABASE_URL to run on SQLite, or set PG_PORT_COMPLETE=1 after the cutover.',
-      );
-    }
     const { db } = await import('./db-pg.js');
     return db;
   }

@@ -4,43 +4,43 @@ process.env.DB_PATH = ':memory:';
 const { test, after } = await import('node:test');
 const assert = (await import('node:assert/strict')).default;
 const http = (await import('node:http')).default;
-const db = (await import('../src/db.js')).default;
+const db = (await import('../src/db-async.js')).default;
 const { runMaintenance, retentionPolicy } = await import('../src/maintenance.js');
 const { mailConfigured, mailProvider, sendMail, splitArgv } = await import('../src/mail.js');
 
 const DAY = 24 * 3600 * 1000;
 const NOW = 1_800_000_000_000;
 
-function seedBusiness() {
+async function seedBusiness() {
   return Number(
-    db
-      .prepare("insert into businesses(name, phone_number_id, slug, created_at) values(?,?,?,?)")
-      .run(`Maint ${Math.random()}`, `maint_${Math.random()}`, `maint-${Math.random()}`, NOW).lastInsertRowid,
+    (await db
+      .prepare("insert into businesses(name, phone_number_id, slug, created_at) values(?,?,?,?) returning id")
+      .run(`Maint ${Math.random()}`, `maint_${Math.random()}`, `maint-${Math.random()}`, NOW)).lastInsertRowid,
   );
 }
 
 test('maintenance prunes expired auth rows and old operational data by window', async () => {
-  const businessId = seedBusiness();
+  const businessId = await seedBusiness();
   const old = NOW - 400 * DAY;
   const recent = NOW - 2 * DAY;
 
-  db.prepare('insert into user_sessions(token_hash,user_id,created_at,expires_at) values(?,?,?,?)').run('sess_old', 1, old, NOW - 1000);
-  db.prepare('insert into user_sessions(token_hash,user_id,created_at,expires_at) values(?,?,?,?)').run('sess_live', 1, old, NOW + DAY);
-  db.prepare('insert into password_resets(token_hash,user_id,created_at,expires_at) values(?,?,?,?)').run('reset_old', 1, old, NOW - 1000);
-  db.prepare('insert into invitations(business_id,email,role,token_hash,created_at,expires_at) values(?,?,?,?,?,?)').run(businessId, 'inv@example.com', 'staff', 'inv_old', old, NOW - 1000);
-  db.prepare('insert into webhook_events(id,ts) values(?,?)').run('wh_old', NOW - 10 * DAY);
-  db.prepare('insert into webhook_events(id,ts) values(?,?)').run('wh_recent', recent);
+  await db.prepare('insert into user_sessions(token_hash,user_id,created_at,expires_at) values(?,?,?,?)').run('sess_old', 1, old, NOW - 1000);
+  await db.prepare('insert into user_sessions(token_hash,user_id,created_at,expires_at) values(?,?,?,?)').run('sess_live', 1, old, NOW + DAY);
+  await db.prepare('insert into password_resets(token_hash,user_id,created_at,expires_at) values(?,?,?,?)').run('reset_old', 1, old, NOW - 1000);
+  await db.prepare('insert into invitations(business_id,email,role,token_hash,created_at,expires_at) values(?,?,?,?,?,?)').run(businessId, 'inv@example.com', 'staff', 'inv_old', old, NOW - 1000);
+  await db.prepare('insert into webhook_events(id,ts) values(?,?)').run('wh_old', NOW - 10 * DAY);
+  await db.prepare('insert into webhook_events(id,ts) values(?,?)').run('wh_recent', recent);
   const outbox = db.prepare('insert into outbox(business_id,to_phone,kind,payload,status,next_attempt_at,created_at,sent_at) values(?,?,?,?,?,?,?,?)');
-  outbox.run(businessId, '919000000001', 'text', '{}', 'sent', old, old, old);
-  outbox.run(businessId, '919000000001', 'text', '{}', 'sent', recent, recent, recent);
-  outbox.run(businessId, '919000000001', 'text', '{}', 'pending', old, old, null);
-  db.prepare('insert into messages(business_id,customer,role,body,ts) values(?,?,?,?,?)').run(businessId, '919000000001', 'user', 'old', old);
-  db.prepare('insert into messages(business_id,customer,role,body,ts) values(?,?,?,?,?)').run(businessId, '919000000001', 'user', 'recent', recent);
+  await outbox.run(businessId, '919000000001', 'text', '{}', 'sent', old, old, old);
+  await outbox.run(businessId, '919000000001', 'text', '{}', 'sent', recent, recent, recent);
+  await outbox.run(businessId, '919000000001', 'text', '{}', 'pending', old, old, null);
+  await db.prepare('insert into messages(business_id,customer,role,body,ts) values(?,?,?,?,?)').run(businessId, '919000000001', 'user', 'old', old);
+  await db.prepare('insert into messages(business_id,customer,role,body,ts) values(?,?,?,?,?)').run(businessId, '919000000001', 'user', 'recent', recent);
   const veryOld = NOW - 1000 * DAY;
-  db.prepare("insert into audit_log(business_id,actor_type,action,ts) values(?,?,?,?)").run(businessId, 'user', 'old_action', veryOld);
-  db.prepare("insert into audit_log(business_id,actor_type,action,ts) values(?,?,?,?)").run(businessId, 'user', 'recent_action', recent);
-  db.prepare('insert into conversation_notes(business_id,customer,body,created_at) values(?,?,?,?)').run(businessId, '919000000001', 'note', veryOld);
-  db.prepare('insert into contacts(business_id,phone,created_at) values(?,?,?)').run(businessId, '919000000099', old);
+  await db.prepare("insert into audit_log(business_id,actor_type,action,ts) values(?,?,?,?)").run(businessId, 'user', 'old_action', veryOld);
+  await db.prepare("insert into audit_log(business_id,actor_type,action,ts) values(?,?,?,?)").run(businessId, 'user', 'recent_action', recent);
+  await db.prepare('insert into conversation_notes(business_id,customer,body,created_at) values(?,?,?,?)').run(businessId, '919000000001', 'note', veryOld);
+  await db.prepare('insert into contacts(business_id,phone,created_at) values(?,?,?)').run(businessId, '919000000099', old);
 
   const removed = await runMaintenance({ now: NOW, env: {} });
   assert.equal(removed.expired_sessions, 1);
@@ -52,35 +52,35 @@ test('maintenance prunes expired auth rows and old operational data by window', 
   assert.equal(removed.audit_log, 1);
   assert.equal(removed.conversation_notes, 1);
 
-  assert.ok(db.prepare("select 1 from user_sessions where token_hash='sess_live'").get());
-  assert.ok(db.prepare("select 1 from webhook_events where id='wh_recent'").get());
-  assert.ok(db.prepare("select 1 from messages where body='recent'").get());
-  assert.ok(db.prepare("select 1 from audit_log where action='recent_action'").get());
+  assert.ok(await db.prepare("select 1 from user_sessions where token_hash='sess_live'").get());
+  assert.ok(await db.prepare("select 1 from webhook_events where id='wh_recent'").get());
+  assert.ok(await db.prepare("select 1 from messages where body='recent'").get());
+  assert.ok(await db.prepare("select 1 from audit_log where action='recent_action'").get());
   // Pending outbox jobs are never pruned, and contacts are never auto-deleted.
-  assert.equal(db.prepare("select count(*) as c from outbox where status='pending'").get().c, 1);
-  assert.ok(db.prepare('select 1 from contacts where phone=?').get('919000000099'));
+  assert.equal((await db.prepare("select count(*) as c from outbox where status='pending'").get()).c, 1);
+  assert.ok(await db.prepare('select 1 from contacts where phone=?').get('919000000099'));
 });
 
 test('retention windows are configurable and 0 disables a prune', async () => {
-  const businessId = seedBusiness();
+  const businessId = await seedBusiness();
   const old = NOW - 5000 * DAY;
-  db.prepare('insert into webhook_events(id,ts) values(?,?)').run('wh_keep', old);
-  db.prepare('insert into audit_log(business_id,actor_type,action,ts) values(?,?,?,?)').run(businessId, 'user', 'kept_action', old);
+  await db.prepare('insert into webhook_events(id,ts) values(?,?)').run('wh_keep', old);
+  await db.prepare('insert into audit_log(business_id,actor_type,action,ts) values(?,?,?,?)').run(businessId, 'user', 'kept_action', old);
   const removed = await runMaintenance({
     now: NOW,
     env: { RETENTION_WEBHOOK_EVENTS_DAYS: '0', RETENTION_AUDIT_DAYS: '0', RETENTION_MESSAGES_DAYS: '0' },
   });
   assert.equal(removed.webhook_events, 0);
   assert.equal(removed.audit_log, 0);
-  assert.ok(db.prepare("select 1 from webhook_events where id='wh_keep'").get());
-  assert.ok(db.prepare("select 1 from audit_log where action='kept_action'").get());
+  assert.ok(await db.prepare("select 1 from webhook_events where id='wh_keep'").get());
+  assert.ok(await db.prepare("select 1 from audit_log where action='kept_action'").get());
 
   const policy = retentionPolicy({ RETENTION_WEBHOOK_EVENTS_DAYS: '3' });
   assert.equal(policy.webhook_events_days, 3);
   assert.equal(policy.audit_log_days, 730);
 });
 
-test('mail provider detection prefers Resend, then MAIL_CMD', () => {
+test('mail provider detection prefers Resend, then MAIL_CMD', async () => {
   assert.equal(mailProvider({}), null);
   assert.equal(mailConfigured({}), false);
   assert.equal(mailProvider({ MAIL_CMD: 'sendmail' }), 'cmd');

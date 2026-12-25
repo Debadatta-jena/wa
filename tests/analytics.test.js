@@ -11,7 +11,7 @@ process.env.OLLAMA_HOST = 'http://127.0.0.1:1';
 const { test, before, after } = await import('node:test');
 const assert = (await import('node:assert/strict')).default;
 const { server } = await import('../src/server.js');
-const { default: db } = await import('../src/db.js');
+const { default: db } = await import('../src/db-async.js');
 
 if (!server.listening) await new Promise((resolve) => server.once('listening', resolve));
 
@@ -70,25 +70,25 @@ before(async () => {
      values(?,?,?,?,?,?,?)`,
   );
   // confirmed today at the snapshot price
-  booking.run(businessId, '919000000001', 'Haircut', todayNoon, todayNoon + 30 * 60_000, 'confirmed', 2500);
+  await booking.run(businessId, '919000000001', 'Haircut', todayNoon, todayNoon + 30 * 60_000, 'confirmed', 2500);
   // confirmed yesterday, priced from the live service list (no snapshot)
-  booking.run(businessId, '919000000002', 'Shave', yesterdayNoon, yesterdayNoon + 15 * 60_000, 'confirmed', null);
+  await booking.run(businessId, '919000000002', 'Shave', yesterdayNoon, yesterdayNoon + 15 * 60_000, 'confirmed', null);
   // cancelled today - counted, but no revenue
-  booking.run(businessId, '919000000003', 'Haircut', todayNoon + 3600_000, todayNoon + 3600_000 + 30 * 60_000, 'cancelled', 2500);
+  await booking.run(businessId, '919000000003', 'Haircut', todayNoon + 3600_000, todayNoon + 3600_000 + 30 * 60_000, 'cancelled', 2500);
 
   const message = db.prepare('insert into messages(business_id,customer,role,body,ts) values(?,?,?,?,?)');
-  message.run(businessId, '919000000001', 'user', 'hi', todayNoon - 3600_000);
-  message.run(businessId, '919000000001', 'assistant', 'hello', todayNoon - 3500_000);
-  message.run(businessId, '919000000002', 'user', 'yo', yesterdayNoon);
+  await message.run(businessId, '919000000001', 'user', 'hi', todayNoon - 3600_000);
+  await message.run(businessId, '919000000001', 'assistant', 'hello', todayNoon - 3500_000);
+  await message.run(businessId, '919000000002', 'user', 'yo', yesterdayNoon);
 
-  db.prepare('insert into contacts(business_id,phone,name,opted_out,created_at) values(?,?,?,?,?)').run(
+  await db.prepare('insert into contacts(business_id,phone,name,opted_out,created_at) values(?,?,?,?,?)').run(
     businessId,
     '919000000001',
     'Asha',
     1,
     todayNoon - 7200_000,
   );
-  db.prepare('insert into contacts(business_id,phone,name,opted_out,created_at) values(?,?,?,?,?)').run(
+  await db.prepare('insert into contacts(business_id,phone,name,opted_out,created_at) values(?,?,?,?,?)').run(
     businessId,
     '919000000002',
     'Bilal',
@@ -96,30 +96,30 @@ before(async () => {
     yesterdayNoon,
   );
 
-  db.prepare(
+  await db.prepare(
     `insert into outbox(business_id,to_phone,kind,payload,status,attempts,next_attempt_at,created_at)
      values(?,?,?,?,?,?,?,?)`,
   ).run(businessId, '919000000001', 'text', '{}', 'dead', 5, now, now);
-  db.prepare(
+  await db.prepare(
     `insert into outbox(business_id,to_phone,kind,payload,status,attempts,next_attempt_at,created_at)
      values(?,?,?,?,?,?,?,?)`,
   ).run(businessId, '919000000001', 'text', '{}', 'sent', 1, now, now);
 
-  const campaign = db.prepare(
-    'insert into broadcasts(business_id,name,template_name,template_lang,status,total,created_at) values(?,?,?,?,?,?,?)',
+  const campaign = await db.prepare(
+    'insert into broadcasts(business_id,name,template_name,template_lang,status,total,created_at) values(?,?,?,?,?,?,?) returning id',
   ).run(businessId, 'Diwali', 'diwali_offer', 'en_US', 'finished', 3, now);
   const recipient = db.prepare(
     'insert into broadcast_recipients(broadcast_id,business_id,phone,status,created_at) values(?,?,?,?,?)',
   );
-  recipient.run(campaign.lastInsertRowid, businessId, '919000000001', 'sent', now);
-  recipient.run(campaign.lastInsertRowid, businessId, '919000000002', 'failed', now);
-  recipient.run(campaign.lastInsertRowid, businessId, '919000000003', 'skipped', now);
+  await recipient.run(campaign.lastInsertRowid, businessId, '919000000001', 'sent', now);
+  await recipient.run(campaign.lastInsertRowid, businessId, '919000000002', 'failed', now);
+  await recipient.run(campaign.lastInsertRowid, businessId, '919000000003', 'skipped', now);
 
   // A campaign outside the window must not leak into the range totals.
-  const old = db.prepare(
-    'insert into broadcasts(business_id,name,template_name,template_lang,status,total,created_at) values(?,?,?,?,?,?,?)',
+  const old = await db.prepare(
+    'insert into broadcasts(business_id,name,template_name,template_lang,status,total,created_at) values(?,?,?,?,?,?,?) returning id',
   ).run(businessId, 'Old', 'old_offer', 'en_US', 'finished', 1, now - 120 * DAY);
-  db.prepare(
+  await db.prepare(
     'insert into broadcast_recipients(broadcast_id,business_id,phone,status,created_at) values(?,?,?,?,?)',
   ).run(old.lastInsertRowid, businessId, '919000000009', 'sent', now - 120 * DAY);
 });
@@ -246,7 +246,7 @@ test('businesses accept a currency and per-service price', async () => {
 
 test('the analytics cache reuses a result inside the window and rebuilds after it', async () => {
   const { createAnalyticsCache } = await import('../src/analytics.js');
-  const business = db.prepare('select * from businesses limit 1').get();
+  const business = await db.prepare('select * from businesses limit 1').get();
   assert.ok(business, 'a business exists from earlier tests');
   const cache = createAnalyticsCache({ ttlMs: 60_000 });
   const t = Date.now();

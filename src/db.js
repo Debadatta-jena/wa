@@ -1,3 +1,7 @@
+// SQLite backend (better-sqlite3, synchronous), used for local development and
+// the default test run when DATABASE_URL is unset. Production uses PostgreSQL
+// (db/postgres/schema.sql + src/db-pg.js), selected by src/db-async.js, which
+// is the only module allowed to import this file.
 import Database from 'better-sqlite3';
 import fs from 'node:fs';
 import path from 'node:path';

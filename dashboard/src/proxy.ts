@@ -24,6 +24,9 @@ const PUBLIC_PREFIXES = [
   "/pricing",
   "/login",
   "/signup",
+  "/terms",
+  "/privacy",
+  "/refund",
   // Rotates the session itself; must stay reachable with an expired bearer.
   "/session/refresh",
 ];

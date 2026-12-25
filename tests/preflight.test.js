@@ -11,6 +11,7 @@ const productionEnv = {
   VERIFY_TOKEN: 'verify-token-0123456789',
   APP_SECRET: 'app-secret-0123456789abcdef',
   DATA_ENCRYPTION_KEY: HEX_KEY,
+  DATABASE_URL: 'postgres://wa_bot:ci-password@postgres:5432/wa_bot',
   DASHBOARD_SECRET: 'dashboard-secret-0123456789',
   DASHBOARD_KEY: 'admin-key-0123456789abcdef',
   PLATFORM_ADMIN_EMAILS: 'owner@example.com',
@@ -42,6 +43,14 @@ test('missing or weak production secrets are errors', () => {
   const badKey = preflight({ ...productionEnv, DATA_ENCRYPTION_KEY: 'too-short' });
   assert.equal(badKey.ok, false);
   assert.ok(badKey.errors.some((error) => error.includes('DATA_ENCRYPTION_KEY')));
+});
+
+test('production storage must be PostgreSQL', () => {
+  const missing = preflight({ ...productionEnv, DATABASE_URL: '' });
+  assert.equal(missing.ok, false);
+  assert.ok(missing.errors.some((error) => error.includes('DATABASE_URL')));
+  const notPg = preflight({ ...productionEnv, DATABASE_URL: 'file:./data.db' });
+  assert.equal(notPg.ok, false);
 });
 
 test('DASHBOARD_KEY must match ADMIN_KEY because /ops acts as the platform admin', () => {

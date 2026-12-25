@@ -12,7 +12,7 @@ process.env.BROADCAST_STAGGER_MS = '1';
 const { test, before, after } = await import('node:test');
 const assert = (await import('node:assert/strict')).default;
 const { server } = await import('../src/server.js');
-const { default: db } = await import('../src/db.js');
+const { default: db } = await import('../src/db-async.js');
 const { runOnce } = await import('../src/worker.js');
 const { configuredRates, recordMessageCost, usageSummary } = await import('../src/costs.js');
 
@@ -56,8 +56,8 @@ before(async () => {
   });
   assert.equal(created.status, 201, created.text);
   businessId = created.json.id;
-  db.prepare('update businesses set wa_token=? where id=?').run('meta-token', businessId);
-  db.prepare(
+  await db.prepare('update businesses set wa_token=? where id=?').run('meta-token', businessId);
+  await db.prepare(
     `insert into message_templates(business_id,name,language,category,body_text,param_count,status,created_at,updated_at)
      values(?,?,?,?,?,?,?,?,?)`,
   ).run(businessId, 'promo', 'en_US', 'MARKETING', 'Hello {{1}}', 1, 'approved', Date.now(), Date.now());
@@ -68,7 +68,7 @@ after(async () => {
   await new Promise((resolve) => server.close(resolve));
 });
 
-test('configuredRates ignores missing or invalid values', () => {
+test('configuredRates ignores missing or invalid values', async () => {
   const rates = configuredRates({ META_RATE_MARKETING_USD: '0.05', META_RATE_UTILITY_USD: '-1', META_RATE_SERVICE_USD: 'abc' });
   assert.equal(rates.marketing, 0.05);
   assert.equal(rates.utility, 0);

@@ -11,7 +11,7 @@ process.env.OLLAMA_HOST = 'http://127.0.0.1:1';
 const { test, before, after } = await import('node:test');
 const assert = (await import('node:assert/strict')).default;
 const { server } = await import('../src/server.js');
-const { default: db } = await import('../src/db.js');
+const { default: db } = await import('../src/db-async.js');
 
 if (!server.listening) await new Promise((resolve) => server.once('listening', resolve));
 
@@ -58,25 +58,25 @@ before(async () => {
     `insert into bookings(business_id,customer,service,start_ts,end_ts,status,price_cents)
      values(?,?,?,?,?,?,?)`,
   );
-  insert.run(businessId, '919700000001', 'Haircut', now + 2 * DAY, now + 2 * DAY + 30 * 60_000, 'confirmed', 2500);
-  insert.run(businessId, '919700000002', 'Haircut', now + 3 * DAY, now + 3 * DAY + 30 * 60_000, 'cancelled', 2500);
-  insert.run(businessId, '919700000003', 'Haircut', now - 3 * DAY, now - 3 * DAY + 30 * 60_000, 'confirmed', 2500);
+  await insert.run(businessId, '919700000001', 'Haircut', now + 2 * DAY, now + 2 * DAY + 30 * 60_000, 'confirmed', 2500);
+  await insert.run(businessId, '919700000002', 'Haircut', now + 3 * DAY, now + 3 * DAY + 30 * 60_000, 'cancelled', 2500);
+  await insert.run(businessId, '919700000003', 'Haircut', now - 3 * DAY, now - 3 * DAY + 30 * 60_000, 'confirmed', 2500);
 
-  db.prepare('insert into contacts(business_id,phone,name,opted_out,created_at) values(?,?,?,?,?)').run(
+  await db.prepare('insert into contacts(business_id,phone,name,opted_out,created_at) values(?,?,?,?,?)').run(
     businessId,
     '919700000001',
     'Asha, "The Great"',
     0,
     now,
   );
-  db.prepare('insert into contacts(business_id,phone,name,opted_out,created_at) values(?,?,?,?,?)').run(
+  await db.prepare('insert into contacts(business_id,phone,name,opted_out,created_at) values(?,?,?,?,?)').run(
     businessId,
     '919700000002',
     'Bilal',
     1,
     now,
   );
-  db.prepare('insert into contact_tags(business_id,phone,tag,created_at) values(?,?,?,?)').run(
+  await db.prepare('insert into contact_tags(business_id,phone,tag,created_at) values(?,?,?,?)').run(
     businessId,
     '919700000001',
     'vip',

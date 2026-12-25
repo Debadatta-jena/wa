@@ -11,7 +11,7 @@ process.env.OLLAMA_HOST = 'http://127.0.0.1:1';
 const { test, before, after } = await import('node:test');
 const assert = (await import('node:assert/strict')).default;
 const { server } = await import('../src/server.js');
-const { default: db } = await import('../src/db.js');
+const { default: db } = await import('../src/db-async.js');
 const { applyStripeEvent } = await import('../src/billing.js');
 
 if (!server.listening) await new Promise((resolve) => server.once('listening', resolve));
@@ -68,7 +68,7 @@ before(async () => {
   assert.equal(signup.status, 201, signup.text);
   userToken = signup.json.token;
   userId = signup.json.user.id;
-  db.prepare('insert into memberships(user_id,business_id,role,created_at) values(?,?,?,?)').run(
+  await db.prepare('insert into memberships(user_id,business_id,role,created_at) values(?,?,?,?)').run(
     userId, businessId, 'owner', now,
   );
 
@@ -76,39 +76,39 @@ before(async () => {
   const message = db.prepare(
     'insert into messages(business_id,customer,role,body,ts,author) values(?,?,?,?,?,?)',
   );
-  message.run(businessId, '919000000101', 'user', 'hi', now - 2000, null);
-  message.run(businessId, '919000000101', 'assistant', 'hello', now - 1500, 'bot');
-  message.run(businessId, '919000000101', 'user', 'book please', now - 1000, null);
-  message.run(businessId, '919000000101', 'assistant', 'sure', now - 500, 'human');
-  message.run(businessId, '919000000102', 'assistant', '[template] promo', now - 400, null);
+  await message.run(businessId, '919000000101', 'user', 'hi', now - 2000, null);
+  await message.run(businessId, '919000000101', 'assistant', 'hello', now - 1500, 'bot');
+  await message.run(businessId, '919000000101', 'user', 'book please', now - 1000, null);
+  await message.run(businessId, '919000000101', 'assistant', 'sure', now - 500, 'human');
+  await message.run(businessId, '919000000102', 'assistant', '[template] promo', now - 400, null);
 
   const outbox = db.prepare(
     `insert into outbox(business_id,to_phone,kind,payload,status,attempts,next_attempt_at,created_at)
      values(?,?,?,?,?,0,?,?)`,
   );
-  outbox.run(businessId, '919000000101', 'reply', '{}', 'sent', now, now - 1500);
-  outbox.run(businessId, '919000000102', 'template', '{}', 'pending', now, now - 400);
-  outbox.run(businessId, '919000000102', 'template', '{}', 'dead', now, now - 300);
+  await outbox.run(businessId, '919000000101', 'reply', '{}', 'sent', now, now - 1500);
+  await outbox.run(businessId, '919000000102', 'template', '{}', 'pending', now, now - 400);
+  await outbox.run(businessId, '919000000102', 'template', '{}', 'dead', now, now - 300);
 
-  db.prepare('insert into contacts(business_id,phone,name,opted_out,created_at) values(?,?,?,?,?)').run(
+  await db.prepare('insert into contacts(business_id,phone,name,opted_out,created_at) values(?,?,?,?,?)').run(
     businessId, '919000000101', 'One', 0, now,
   );
-  db.prepare('insert into contacts(business_id,phone,name,opted_out,created_at) values(?,?,?,?,?)').run(
+  await db.prepare('insert into contacts(business_id,phone,name,opted_out,created_at) values(?,?,?,?,?)').run(
     businessId, '919000000102', 'Two', 1, now,
   );
-  db.prepare(
+  await db.prepare(
     'insert into bookings(business_id,customer,service,start_ts,end_ts,status,price_cents) values(?,?,?,?,?,?,?)',
   ).run(businessId, '919000000101', 'Haircut', now + 3600_000, now + 5400_000, 'confirmed', 2000);
-  db.prepare(
+  await db.prepare(
     'insert into bookings(business_id,customer,service,start_ts,end_ts,status,price_cents) values(?,?,?,?,?,?,?)',
   ).run(businessId, '919000000102', 'Haircut', now - 3600_000, now - 1800_000, 'cancelled', 2000);
-  db.prepare(
+  await db.prepare(
     `insert into message_costs(business_id,outbox_id,category,phone,rate_micros,cost_micros,created_at)
      values(?,?,?,?,?,?,?)`,
   ).run(businessId, 900001, 'service', '919000000101', 10_000, 10_000, now);
 
   // Stripe: checkout links the tenant, then a paid invoice is stored once.
-  applyStripeEvent(db, {
+  await applyStripeEvent(db, {
     id: 'evt_platform_checkout_1',
     type: 'checkout.session.completed',
     data: {
@@ -134,11 +134,11 @@ before(async () => {
       },
     },
   };
-  applyStripeEvent(db, invoice);
-  applyStripeEvent(db, invoice); // a Stripe retry must not double count
+  await applyStripeEvent(db, invoice);
+  await applyStripeEvent(db, invoice); // a Stripe retry must not double count
 });
 
-after(() => new Promise((resolve) => server.close(resolve)));
+after(async () => new Promise((resolve) => server.close(resolve)));
 
 test('platform endpoints require the admin key, not a tenant session', async () => {
   for (const path of ['/admin/platform/overview', '/admin/platform/accounts', '/admin/platform/billing', `/admin/platform/tenants/${businessId}`]) {

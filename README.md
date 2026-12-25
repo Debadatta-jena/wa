@@ -9,17 +9,27 @@ deterministic code (no double bookings) and answers free-form questions with a l
 ## 1. Install
 
 1. Install Node **20.6+** (Node 22/24 recommended) and [Ollama](https://ollama.com).
+   Local development and `npm test` use SQLite by default (no database server needed);
+   production runs PostgreSQL (see section 8).
 2. Pull a model: `ollama pull llama3.2:3b`.
 3. ```
    cd wa-bot
    npm install
-   cp .env.example .env      # then edit .env
+   cp .env.example .env      # then edit .env (DATABASE_URL stays commented for local SQLite)
    npm run seed
    npm start
    ```
    `npm run seed` creates a demo business with `phone_number_id=demo` so you can test without WhatsApp.
 
 Run the test suite (no network, no Ollama needed): `npm test`
+
+Against PostgreSQL (throwaway schema per test file, dropped afterwards):
+
+```bash
+TEST_DATABASE_URL=postgres://wa_bot:password@127.0.0.1:5432/wa_bot npm run test:postgres
+```
+
+CI runs both suites. The PostgreSQL run fails closed when `TEST_DATABASE_URL` is missing.
 
 ## 2. Test without WhatsApp
 
@@ -67,6 +77,7 @@ curl -s localhost:3000/admin/outbox -H "x-api-key: $ADMIN_KEY"
 | `APP_SECRET` | signatures optional (warned) | **required** - webhook signatures verified |
 | `WA_TOKEN` | optional (demo mode) | required for real sends |
 | `DATA_ENCRYPTION_KEY` | dev fallback (warned) | **required** - 32-byte AES-256-GCM key that encrypts tenant WhatsApp credentials at rest |
+| `DATABASE_URL` | optional - SQLite at `DB_PATH` when unset | **required** - PostgreSQL connection string; SQLite is for local development and tests only |
 | `DASHBOARD_SECRET` | dev fallback (warned) | **required** in the dashboard - signs the session cookie |
 | AI provider | optional (defaults to local Ollama) | `LLM_PROVIDER=ollama` or `openai` + `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL` - one owner-level model shared by all tenants; the key is never exposed to tenants |
 
@@ -79,8 +90,12 @@ membership is checked per business (ADR 0007).
 Other settings: `ROLE` (`all` | `api` | `worker`), `LOG_LEVEL`, `WORKER_INTERVAL_MS`,
 `OUTBOX_MAX_ATTEMPTS`, `HUMAN_TAKEOVER_MINUTES`, `BROADCAST_MAX_RECIPIENTS` (default 5000),
 `BROADCAST_STAGGER_MS` (default 250), `BACKUP_DIR`, `BACKUP_KEEP`, `BACKUP_UPLOAD_CMD`,
+`PG_BIN` / `PG_DUMP` / `PG_RESTORE` (PostgreSQL client tools for backups),
+`BACKUP_VERIFY_DATABASE_URL`, `BACKUP_VERIFY_MAINTENANCE_URL`, `BACKUP_RESTORE_DRILL`,
+`PG_POOL_MAX` (default 10), `DATABASE_URL` (PostgreSQL in production; unset = SQLite),
+`TEST_DATABASE_URL` (only for `npm run test:postgres`),
 `MAX_INFLIGHT` (default 400; requests above it get `503` + `Retry-After`, health/metrics
-are never shed), `SQLITE_SYNCHRONOUS` (default `FULL` in production, `NORMAL` in dev),
+are never shed), `SQLITE_SYNCHRONOUS` (SQLite dev/test only; default `FULL` in production mode, `NORMAL` in dev),
 `RESEND_API_KEY` + `MAIL_FROM` (recommended email provider) or `MAIL_CMD` (email command),
 `PUBLIC_APP_URL` (origin used in emailed links),
 `STRIPE_SECRET_KEY`, `STRIPE_PRICE_ID`, `STRIPE_WEBHOOK_SECRET` (optional billing),
@@ -144,6 +159,16 @@ npm run owner -- --email owner@salon.com --password "a long password" --business
   portal from Billing after their first checkout. Plan limits (staff, contacts,
   broadcasts per month) are enforced server-side on new resources; existing data stays
   readable and exportable.
+- **Data portability and closure**: an owner can download a JSON export of the
+  business (`GET /admin/businesses/:id/export`, or Settings in the dashboard) and
+  delete it after typing the business name (`DELETE /admin/businesses/:id`). Deletion
+  removes every business-scoped table (including lifecycle emails, billing events and
+  audit entries) and closes the login of any user who has no remaining business
+  membership; users who still belong to another business keep their account.
+- **Legal pages**: `/terms`, `/privacy` and `/refund` are public dashboard pages
+  linked from signup, login and pricing. They are templates that read the operator
+  identity from `LEGAL_ENTITY_NAME`, `LEGAL_CONTACT_EMAIL`, `LEGAL_ADDRESS` and
+  `LEGAL_JURISDICTION`; have counsel review them for your jurisdiction before selling.
 
 ## 3b. Plans and selling
 
@@ -352,7 +377,7 @@ Accounts, public chat and billing:
 
 - **Intent routing** is regex-first, LLM only as a fallback. Priority is
   `cancel → reschedule → list → book → classify`, so "cancel my appointment" can never open a booking flow.
-- **No double bookings**: slot check + insert run in one SQLite transaction against the assigned resource.
+- **No double bookings**: slot check + insert run in one database transaction against the assigned resource.
 - **Reschedule** moves the existing booking in place (and re-arms the reminder).
 - **Durable outbox**: replies are persisted and sent by the worker with exponential backoff
   (5s → 1h), up to `OUTBOX_MAX_ATTEMPTS`. 4xx errors fail fast; 5xx/429/timeouts retry.
@@ -418,10 +443,27 @@ Accounts, public chat and billing:
 
 ## 8. Backups, deployment & operations
 
+PostgreSQL is the production database (`DATABASE_URL`). `docker compose` starts a bundled
+`postgres:18` service (schema from `db/postgres/schema.sql`, applied on first boot), and the
+app container connects to it over the compose network. Any reachable PostgreSQL 16+ database
+works the same way. To move an existing SQLite database into PostgreSQL, set `DATABASE_URL`
+and run `npm run db:postgres` (schema + rows + legacy repairs; idempotent, prints counts
+only). In production `src/config.js` refuses to start without `DATABASE_URL`; local
+development and the default `npm test` run use SQLite at `DB_PATH` when it is unset.
+
 ```bash
-npm run backup        # VACUUM INTO backups/, re-opens + integrity-checks the snapshot, keeps BACKUP_KEEP
+npm run backup        # PostgreSQL: pg_dump custom archive, pg_restore --list check, restore drill into a throwaway DB
+                      # SQLite (DATABASE_URL unset): VACUUM INTO backups/, re-opens + integrity-checks the snapshot
 npm run reencrypt-secrets -- --from-fallback   # re-encrypt tenant secrets when you start using a real DATA_ENCRYPTION_KEY
 ```
+
+A PostgreSQL backup is reported as verified only after the archive is restored into a
+throwaway database and the core tables are row-counted. The app role needs `CREATEDB` for the
+drill; without it the drill is reported as skipped while the archive listing is still checked.
+`PG_BIN` (and optionally `PG_DUMP` / `PG_RESTORE`) points at PostgreSQL client tools at least
+as new as the server; the Docker image installs `postgresql-client-18` and sets
+`PG_BIN=/usr/lib/postgresql/18/bin`. `BACKUP_VERIFY_DATABASE_URL`,
+`BACKUP_VERIFY_MAINTENANCE_URL` and `BACKUP_RESTORE_DRILL=0` cover hosted PostgreSQL setups.
 
 Set `BACKUP_UPLOAD_CMD` (for example `rclone copy {file} remote:wa-bot-backups/`) to copy
 every verified snapshot off the machine, and schedule `npm run backup` daily (the cron
@@ -440,7 +482,8 @@ NODE_ENV=production npm run preflight   # Windows: $env:NODE_ENV='production'; n
 
 It exits non-zero when a production deployment would start badly or half-work: missing or
 placeholder `ADMIN_KEY`/`VERIFY_TOKEN`/`APP_SECRET`, an invalid `DATA_ENCRYPTION_KEY`,
-a missing `DASHBOARD_SECRET`, or `DASHBOARD_KEY` not matching `ADMIN_KEY` (the `/ops`
+a missing `DASHBOARD_SECRET`, a missing `DATABASE_URL` (production storage is
+PostgreSQL), or `DASHBOARD_KEY` not matching `ADMIN_KEY` (the `/ops`
 console uses it as the platform admin key). Warnings cover non-fatal gaps such as no
 email provider, no Stripe prices, or an empty `PLATFORM_ADMIN_EMAILS` (which locks `/ops`).
 
@@ -451,13 +494,15 @@ dashboard at `/` and routes `/webhook*`, `/calendar/*`, `/healthz`, `/metrics` a
 `/simulate` to the API, so the calendar feed URL shown in Settings is browser-reachable
 without extra configuration.
 
-SQLite in WAL mode is the storage engine, with `synchronous=FULL` in production so an
-acknowledged booking survives a power loss. For a single business on one VPS that is
-deliberate: one writer, no extra service to operate, and `VACUUM INTO` gives consistent
-backups. The database enforces slot uniqueness with a partial unique index, so even a
-race between requests cannot double-book a resource. If you later run multiple API
-instances or outgrow one box (trigger: second replica, or sustained >30 booking writes/s),
-move to Postgres and use Litestream for continuous replication in the meantime.
+Storage is PostgreSQL (`src/db-pg.js` over `pg.Pool`), with every query going through the
+async data layer (`src/db-async.js`). It rewrites `?` placeholders to `$n`, routes nested
+transactions over one connection via `AsyncLocalStorage` (nested calls become savepoints) and
+parses `bigint`/`numeric` results to numbers like SQLite did. Booking slot uniqueness is
+enforced by a partial unique index in PostgreSQL too, so a race between requests becomes a
+normal `409` instead of a double booking. SQLite (`src/db.js`, WAL, `synchronous=FULL` in
+production mode) remains the zero-config backend for local development and the default test
+run. For HA or read replicas, point `DATABASE_URL` at managed PostgreSQL and run multiple app
+replicas (add shared rate limiting when you add a second API replica). See ADR 0016.
 
 **Reference docs:** [`docs/architecture.md`](docs/architecture.md) (workload, capacity
 math, diagrams, SLOs, failure modes), [`docs/runbook.md`](docs/runbook.md) (deploy,
@@ -516,9 +561,10 @@ tags and CSV import, **Templates** studio (draft, submit, sync), **Knowledge** b
 staff invitations and roles, billing status, audit log, business switcher for users with several
 businesses, and settings (services with prices, currency, hours, template, timezone). Messages can
 be sent as text or media inside the 24h window, or as an approved template at any time. All list
-pages are paginated, bookings and contacts export to CSV, and Settings shows a signed read-only
-calendar feed for Google/Outlook/Apple Calendar. A separate operator console at `/ops`
-(same Next app, own login and cookie) gives the SaaS owner cross-tenant activity, usage
+pages are paginated, bookings and contacts export to CSV, Settings shows a signed read-only
+calendar feed and a JSON export / delete-business control (account closure), and the public
+`/terms`, `/privacy` and `/refund` pages carry your configured business identity. A separate
+operator console at `/ops` (same Next app, own login and cookie) gives the SaaS owner cross-tenant activity, usage
 and billing views for addresses in `PLATFORM_ADMIN_EMAILS`. A public chat window per business (`/chat/<slug>`,
 plus `/chat` for the first business) shows the booking conversation with a WhatsApp-style
 interface and saves confirmed bookings (source `chat`) so they appear in Bookings, Schedule and
@@ -539,19 +585,20 @@ Blueprint status (see ADR 0009-0011):
   Graph connection test/subscribe); device session management; plan limits; Stripe customer
   portal; Resend email; retention pruning; CSP on the dashboard; request ids and latency
   histograms (ADR 0013); TOTP two-factor authentication with recovery codes and rotating
-  refresh tokens (ADR 0014).
+  refresh tokens (ADR 0014); hybrid sales with public pricing (ADR 0015); PostgreSQL data layer
+  with parity tests on both backends, verified PostgreSQL backups with a restore drill, legal
+  pages (`/terms`, `/privacy`, `/refund`) and complete export/account closure (ADR 0016).
 - **Requires Meta Tech Provider / app review (not buildable in this environment)**: Embedded
   Signup onboarding flow (needs a Meta Tech Provider app, config id and OAuth redirect), WhatsApp
   Flows (needs Meta Flow JSON approval), native WhatsApp payments (needs Meta payment
   configuration and a supported country). The template studio, webhook verification and
   per-business token fields are the integration points these will use.
-- **Deferred until measured triggers** (ADR 0001, 0009): Postgres + Redis/BullMQ, SSE/WebSocket
-  live inbox (trigger: several agents working one queue continuously), two-way Google Calendar
-  sync, Playwright e2e.
+- **Deferred until measured triggers** (ADR 0001, 0009, 0016): Redis/BullMQ and shared rate
+  limiters (trigger: more than one API replica), SSE/WebSocket live inbox (trigger: several
+  agents working one queue continuously), read replicas (trigger: sustained read load on one
+  PostgreSQL primary), two-way Google Calendar sync, Playwright e2e.
 - **Operational validation still needed on your side**: real Meta credentials (`WA_TOKEN`,
   `APP_SECRET`, `VERIFY_TOKEN`, WABA id) for live sends/template submission, live Stripe
   test-mode run, email delivery (`RESEND_API_KEY` or `MAIL_CMD`), a real Docker/Caddy
-  deploy, and running the CI workflow on a GitHub remote.
-
-> Note: all SQL currently lives in `src/db.js`, `src/outbox.js`, `src/contacts.js` and the route
-> handlers. Extracting it into `src/repo/*` is the prerequisite for a clean Postgres swap.
+  deploy, running the CI workflow on a GitHub remote, and legal review of the legal page
+  templates with your business details (`LEGAL_*` variables).

@@ -12,7 +12,7 @@ process.env.BROADCAST_STAGGER_MS = '1';
 const { test, before, after } = await import('node:test');
 const assert = (await import('node:assert/strict')).default;
 const { server } = await import('../src/server.js');
-const { default: db } = await import('../src/db.js');
+const { default: db } = await import('../src/db-async.js');
 const { runOnce } = await import('../src/worker.js');
 
 if (!server.listening) await new Promise((resolve) => server.once('listening', resolve));
@@ -62,7 +62,7 @@ before(async () => {
   assert.equal(created.status, 201, created.text);
   businessId = created.json.id;
   // The worker only calls the Graph API when the business has a token.
-  db.prepare('update businesses set wa_token=? where id=?').run('test-token', businessId);
+  await db.prepare('update businesses set wa_token=? where id=?').run('test-token', businessId);
 
   // Two reachable contacts, one contact that later opts out.
   for (const phone of ['919000000001', '919000000002', '919000000003']) {
@@ -80,7 +80,7 @@ before(async () => {
   assert.equal(optedOut.status, 200, optedOut.text);
 });
 
-after(() => new Promise((resolve) => server.close(resolve)));
+after(async () => new Promise((resolve) => server.close(resolve)));
 
 test('the audience excludes opted-out contacts', async () => {
   const res = await api('GET', `/admin/businesses/${businessId}/broadcasts/audience`);
@@ -111,7 +111,7 @@ test('a campaign fans out one durable template job per recipient', async () => {
   assert.ok(recipients.json.every((r) => r.status === 'queued' && r.outbox_id));
 
   for (const recipient of recipients.json) {
-    const job = db.prepare('select * from outbox where id=?').get(recipient.outbox_id);
+    const job = await db.prepare('select * from outbox where id=?').get(recipient.outbox_id);
     assert.equal(job.kind, 'template');
     assert.equal(job.to_phone, recipient.phone);
     const meta = JSON.parse(job.meta);
@@ -190,7 +190,7 @@ test('cancelling stops every pending send for that campaign only', async () => {
   );
   assert.ok(recipients.json.every((r) => r.status === 'skipped'));
   for (const recipient of recipients.json) {
-    const job = db.prepare('select * from outbox where id=?').get(recipient.outbox_id);
+    const job = await db.prepare('select * from outbox where id=?').get(recipient.outbox_id);
     assert.equal(job.status, 'dead');
     assert.equal(job.last_error, 'broadcast cancelled');
   }

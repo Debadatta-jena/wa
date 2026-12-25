@@ -21,7 +21,7 @@ export function actorFrom(req) {
   return { actorType: 'system', actorId: null };
 }
 
-export function logAudit(
+export async function logAudit(
   db,
   req,
   { businessId = null, action, entity = null, entityId = null, detail = null, actor = null },
@@ -32,7 +32,7 @@ export function logAudit(
       detail === null || detail === undefined
         ? null
         : (typeof detail === 'string' ? detail : JSON.stringify(detail)).slice(0, 2000);
-    db.prepare(
+    await db.prepare(
       'insert into audit_log(business_id, actor_type, actor_id, action, entity, entity_id, detail, ip, ts) values(?,?,?,?,?,?,?,?,?)',
     ).run(
       businessId,

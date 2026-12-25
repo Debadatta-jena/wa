@@ -7,7 +7,7 @@ source of truth, and `.env.example` lists every supported setting.
 ## 1. Current state
 
 - **Product**: WhatsApp booking platform for appointment businesses - Express API +
-  worker on SQLite (WAL), Next.js 16 staff dashboard, and a standalone SaaS operator
+  worker on PostgreSQL in production (the async data layer is identical on both backends; SQLite remains the local dev/test default), Next.js 16 staff dashboard, and a standalone SaaS operator
   console at `/ops`.
 - **Shipped**: booking bot (WhatsApp + public web chat), durable outbox, multi-tenant
   accounts and roles, shared team inbox, campaign upgrades (CSV import, template
@@ -24,13 +24,14 @@ source of truth, and `.env.example` lists every supported setting.
   no data written), AI-assisted web chat (the tenant's flows/KB/LLM answer
   free-text questions through a stateless, rate-limited public endpoint), and a
   persisted day/night mode across the dashboard and operator console.
-- **Verified locally**: 322/322 tests, smoke checks, dashboard typecheck and production
+- **Verified locally**: 327 tests on SQLite (324 pass, 3 skipped) and the same suite against PostgreSQL (326 pass, 1 skipped), smoke checks, dashboard typecheck and production
   build, and a production-mode boot check (valid config serves while `/simulate` is 404 and
   `/metrics` requires the admin key; missing secrets exit before listening).
-  CI runs the same checks on GitHub and is green on `main`.
-- **Docs**: `README.md`, `docs/architecture.md`, ADRs `0001`-`0015`, `docs/risks.md`,
+  CI runs both suites plus the SQLite and PostgreSQL backup drills.
+- **Docs**: `README.md`, `docs/architecture.md`, ADRs `0001`-`0016` (ADR 0016 is the PostgreSQL data layer and production cutover), `docs/risks.md`,
   `docs/runbook.md`.
-- **Branch**: `main` tracks `origin/main`; every commit is pushed.
+- **Branch**: `main` tracks `origin/main`; every commit is pushed. The PostgreSQL data layer and cutover work is developed on `postgres-port` and pushed there. The PostgreSQL data
+layer and cutover work is developed on `postgres-port` and pushed there.
 
 ## 2. What is deliberately NOT in git
 
@@ -68,10 +69,14 @@ from this database are needed to deploy the application.
 
 ## 4. Environment variables (names only, values omitted)
 
-- **API** (`.env`): `PORT`, `NODE_ENV`, `TZ`, `DB_PATH`, `ADMIN_KEY`, `VERIFY_TOKEN`,
-  `APP_SECRET`, `WA_TOKEN`, `OLLAMA_HOST`, `OLLAMA_MODEL` - plus the optional
-  `STRIPE_*`, `META_RATE_*_USD`, `RAG_CONFIDENCE_THRESHOLD`, `BACKUP_*` and mail
-  settings documented in `.env.example`.
+- **API** (`.env`): `PORT`, `NODE_ENV`, `TZ`, `DB_PATH`, `ADMIN_KEY`,
+  `VERIFY_TOKEN`, `APP_SECRET`, `WA_TOKEN`, `OLLAMA_HOST`,
+  `OLLAMA_MODEL`, `DATABASE_URL` (PostgreSQL in production; unset = SQLite),
+  `TEST_DATABASE_URL`, `PG_POOL_MAX`, `PG_BIN`, `PG_DUMP`, `PG_RESTORE`,
+  `BACKUP_DIR`, `BACKUP_KEEP`, `BACKUP_UPLOAD_CMD`, `BACKUP_VERIFY_DATABASE_URL`,
+  `BACKUP_VERIFY_MAINTENANCE_URL`, `BACKUP_RESTORE_DRILL`, `LEGAL_*`, `POSTGRES_PASSWORD`
+  (docker compose) - plus the optional `STRIPE_*`, `META_RATE_*_USD`,
+  `RAG_CONFIDENCE_THRESHOLD` and mail settings documented in `.env.example`.
 - **Dashboard** (`dashboard/.env.local`): `API_URL`, `DASHBOARD_KEY`, `DASHBOARD_SECRET`,
   `PLATFORM_ADMIN_EMAILS`.
 
@@ -89,8 +94,12 @@ No secret values belong in this file, the README, or any commit.
    (`ADMIN_KEY`, `DASHBOARD_SECRET`, `APP_SECRET`, `WA_TOKEN`) in production. In
    production, inject them from the host environment or a secret manager - the app
    validates config at boot and exits on invalid production settings.
-4. **Deployment**: `docker compose` passes env into the API and dashboard containers.
-   The dashboard additionally needs `DASHBOARD_SECRET` and `PLATFORM_ADMIN_EMAILS`.
+4. **Deployment**: `docker compose` starts the bundled `postgres:18` service (schema
+   from `db/postgres/schema.sql`, applied on first boot), passes env into the API and
+   dashboard containers, and points the app at the postgres service via `DATABASE_URL`.
+   The dashboard additionally needs `DASHBOARD_SECRET` and `PLATFORM_ADMIN_EMAILS`;
+   compose also needs `POSTGRES_PASSWORD` (URL-safe, it is embedded in the app's
+   `DATABASE_URL`) and the `LEGAL_*` values for the legal pages.
 5. **Operator access**: `PLATFORM_ADMIN_EMAILS` is the only gate for `/ops`; review it
    on every deploy, and keep `DASHBOARD_KEY` equal to the API `ADMIN_KEY`.
 
@@ -108,6 +117,8 @@ No secret values belong in this file, the README, or any commit.
 - [x] Code, tests and docs pushed to `origin/main`
 - [x] This plan pushed (contains no secrets or personal data)
 - [ ] Production credentials configured on the deployment host (not in this repo)
+- [ ] Legal page templates reviewed with counsel for the target jurisdiction
+- [ ] Live Meta sending/template approval verified with real credentials
 - [ ] Scheduled backups with an off-site copy (`BACKUP_UPLOAD_CMD`)
 - [ ] Stripe test-mode checkout run before selling
 - [ ] Live Meta sending/template approval verified with real credentials

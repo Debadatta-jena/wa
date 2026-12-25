@@ -9,7 +9,7 @@ process.env.OLLAMA_HOST = 'http://127.0.0.1:1';
 const { test, before, after } = await import('node:test');
 const assert = (await import('node:assert/strict')).default;
 const { server } = await import('../src/server.js');
-const { default: db } = await import('../src/db.js');
+const { default: db } = await import('../src/db-async.js');
 const { createSession } = await import('../src/auth.js');
 const { WINDOW_MS } = await import('../src/contacts.js');
 
@@ -48,11 +48,11 @@ const PHONE_ONE = '919000000222';
 const PHONE_TWO = '919000000333';
 const now = Date.now();
 
-function seedConversation(phone, name, text) {
-  db.prepare(
+async function seedConversation(phone, name, text) {
+  await db.prepare(
     'insert into contacts(business_id,phone,name,opted_out,last_inbound_at,created_at) values(?,?,?,0,?,?)',
   ).run(businessId, phone, name, now, now);
-  db.prepare("insert into messages(business_id,customer,role,body,ts) values(?,?,?,?,?)").run(
+  await db.prepare("insert into messages(business_id,customer,role,body,ts) values(?,?,?,?,?)").run(
     businessId,
     phone,
     'user',
@@ -74,11 +74,11 @@ before(async () => {
   businessId = created.json.id;
 
   staffId = Number(
-    db
-      .prepare('insert into users(email,password_hash,name,created_at) values(?,?,?,?)')
-      .run('sam@inbox.test', 'not-a-real-hash', 'Sam', now).lastInsertRowid,
+    (await db
+      .prepare('insert into users(email,password_hash,name,created_at) values(?,?,?,?) returning id')
+      .run('sam@inbox.test', 'not-a-real-hash', 'Sam', now)).lastInsertRowid,
   );
-  db.prepare("insert into memberships(user_id,business_id,role,created_at) values(?,?,'staff',?)").run(
+  await db.prepare("insert into memberships(user_id,business_id,role,created_at) values(?,?,'staff',?)").run(
     staffId,
     businessId,
     now,
@@ -86,17 +86,17 @@ before(async () => {
   staffToken = (await createSession(db, staffId, {})).token;
 
   const outsiderId = Number(
-    db
-      .prepare('insert into users(email,password_hash,name,created_at) values(?,?,?,?)')
-      .run('outsider@inbox.test', 'not-a-real-hash', 'Outsider', now).lastInsertRowid,
+    (await db
+      .prepare('insert into users(email,password_hash,name,created_at) values(?,?,?,?) returning id')
+      .run('outsider@inbox.test', 'not-a-real-hash', 'Outsider', now)).lastInsertRowid,
   );
   outsiderToken = (await createSession(db, outsiderId, {})).token;
 
-  seedConversation(PHONE_ONE, 'Asha', 'hi');
-  seedConversation(PHONE_TWO, 'Ben', 'hello');
+  await seedConversation(PHONE_ONE, 'Asha', 'hi');
+  await seedConversation(PHONE_TWO, 'Ben', 'hello');
 });
 
-after(() => new Promise((resolve) => server.close(resolve)));
+after(async () => new Promise((resolve) => server.close(resolve)));
 
 test('the inbox lists conversations with default state and CSW expiry', async () => {
   const res = await admin('GET', `/admin/businesses/${businessId}/conversations`);

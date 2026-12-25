@@ -11,7 +11,7 @@ process.env.OLLAMA_HOST = 'http://127.0.0.1:1';
 const { test, before, after } = await import('node:test');
 const assert = (await import('node:assert/strict')).default;
 const { server } = await import('../src/server.js');
-const db = (await import('../src/db.js')).default;
+const db = (await import('../src/db-async.js')).default;
 const { totp } = await import('../src/totp.js');
 const { pruneMfa } = await import('../src/mfa.js');
 const { runMaintenance } = await import('../src/maintenance.js');
@@ -54,7 +54,7 @@ before(async () => {
   userId = session.user.id;
 });
 
-after(() => new Promise((resolve) => server.close(resolve)));
+after(async () => new Promise((resolve) => server.close(resolve)));
 
 test('login issues a refresh token and never exposes password or TOTP secrets', async () => {
   assert.ok(session.refresh_token && session.refresh_token.length >= 40);
@@ -86,7 +86,7 @@ test('TOTP setup, confirmation and recovery codes', async () => {
   const secret = setup.json.secret;
 
   // The pending secret is encrypted at rest.
-  const row = db.prepare('select totp_secret_enc, totp_enabled_at from users where id=?').get(userId);
+  const row = await db.prepare('select totp_secret_enc, totp_enabled_at from users where id=?').get(userId);
   assert.match(row.totp_secret_enc, /^enc:v1:/);
   assert.equal(row.totp_enabled_at, null);
   assert.notEqual(row.totp_secret_enc, secret);
@@ -116,7 +116,7 @@ test('login with 2FA requires the second factor and does not issue a session ear
   assert.equal(login.json.refresh_token, undefined);
   assert.ok(login.json.expires_at > Date.now());
   // The challenge token is stored hashed, never raw.
-  const stored = db.prepare('select token_hash from mfa_challenges').get();
+  const stored = await db.prepare('select token_hash from mfa_challenges').get();
   assert.notEqual(stored.token_hash, login.json.challenge);
 
   const bad = await api('POST', '/auth/2fa/verify', { challenge: login.json.challenge, code: '111111' });
@@ -127,14 +127,14 @@ test('login with 2FA requires the second factor and does not issue a session ear
 
   // The plaintext recovery codes are only returned once, so issue a fresh set
   // through the authenticated regenerate endpoint below.
-  const secret = db.prepare('select totp_secret_enc from users where id=?').get(userId);
+  const secret = await db.prepare('select totp_secret_enc from users where id=?').get(userId);
   assert.ok(secret.totp_secret_enc);
 
   // Simulate the clock advancing past the step consumed during enrollment so a
   // fresh TOTP code is accepted.
   const { decryptSecret } = await import('../src/secrets.js');
   const plainSecret = decryptSecret(secret.totp_secret_enc);
-  db.prepare('update users set totp_last_step=? where id=?').run(Math.floor(Date.now() / 30000) - 2, userId);
+  await db.prepare('update users set totp_last_step=? where id=?').run(Math.floor(Date.now() / 30000) - 2, userId);
   const future = await api('POST', '/auth/2fa/verify', {
     challenge: login.json.challenge,
     code: totp(plainSecret),
@@ -154,10 +154,10 @@ test('login with 2FA requires the second factor and does not issue a session ear
 
 test('recovery codes are single-use and TOTP codes cannot be replayed', async () => {
   const { decryptSecret } = await import('../src/secrets.js');
-  const plainSecret = decryptSecret(db.prepare('select totp_secret_enc from users where id=?').get(userId).totp_secret_enc);
+  const plainSecret = decryptSecret((await db.prepare('select totp_secret_enc from users where id=?').get(userId)).totp_secret_enc);
 
   // Regenerate recovery codes using a valid TOTP for the next step.
-  db.prepare('update users set totp_last_step=? where id=?').run(Math.floor(Date.now() / 30000) - 2, userId);
+  await db.prepare('update users set totp_last_step=? where id=?').run(Math.floor(Date.now() / 30000) - 2, userId);
   const regen = await api('POST', '/auth/2fa/recovery-codes', { code: totp(plainSecret) }, session.token);
   assert.equal(regen.status, 200, regen.text);
   const codes = regen.json.recovery_codes;
@@ -181,7 +181,7 @@ test('recovery codes are single-use and TOTP codes cannot be replayed', async ()
   assert.equal(reused.status, 401);
 
   // TOTP step already consumed by enrollment/login cannot be replayed.
-  db.prepare('update users set totp_last_step=? where id=?').run(Math.floor(Date.now() / 30000) + 1, userId);
+  await db.prepare('update users set totp_last_step=? where id=?').run(Math.floor(Date.now() / 30000) + 1, userId);
   const login3 = await api('POST', '/auth/login', { email: 'mfa-owner@example.com', password: 'owner-password-1' });
   const totpReplay = await api('POST', '/auth/2fa/verify', {
     challenge: login3.json.challenge,
@@ -203,8 +203,8 @@ test('recovery codes are single-use and TOTP codes cannot be replayed', async ()
 
 test('2FA can be disabled only with a valid factor and clears recovery codes', async () => {
   const { decryptSecret } = await import('../src/secrets.js');
-  const plainSecret = decryptSecret(db.prepare('select totp_secret_enc from users where id=?').get(userId).totp_secret_enc);
-  db.prepare('update users set totp_last_step=? where id=?').run(Math.floor(Date.now() / 30000) - 2, userId);
+  const plainSecret = decryptSecret((await db.prepare('select totp_secret_enc from users where id=?').get(userId)).totp_secret_enc);
+  await db.prepare('update users set totp_last_step=? where id=?').run(Math.floor(Date.now() / 30000) - 2, userId);
 
   const wrong = await api('POST', '/auth/2fa/disable', { code: '000000' }, session.token);
   assert.equal(wrong.status, 400);
@@ -214,7 +214,7 @@ test('2FA can be disabled only with a valid factor and clears recovery codes', a
   const status = await api('GET', '/auth/2fa/status', undefined, session.token);
   assert.equal(status.json.enabled, false);
   assert.equal(status.json.recovery_codes_remaining, 0);
-  assert.equal(db.prepare('select count(*) as n from user_recovery_codes where user_id=?').get(userId).n, 0);
+  assert.equal((await db.prepare('select count(*) as n from user_recovery_codes where user_id=?').get(userId)).n, 0);
 
   const login = await api('POST', '/auth/login', { email: 'mfa-owner@example.com', password: 'owner-password-1' });
   assert.equal(login.status, 200, login.text);
@@ -245,7 +245,7 @@ test('refresh tokens rotate, revoke old bearer tokens and detect reuse', async (
   assert.equal(racing.status, 409);
 
   // Replaying the used refresh token after the grace window kills the family.
-  db.prepare('update refresh_tokens set used_at = used_at - 60000 where used_at is not null').run();
+  await db.prepare('update refresh_tokens set used_at = used_at - 60000 where used_at is not null').run();
   const replay = await api('POST', '/auth/refresh', { refresh_token: first.refresh_token });
   assert.equal(replay.status, 401);
   assert.match(replay.json.error, /reuse/i);
@@ -269,10 +269,10 @@ test('refresh tokens rotate, revoke old bearer tokens and detect reuse', async (
 test('expired refresh tokens and MFA challenges are pruned', async () => {
   const now = Date.now();
   const expired = now - 1000;
-  db.prepare(
+  await db.prepare(
     'insert into refresh_tokens(token_hash, user_id, session_token_hash, family_id, created_at, expires_at) values(?,?,?,?,?,?)',
   ).run('expired-refresh-hash', userId, 'none', 'fam-expired', expired - 1000, expired);
-  db.prepare('insert into mfa_challenges(token_hash, user_id, created_at, expires_at, attempts) values(?,?,?,?,0)').run(
+  await db.prepare('insert into mfa_challenges(token_hash, user_id, created_at, expires_at, attempts) values(?,?,?,?,0)').run(
     'expired-challenge-hash',
     userId,
     expired - 1000,
@@ -281,6 +281,6 @@ test('expired refresh tokens and MFA challenges are pruned', async () => {
   const result = await runMaintenance({ now, env: { ...process.env, RETENTION_WEBHOOK_EVENTS_DAYS: '0', RETENTION_OUTBOX_DAYS: '0', RETENTION_MESSAGES_DAYS: '0', RETENTION_AUDIT_DAYS: '0', RETENTION_CONVERSATION_NOTES_DAYS: '0' }, db });
   assert.equal(result.expired_refresh_tokens, 1);
   assert.equal(result.mfa_challenges, 1);
-  assert.equal(db.prepare("select 1 from refresh_tokens where token_hash='expired-refresh-hash'").get(), undefined);
+  assert.equal(await db.prepare("select 1 from refresh_tokens where token_hash='expired-refresh-hash'").get(), undefined);
   assert.equal((await pruneMfa(db, { now })).mfa_challenges, 0);
 });

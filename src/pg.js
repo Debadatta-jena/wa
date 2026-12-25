@@ -1,14 +1,16 @@
-// PostgreSQL connection for the scale phase (see PLAN.md / ADR 0001's trigger).
-//
-// The running API still uses SQLite (src/db.js) until the asynchronous data
-// layer port lands; this module is used by the migration tooling and will be
-// the single connection point for the ported repositories.
+// PostgreSQL connection used whenever DATABASE_URL is set (production, and the
+// PostgreSQL test run via TEST_DATABASE_URL -> tests/test-setup.js). Without
+// DATABASE_URL the app runs on SQLite (src/db.js) for local dev and tests.
 import pg from 'pg';
 
 // int8 comes back as a string by default. Every bigint here is an id, epoch
 // milliseconds or micros - all far below 2^53 - so returning a Number keeps
 // the existing SQLite-shaped code working without precision loss.
 pg.types.setTypeParser(20, (value) => Number(value));
+// SUM()/AVG() over bigint columns come back as numeric. Like int8 above, every
+// numeric in this schema is a count, cent or micro amount far below 2^53, so
+// returning a Number keeps SQLite's result types (and API payloads) identical.
+pg.types.setTypeParser(1700, (value) => (value === null ? null : Number(value)));
 
 export const DATABASE_URL =
   process.env.DATABASE_URL || 'postgres://wa_bot:0000@127.0.0.1:5432/wa_bot';

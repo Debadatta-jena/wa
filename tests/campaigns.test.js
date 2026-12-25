@@ -12,7 +12,7 @@ process.env.BROADCAST_STAGGER_MS = '1';
 const { test, before, after } = await import('node:test');
 const assert = (await import('node:assert/strict')).default;
 const { server } = await import('../src/server.js');
-const { default: db } = await import('../src/db.js');
+const { default: db } = await import('../src/db-async.js');
 const { parseCsvTable } = await import('../src/csv.js');
 const { resolveTemplateParams, hasTemplateVariables } = await import('../src/contacts-import.js');
 
@@ -57,7 +57,7 @@ before(async () => {
   });
   assert.equal(created.status, 201, created.text);
   businessId = created.json.id;
-  db.prepare('update businesses set wa_token=? where id=?').run('test-token', businessId);
+  await db.prepare('update businesses set wa_token=? where id=?').run('test-token', businessId);
 });
 
 after(async () => {
@@ -65,7 +65,7 @@ after(async () => {
   await new Promise((resolve) => server.close(resolve));
 });
 
-test('parseCsvTable handles quotes, BOM and blank lines', () => {
+test('parseCsvTable handles quotes, BOM and blank lines', async () => {
   const table = parseCsvTable('\uFEFFPhone, Name ,City\r\n919000000010,"Doe, Jane",Pune\r\n\r\n919000000011,Sam,"Mumbai""West"""\r\n');
   assert.deepEqual(table.headers, ['phone', 'name', 'city']);
   assert.equal(table.rows.length, 2);
@@ -75,7 +75,7 @@ test('parseCsvTable handles quotes, BOM and blank lines', () => {
   assert.throws(() => parseCsvTable('phone,phone\n1,2'), /duplicate/);
 });
 
-test('template variable helpers resolve known and unknown placeholders', () => {
+test('template variable helpers resolve known and unknown placeholders', async () => {
   assert.equal(hasTemplateVariables(['Hello {{name}}']), true);
   assert.equal(hasTemplateVariables(['Glow Studio']), false);
   assert.deepEqual(resolveTemplateParams(['Hi {{name}}', '{{city}} only', 'static'], { name: 'Asha', city: ' Pune ' }), [
@@ -142,9 +142,9 @@ test('broadcast resolves per-recipient variables into each outbox payload', asyn
   });
   assert.equal(created.status, 201, created.text);
   const id = created.json.id;
-  const recipients = db.prepare('select * from broadcast_recipients where broadcast_id=? order by id').all(id);
+  const recipients = await db.prepare('select * from broadcast_recipients where broadcast_id=? order by id').all(id);
   assert.equal(recipients.length, 2);
-  const payloads = recipients.map((row) => JSON.parse(db.prepare('select payload from outbox where id=?').get(row.outbox_id).payload));
+  const payloads = await Promise.all(recipients.map(async (row) => JSON.parse((await db.prepare('select payload from outbox where id=?').get(row.outbox_id)).payload)));
   const bodies = payloads.map((p) => p.template.components[0].parameters.map((x) => x.text));
   assert.deepEqual(bodies, [
     ['Hi Asha K', 'Pune exclusive'],
@@ -185,8 +185,8 @@ test('broadcast scheduling delays outbox rows and validates the time', async () 
   assert.equal(created.status, 201, created.text);
   assert.equal(created.json.scheduled_at, when);
   assert.equal(created.json.status, 'queued');
-  const recipient = db.prepare('select * from broadcast_recipients where broadcast_id=?').get(created.json.id);
-  const job = db.prepare('select * from outbox where id=?').get(recipient.outbox_id);
+  const recipient = await db.prepare('select * from broadcast_recipients where broadcast_id=?').get(created.json.id);
+  const job = await db.prepare('select * from outbox where id=?').get(recipient.outbox_id);
   assert.ok(job.next_attempt_at >= when, `expected >= ${when}, got ${job.next_attempt_at}`);
   assert.ok(job.next_attempt_at < when + 5000);
 });

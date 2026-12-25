@@ -14,7 +14,7 @@ const { test, before, after } = await import('node:test');
 const assert = (await import('node:assert/strict')).default;
 const crypto = (await import('node:crypto')).default;
 const { server } = await import('../src/server.js');
-const db = (await import('../src/db.js')).default;
+const db = (await import('../src/db-async.js')).default;
 
 if (!server.listening) await new Promise((resolve) => server.once('listening', resolve));
 
@@ -105,7 +105,7 @@ before(async () => {
   other.businessId = second.json.businesses[0].id;
 });
 
-after(() => {
+after(async () => {
   globalThis.fetch = realFetch;
   return new Promise((resolve) => server.close(resolve));
 });
@@ -147,7 +147,7 @@ test('owners save channel credentials; secrets are encrypted at rest and only hi
   assert.equal(saved.json.app_secret, undefined);
   assert.equal(saved.json.webhook_verify_token, undefined);
 
-  const row = db.prepare('select * from businesses where id=?').get(owner.businessId);
+  const row = await db.prepare('select * from businesses where id=?').get(owner.businessId);
   assert.ok(row.wa_token.startsWith('enc:v1:'));
   assert.ok(row.app_secret_enc.startsWith('enc:v1:'));
   assert.ok(row.webhook_verify_token.startsWith('enc:v1:'));
@@ -163,7 +163,7 @@ test('owners save channel credentials; secrets are encrypted at rest and only hi
   assert.equal(business.json.wa_token, undefined);
   assert.equal(business.json.app_secret_enc, undefined);
   assert.equal(business.json.webhook_verify_token, undefined);
-  const audit = db
+  const audit = await db
     .prepare("select detail from audit_log where business_id=? and action='channel_updated'")
     .get(owner.businessId);
   assert.ok(audit);
@@ -385,10 +385,10 @@ test('tenant webhooks must be signed with that tenant app secret', async () => {
 });
 
 test('an undecryptable tenant token fails closed instead of using the platform token', async () => {
-  const row = db.prepare('select wa_token from businesses where id=?').get(owner.businessId);
+  const row = await db.prepare('select wa_token from businesses where id=?').get(owner.businessId);
   assert.ok(row.wa_token.startsWith('enc:v1:'));
   // Simulate a corrupted ciphertext: hint is null and status flags it.
-  db.prepare('update businesses set wa_token=? where id=?').run('enc:v1:bad:bad:bad', owner.businessId);
+  await db.prepare('update businesses set wa_token=? where id=?').run('enc:v1:bad:bad:bad', owner.businessId);
   const res = await api('GET', `/admin/businesses/${owner.businessId}/channel`, undefined, { token: owner.token });
   assert.equal(res.status, 200);
   assert.equal(res.json.token_unreadable, true);

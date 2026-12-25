@@ -1,4 +1,5 @@
-// Async PostgreSQL data layer - the target of the SQLite -> Postgres port.
+// Async PostgreSQL data layer, selected by src/db-async.js when DATABASE_URL
+// is set. The SQLite backend in src/db.js implements the same shape.
 //
 // It deliberately mirrors better-sqlite3's shape so the port is mechanical:
 //
@@ -12,7 +13,7 @@
 // skipped), transactions are routed through AsyncLocalStorage so nested calls
 // share one connection, and a nested transaction becomes a savepoint.
 //
-// The running app still imports ./db.js (SQLite) until every module is ported.
+// The SQLite backend in src/db.js implements the same query shape.
 import { AsyncLocalStorage } from 'node:async_hooks';
 
 import { pool as defaultPool } from './pg.js';
@@ -164,7 +165,7 @@ export function createDb(pool) {
     await client.query('select pg_advisory_xact_lock($1)', [Number(key)]);
   }
 
-  return { pool, prepare, exec, transaction, lock };
+  return { pool, prepare, exec, transaction, lock, close: () => pool.end() };
 }
 
 /** Default instance on the process-wide pool (see src/pg.js). */

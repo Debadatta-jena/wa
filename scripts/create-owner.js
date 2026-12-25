@@ -4,7 +4,7 @@
 //
 // Needed once when upgrading a pre-SaaS deployment (the old dashboard used one
 // shared admin key) and useful for support when an owner is locked out.
-import db from '../src/db.js';
+import db from '../src/db-async.js';
 import { hashPassword, isValidEmail, normalizeEmail, passwordProblem } from '../src/auth.js';
 
 function arg(name, fallback = null) {
@@ -28,8 +28,8 @@ if (problem) {
 }
 
 const business = businessArg
-  ? db.prepare('select * from businesses where id=?').get(Number(businessArg))
-  : db.prepare('select * from businesses order by id limit 1').get();
+  ? await db.prepare('select * from businesses where id=?').get(Number(businessArg))
+  : await db.prepare('select * from businesses order by id limit 1').get();
 if (!business) {
   console.error('no business exists yet - create one (sign up in the dashboard) or run the seed first');
   process.exit(1);
@@ -37,18 +37,21 @@ if (!business) {
 
 const passwordHash = await hashPassword(password);
 const now = Date.now();
-let user = db.prepare('select * from users where email=?').get(email);
+let user = await db.prepare('select * from users where email=?').get(email);
 if (user) {
-  db.prepare('update users set password_hash=?, disabled_at=null where id=?').run(passwordHash, user.id);
+  await db.prepare('update users set password_hash=?, disabled_at=null where id=?').run(passwordHash, user.id);
 } else {
-  const created = db
-    .prepare('insert into users(email, password_hash, name, created_at) values(?,?,?,?)')
+  const created = await db
+    .prepare('insert into users(email, password_hash, name, created_at) values(?,?,?,?) returning id')
     .run(email, passwordHash, name || null, now);
-  user = db.prepare('select * from users where id=?').get(Number(created.lastInsertRowid));
+  user = await db.prepare('select * from users where id=?').get(Number(created.lastInsertRowid));
 }
 
-db.prepare(
-  "insert into memberships(user_id, business_id, role, created_at) values(?,?, 'owner', ?) on conflict(user_id, business_id) do update set role='owner'",
-).run(user.id, business.id, now);
+await db
+  .prepare(
+    "insert into memberships(user_id, business_id, role, created_at) values(?,?, 'owner', ?) on conflict(user_id, business_id) do update set role='owner'",
+  )
+  .run(user.id, business.id, now);
 
+await db.close?.();
 console.log(`owner ready: ${email} -> business #${business.id} "${business.name}"`);

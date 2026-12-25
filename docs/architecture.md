@@ -36,7 +36,8 @@ hour.
 ## 3. Architecture
 
 Modular monolith, two deployables (API + worker in one container, dashboard) and one
-SQLite database, fronted by Caddy in production.
+PostgreSQL database (selected by `DATABASE_URL`; SQLite remains the local dev/test
+backend), fronted by Caddy in production.
 
 ```mermaid
 flowchart LR
@@ -48,7 +49,7 @@ flowchart LR
     API["API + bot + outbox worker\nExpress, Node 22+"]
     Dash["Next.js dashboard\nSSR + ISR /chat"]
   end
-  DB[("SQLite WAL\nsynchronous=FULL in prod")]
+  DB[("PostgreSQL 16+ (selected by DATABASE_URL)\nSQLite is the dev/test backend")]
   S3[("Off-site backups\nrclone/object storage")]
   Meta["Meta WhatsApp Cloud API"]
   Cust[WhatsApp customer]
@@ -73,7 +74,7 @@ Why this shape:
 | Serverless | SQLite impossible; long-lived outbox worker awkward | Static chat page (already a CDN concern) |
 | Kafka/streams | No replay consumers, no stream volume | Analytics becomes an event product |
 | CQRS/read models | Reads are cheap and paginated | 10k tenants → read replica + daily rollups |
-| Postgres now | No Postgres/Docker locally; one saloon workload is tiny | >1 API replica or >30 writes/s sustained |
+| Postgres now | Deferred until measured triggers; shipped in production (ADR 0016) | >1 API replica or sustained read load on one primary |
 | Redis | HMAC-stateless sessions, single instance rate limits | >1 API replica (shared limiter) |
 | WebSocket/SSE | No live-inbox requirement | Staff need real-time updates |
 
@@ -135,7 +136,7 @@ Why this shape:
 ### Critical request flows
 
 1. **Dashboard page:** Browser → CDN → Next SSR → API reads with the signed-in
-   user's Bearer session (membership-checked) → SQLite → HTML. Mutations revalidate
+   user's Bearer session (membership-checked) → PostgreSQL in production (SQLite for dev) → HTML. Mutations revalidate
    the path; data reads are never cached.
 2. **WhatsApp inbound:** Meta → Caddy → HMAC → transaction (message + contact + booking
    + outbox) → 200 → worker sends reply. Meta retries if we do not ack.
@@ -166,8 +167,8 @@ Why this shape:
 
 - One 2 vCPU/4 GB VM covers a single salon with ~99.9% availability. At 10k salons a
   peak of ~950 req/s needs **4 API replicas** (2,000 rps capacity) and **3 web
-  replicas**; SQLite must become managed Postgres (multi-AZ + read replica) before the
-  second API replica exists.
+  replicas**; production already runs PostgreSQL (ADR 0016); further scale needs a
+  second replica or managed Postgres (multi-AZ + read replica).
 - **Chat burst:** 100k views/s × 11.2 KB = 1.12 GB/s (~9 Gbps) at the edge. Required CDN
   hit ratio = 1 − origin/100,000. With origin capacity of 50 renders/s that is 99.95%.
 - **Latency budget (p95):** edge 30 ms + proxy 10 ms + API 50 ms + DB 5 ms → API target
@@ -175,7 +176,8 @@ Why this shape:
 
 ### Bottlenecks, in order
 
-1. **SQLite single writer** — measured 59 writes/s. Migration trigger: **>1 API replica
+1. **Database single writer** — the active database backend (PostgreSQL in
+   production, SQLite for local dev) has one writer. Scale trigger: **>1 API replica
    or sustained >30 writes/s** (roughly 300–400 salons at peak).
 2. **Dashboard SSR fan-out** — 7 API calls per page; fix with parallel calls and a 5 s
    profile cache before scale.
@@ -227,7 +229,8 @@ Ready-made Prometheus rules are in `deploy/prometheus/alerts.yml`.
 
 Short ADRs live in [`docs/adr/`](adr/):
 
-- [0001](adr/0001-modular-monolith-sqlite.md) - modular monolith on SQLite, Postgres later
+- [0001](adr/0001-modular-monolith-sqlite.md) - modular monolith on SQLite
+- [0016](adr/0016-postgres-data-layer.md) - PostgreSQL data layer and the production cutover
 - [0002](adr/0002-db-enforced-slot-uniqueness.md) - database-enforced slot uniqueness
 - [0003](adr/0003-durable-outbox.md) - transactional outbox for all outbound messages
 - [0004](adr/0004-load-shedding-and-timeouts.md) - admission control and socket timeouts

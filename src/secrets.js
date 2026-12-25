@@ -1,11 +1,13 @@
-// Envelope-style encryption for tenant secrets stored in SQLite (WhatsApp access
-// tokens, Meta app secrets, per-tenant webhook verify tokens).
+// Envelope-style encryption for tenant secrets stored in the database
+// (WhatsApp access tokens, Meta app secrets, per-tenant webhook verify tokens).
 //
 // Values are encrypted with AES-256-GCM using DATA_ENCRYPTION_KEY (32 bytes as
 // hex or base64). The stored format is:
 //   enc:v1:<iv base64url>:<auth tag base64url>:<ciphertext base64url>
 // Legacy plaintext values (no `enc:v1:` prefix) pass through decryptSecret so
-// existing databases keep working; db.js re-encrypts them on boot.
+// existing databases keep working. Startup re-encrypts them in place: src/db.js
+// does it on SQLite boot, scripts/postgres-init.js and the server do it for
+// PostgreSQL.
 import crypto from 'node:crypto';
 
 export const ENC_PREFIX = 'enc:v1:';

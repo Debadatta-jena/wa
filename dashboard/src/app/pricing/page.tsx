@@ -139,6 +139,15 @@ export default async function PricingPage() {
         <Link href="/demo" className="underline underline-offset-2">
           Try the chat demo
         </Link>
+        <Link href="/terms" className="underline underline-offset-2">
+          Terms
+        </Link>
+        <Link href="/privacy" className="underline underline-offset-2">
+          Privacy
+        </Link>
+        <Link href="/refund" className="underline underline-offset-2">
+          Refunds
+        </Link>
         {salesEmail ? (
           <a href={`mailto:${salesEmail}`} className="underline underline-offset-2">
             {salesEmail}
